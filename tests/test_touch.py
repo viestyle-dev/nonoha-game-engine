@@ -17,7 +17,12 @@ from nonoha_game_engine.articulation import ArticulationSystem
 from nonoha_game_engine.ecs import World
 from nonoha_game_engine.schema import SCHEMA
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
-from nonoha_game_engine.touch import VIEWER_VALUES, RayHitSystem, ViewersSystem, line_capsules
+from nonoha_game_engine.touch import (
+    VIEWER_VALUES,
+    RayHitSystem,
+    ViewersSystem,
+    line_capsules,
+)
 
 DT = 1.0 / 60.0
 

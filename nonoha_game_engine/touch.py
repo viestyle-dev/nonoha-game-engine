@@ -30,7 +30,14 @@ from nonoha_core.data_type import PropertyDataType, name_to_port_value_type
 from nonoha_core.node import NodeDoc
 from nonoha_core.port import PortValue, StaticTypeInputPort
 
-from .articulation import ARTICULATED, DENTS, JOINT_CAPSULES, JOINT_FORCES, MAX_FORCES, quat_rotate
+from .articulation import (
+    ARTICULATED,
+    DENTS,
+    JOINT_CAPSULES,
+    JOINT_FORCES,
+    MAX_FORCES,
+    quat_rotate,
+)
 from .ecs import World
 from .step import PHASE_UPDATE
 from .system_node import SystemNode
