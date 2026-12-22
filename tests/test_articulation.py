@@ -25,7 +25,12 @@ from nonoha_game_engine.articulation import (
 )
 from nonoha_game_engine.ecs import World
 from nonoha_game_engine.schema import SCHEMA
-from nonoha_game_engine.skeleton import joint_table, model_table, read_gltf, read_joint_table
+from nonoha_game_engine.skeleton import (
+    joint_table,
+    model_table,
+    read_gltf,
+    read_joint_table,
+)
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
 
 HZ = 60.0
