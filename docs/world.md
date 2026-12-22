@@ -49,6 +49,7 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `PoseBundle` | publish | Sends the `JointPose` of the `Articulated` entities as one bundle ([delivery.md](delivery.md#pose)) |
 | `Viewers` | update | Keeps an entity per viewer of the pages (the input `viewer`) ([below](#viewers-and-touches)) |
 | `RayHit` | update | Touches the `Articulated` entities with the pressing viewers' lines ([below](#viewers-and-touches)) |
+| `Gaze` | update | Turns the neck, head and eyes of the `Articulated` entities with `Gaze` toward a viewer ([below](#gaze)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -215,6 +216,21 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
 - A system reacts to a new touch by its `since` (read `Contacts` with a `Query`).
+
+### Gaze
+
+An entity looks at a viewer by turns on top of its targets, solved with the rest ([`gaze.py`](../nonoha_game_engine/gaze.py)).
+
+- `Gaze` (update, after `Viewers`, before `Articulation`) reads the entity's `Gaze` (`viewer` i32: a viewer's number,
+  -1 for the nearest; `weight` f32 0..1, 1 by default) and writes `JointTurns` (`rot` f32[256, 4], relative to each
+  joint's rest rotation). `Articulation` solves each joint toward its target × its turn, so a clip's head and a gaze
+  add up.
+- The line from between the eyes (the VRM humanoid `leftEye` and `rightEye`, else `head`) to the viewer's eye, read
+  with the turn of the joint above the neck taken off, gives a yaw and a pitch; the head turns that far, at most `yaw`
+  (60) and `pitch` (30) degrees, the neck taking the part `neck` (0.4). The eyes take what is left by the model's VRM
+  look-at range maps (type `bone`), read in the head's frame of the tick before.
+- A model faces +Z (VRM 1.0) or -Z (VRM 0.x). A model without a humanoid `head` does not look (said once).
+- Choose whom to look at between a `Query` and a `Write` (for example the viewer of a contact), before `Gaze`.
 
 ## Files: scenes, prefabs, clips and the resource table
 

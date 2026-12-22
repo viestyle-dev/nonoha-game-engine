@@ -40,6 +40,9 @@ give their joints' rotations from the solved pose, in the pose the node writes. 
 toward the rotation its constraint gave in the step before, so the joints hung on it (a sleeve's springs) swing with it;
 its target is not read.
 
+Turns: an entity with ``JointTurns`` (``gaze.GazeSystem``) has each joint's turn put on top of its target (target ×
+turn, both relative to the rest rotation), after the clip's targets are written, so a gaze turns the head a clip moves.
+
 Clips: an entity with ``Animator`` (``anim``) whose clip has joint tracks gets their rotations as its targets before it
 is solved: a joint named by a VRM humanoid bone or by its node name, a turn in the model's frame made relative to the
 joint's rest rotation (``model_to_rest``). Joints the clip does not name keep the targets written to them.
@@ -418,6 +421,7 @@ class ArticulationSystem(SystemNode):
         targets, pose, count = world.col("JointTargets", "rot"), world.col("JointPose", "rot"), world.col("JointPose", "count")
         forced = world.has("JointForces")
         animated = world.has("Animator") if "Animator" in world.types else None
+        turned = world.has("JointTurns") if "JointTurns" in world.types else None
         force_joint, force_value = world.col("JointForces", "joint"), world.col("JointForces", "force")
         alive = set()
         for row, entity in zip(rows.tolist(), ids.tolist()):
@@ -450,7 +454,10 @@ class ArticulationSystem(SystemNode):
                         torques = np.zeros((n, 3)) if torques is None else torques
                         torques[joint] += solver.torque_at(joint, point, value)
                         presses.append((slot, joint, point, float(np.linalg.norm(value))))
-            steps = solver.advance(ctx.dt, targets[row, :n], forces, self.max_steps, torques)
+            goal = targets[row, :n]
+            if turned is not None and turned[row]:  # a turn on top of the target (gaze.GazeSystem)
+                goal = quat_mul(unit_rotations(goal), unit_rotations(world.col("JointTurns", "rot")[row, :n]))
+            steps = solver.advance(ctx.dt, goal, forces, self.max_steps, torques)
             pose[row, :n] = solver.pose()
             pose[row, n:] = 0.0
             count[row] = n
