@@ -1,0 +1,13 @@
+{
+  "name": "nge-web-build",
+  "private": true,
+  "description": "Bundles the browser side (three.js subset, nonoha client, nge modules) into one file in the plugin's static folder.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "three": "0.187.0"
+  }
+}

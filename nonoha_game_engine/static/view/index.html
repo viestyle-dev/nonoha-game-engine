@@ -1,0 +1,99 @@
+<!doctype html>
+<!--
+  The page of an end that only looks (the plugin's template; a workspace may copy it or open it as it is). Open it as
+  …/static/view/index.html (the plugin's static folder is mounted without html=True, so …/static/view/ is not this file):
+    /plugins/nonoha_game_engine/static/view/index.html?graph=<a public graph>
+  ?graph= is needed; without it nothing is connected (there is no default graph). No token is held here: with none the
+  engine gives the anonymous key (an end that only looks), and a #nonoha-token=… is the nonoha client's business.
+  It draws the graph's scene (SceneView) and sounds its table of sounds (connectSounds, nge-audio.js): whether it sounds
+  is the graph's alone (a graph that gives the output `sounds` sends tables; one that gives none sends nothing and no
+  button is shown). A browser lets sound start only from a person's action: while tables come and the AudioContext does
+  not run (not yet, or stopped again), a button is shown and a tap on it starts the sound (player.resume()).
+  ?files=<a graph> reads the sound files in that graph's data folder (engineSource filesGraph; default: ?graph=).
+  ?text=<URL of a module> gives the page's words (default export: key -> sentence, keys in SOUND_TEXT); without it the
+  keys are shown. ?kinds=<URL of a module> gives the drawing of kinds (default export called with registerKind and THREE).
+  window.ngeView holds { client, view, player, joint } for a test.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>nge view</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b0d14; color: #d4d7e8; font: 15px/1.45 system-ui, -apple-system, "Hiragino Sans", sans-serif; overflow: hidden; }
+    canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+    #start { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+             font: inherit; color: #0b0d14; background: #d4d7e8; border: 0; border-radius: 22px; padding: 10px 22px; cursor: pointer; }
+    #start[hidden] { display: none; }
+    #note { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #6c7290; }
+    #note[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <button id="start" type="button" hidden></button>
+  <div id="note" hidden></div>
+  <script type="module">
+    import { THREE, NonohaClient, NgeClient, engineSource, SceneView, SoundPlayer, connectSounds } from '../nge-view.bundle.js';
+
+    const query = new URLSearchParams(location.search);
+    const graph = query.get('graph');
+    let text = null;
+    if (query.get('text')) {
+      try { text = (await import(query.get('text'))).default; } catch (e) { console.warn('view: the words cannot be read', e); }
+    }
+    const say = (key) => (typeof text?.[key] === 'string' ? text[key] : key);
+    if (!graph) {
+      const note = document.getElementById('note');
+      note.textContent = '?graph=';
+      note.hidden = false;
+      throw new Error('view: no ?graph=');
+    }
+
+    const source = engineSource(NonohaClient, { host: location.host, graph, filesGraph: query.get('files') ?? undefined });
+    const now = () => performance.now() / 1000;
+    const client = new NgeClient(source, { now });
+
+    const canvas = document.getElementById('view');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+    const scene = new THREE.Scene();
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x223344, 1.2));
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 100);
+    camera.position.set(0.9, 0.9, 1.2);
+    camera.lookAt(0, 0, 0);
+    const root = new THREE.Group();
+    scene.add(root);
+    const view = new SceneView(THREE, { root });
+    if (query.get('kinds')) {
+      try { (await import(query.get('kinds'))).default?.((name, maker) => view.registerKind(name, maker), THREE); } catch (e) { console.warn('view: the kinds cannot be read', e); }
+    }
+    client.on('catalog', (c) => view.setCatalog(c));
+    client.on('scene', (diff) => view.apply(diff, now()));
+    client.on('error', (e) => console.error('nge:', e));
+
+    // The sound: the one joint (connectSounds) and the button it asks for. The AudioContext is made now (a browser
+    // makes it 'suspended'); nothing sounds until a table comes and a person taps the button.
+    const audioContext = new AudioContext();
+    const player = new SoundPlayer({ audioContext, clock: client });
+    const joint = connectSounds(client, player);
+    const button = document.getElementById('start');
+    button.textContent = say('sound.start');
+    button.addEventListener('click', () => { joint.start(); });
+    joint.onNeedsStart((need) => { button.hidden = !need; });
+
+    client.start();
+    window.ngeView = { client, view, player, joint, source };
+
+    function resize() {
+      const w = innerWidth, h = innerHeight;
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+    addEventListener('resize', resize); resize();
+    renderer.setAnimationLoop(() => { view.frame(client.pcNow(), now()); renderer.render(scene, camera); });
+  </script>
+</body>
+</html>

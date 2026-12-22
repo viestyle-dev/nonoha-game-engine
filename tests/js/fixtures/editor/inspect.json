@@ -1,0 +1,13 @@
+{
+  "format": 1, "epoch": 305419896, "tick": 42, "running": false, "count": 7, "left_out": 1,
+  "entities": [
+    {"id": 1, "name": "ground", "parent": null, "types": ["Transform", "Kind"]},
+    {"id": 2, "name": "car", "parent": 1, "types": ["Transform", "Parent", "Kind", "Velocity"]},
+    {"id": 3, "name": "wheel", "parent": 2, "types": ["Transform", "Parent", "Kind"]},
+    {"id": 4, "name": null, "parent": 2, "types": ["Transform", "Parent"]},
+    {"id": 5, "name": "light", "parent": null, "types": ["Transform"]},
+    {"id": 7, "name": "pole", "parent": 6, "types": ["Transform", "Parent"]}
+  ],
+  "selected": {"2": {"Transform": {"pos": [0, 0.5, 0], "rot": [0, 0, 0, 1], "scale": [1, 1, 1]},
+                     "Parent": {"parent": 1}, "Kind": {"kind": "box"}, "Velocity": {"v": [0.2, 0, 0]}}}
+}

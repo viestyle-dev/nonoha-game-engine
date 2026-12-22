@@ -1,0 +1,192 @@
+<!doctype html>
+<!--
+  The scene editor page. Open it as …/static/editor/index.html (the plugin's static folder is mounted without
+  html=True, so …/static/editor/ is not this file):
+    /plugins/nonoha_game_engine/static/editor/index.html?graph=<the World's graph>#nonoha-token=<token>
+  ?graph= is needed; without it nothing is connected (there is no default graph). The token is the nonoha client's
+  business (it reads #nonoha-token=); the page and the keeper never hold it.
+  ?text=<URL of a module> gives the page's words (default export: key -> sentence, keys in EDITOR_TEXT); without it
+  the keys are shown. ?kinds=<URL of a module> gives the drawing of kinds: its default export is called with
+  registerKind(name, maker) (the SceneView's, nge-three.js) and THREE before the scene comes. ?source=fixture&fixtures=<URL of a folder> runs on fixed JSON (catalog.json, inspect.json,
+  scene.json: the values of scene_full, data.json: the data folder's listings) with no engine; what would be sent is only written down (window.ngeEditor.port.sent).
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nge editor</title>
+  <link rel="icon" href="data:,">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/plugins/nonoha_game_engine/static/vendor/three-0.187.0/three.module.js",
+        "nge/": "/plugins/nonoha_game_engine/static/"
+      }
+    }
+  </script>
+  <style>
+    html, body { margin: 0; height: 100%; background: #12141c; color: #d4d7e8; font: 13px/1.45 system-ui, -apple-system, "Hiragino Sans", sans-serif; }
+    body { display: grid; grid-template-rows: auto 1fr; }
+    #top { display: flex; gap: 14px; align-items: center; padding: 6px 12px; background: #1b1e2a; border-bottom: 1px solid #2b2f40; }
+    #top b { font-weight: 600; }
+    .tag { padding: 1px 8px; border-radius: 9px; background: #2b2f40; }
+    .tag.on { background: #24563a; } .tag.run { background: #6a3d1c; } .tag.err { background: #6a1c24; }
+    #main { display: grid; grid-template-columns: 260px 1fr 320px 250px; min-height: 0; }
+    #main > section { overflow: auto; padding: 8px 10px; border-right: 1px solid #2b2f40; }
+    h2 { font-size: 12px; font-weight: 600; margin: 4px 0 6px; color: #9aa0bd; text-transform: uppercase; letter-spacing: .04em; }
+    ul { list-style: none; margin: 0; padding: 0; } li { padding: 1px 0; cursor: pointer; white-space: nowrap; }
+    li.sel { background: #2d3550; } li .id { color: #6c7290; font-size: 11px; margin-left: 6px; } li .undrawn { color: #c9a640; font-size: 11px; margin-left: 6px; }
+    .inputs input::placeholder { color: #555b78; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.4 ui-monospace, Menlo, monospace; }
+    #note { padding: 40px; font-size: 15px; }
+    #top button { font: inherit; color: inherit; background: #2d3550; border: 1px solid #3d4565; border-radius: 4px; padding: 1px 10px; cursor: pointer; }
+    #top button:disabled { display: none; }
+    #top button#undo:disabled, #top button#redo:disabled { display: inline-block; opacity: .4; cursor: default; }
+    #entity .acts { display: flex; gap: 4px; margin: 4px 0 10px; } #entity button { font: 12px system-ui, sans-serif; color: inherit; background: #2d3550; border: 1px solid #3d4565; border-radius: 3px; padding: 1px 8px; cursor: pointer; }
+    h3 { font-size: 13px; margin: 2px 0 6px; } .dim { color: #6c7290; }
+    fieldset { border: 1px solid #2b2f40; border-radius: 4px; margin: 0 0 8px; padding: 4px 8px 6px; } legend { color: #9aa0bd; padding: 0 4px; }
+    .field { display: grid; grid-template-columns: 56px 1fr; align-items: center; gap: 6px; margin: 2px 0; }
+    .inputs { display: flex; gap: 4px; min-width: 0; }
+    .inputs input, .inputs select, #entity input, #entity select { flex: 1 1 0; min-width: 0; font: 12px ui-monospace, Menlo, monospace; color: inherit; background: #1b1e2a; border: 1px solid #2b2f40; border-radius: 3px; padding: 2px 4px; }
+    #data li.file { display: flex; justify-content: space-between; gap: 6px; cursor: default; }
+    #data button, #data input { font: 12px system-ui, sans-serif; color: inherit; background: #2d3550; border: 1px solid #3d4565; border-radius: 3px; padding: 1px 6px; cursor: pointer; }
+    #data input { background: #1b1e2a; cursor: text; min-width: 0; flex: 1 1 100%; }
+    #data button:disabled { opacity: .4; cursor: default; }
+    #data .acts { display: flex; gap: 4px; flex-wrap: wrap; } #data .save { display: flex; flex-wrap: wrap; gap: 4px; margin: 10px 0 6px; }
+    #main > section#view { position: relative; padding: 0; overflow: hidden; }
+    #view canvas { display: block; }
+    #view .view-note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #555b78; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="top"><b>nge editor</b><span id="graph"></span><span id="conn" class="tag"></span><span id="mode" class="tag"></span><button id="mode-switch" disabled></button><button id="undo" disabled></button><button id="redo" disabled></button><span id="sel-out" class="tag" hidden></span><span id="err" class="tag err" hidden></span></div>
+  <div id="note" hidden></div>
+  <div id="main" hidden>
+    <section><h2 id="h-tree"></h2><ul id="tree"></ul><div id="left-out"></div></section>
+    <section id="view"></section>
+    <section><h2 id="h-entity"></h2><div id="entity"></div><h2 id="h-sel"></h2><div id="sel"></div><h2 id="h-cat"></h2><pre id="cat"></pre></section>
+    <section><h2 id="h-data"></h2><div id="data"></div></section>
+  </div>
+  <script type="module">
+    import { EditorKeeper, engineEnd, fixtureEnd, say, bandOf } from 'nge/editor/nge-editor.js';
+    import { drawTree, drawFields, drawEntity, drawMode, modeOps, switchTo, selectIds, undrawnIds } from 'nge/editor/panels.js';
+    import { drawData, dataLists, DATA_FOLDERS } from 'nge/editor/data-panel.js';
+    import { drawView, markedIds } from 'nge/editor/view-panel.js';
+    import { SceneView } from 'nge/nge-three.js';
+    import * as THREE from 'three';
+
+    const query = new URLSearchParams(location.search);
+    const graph = query.get('graph');
+    const $ = (id) => document.getElementById(id);
+    let TEXT = null;
+    if (query.get('text')) {
+      try { TEXT = (await import(query.get('text'))).default; } catch (e) { console.warn('editor: the words cannot be read', e); }
+    }
+    const t = (key, values) => say(TEXT, key, values);
+
+    if (!graph) {
+      $('note').textContent = t('editor.no-graph');
+      $('note').hidden = false;
+    } else {
+      let port;
+      if (query.get('source') === 'fixture') {
+        const base = query.get('fixtures') ?? './fixtures/';
+        const get = async (f) => (await fetch(new URL(f, new URL(base, location.href)))).json();
+        port = fixtureEnd({ catalog: await get('catalog.json'), inspect: await get('inspect.json'), scene: await get('scene.json'), data: await get('data.json') });
+      } else {
+        const { NonohaClient } = await import('nge/nge-view.bundle.js');
+        port = engineEnd(NonohaClient, { graph });
+      }
+      const keeper = new EditorKeeper({ port });
+      window.ngeEditor = keeper;
+      $('main').hidden = false;
+      $('graph').textContent = query.get('source') === 'fixture' ? `${graph} · ${t('editor.fixture')}` : graph;
+      $('conn').textContent = t('editor.connecting');
+
+      const draw = () => {
+        const doc = keeper.inspect;
+        $('left-out').textContent = doc?.left_out ? t('editor.left-out', { n: doc.left_out }) : '';
+        $('h-tree').textContent = doc ? t('editor.entities', { count: doc.count, shown: doc.entities.length }) : t('editor.not-hidden');
+        // Inspect sends the values of the first max_selected of them: the rest are said on the band
+        $('sel-out').hidden = !(doc?.selected_left_out > 0);
+        $('sel-out').textContent = doc?.selected_left_out > 0 ? t('editor.selected-left-out', { n: doc.selected_left_out }) : '';
+        drawTree($('tree'), doc, { selected: keeper.selected, undrawn: undrawnIds(doc, view.drawn()), pick: (id, add) => keeper.select(selectIds(id, keeper.selected, add)), t });
+        drawEntity($('entity'), doc, { send: (ops) => keeper.edit(ops), made: (r) => { if (r.ids?.new != null) keeper.select([r.ids.new]); }, t });
+        drawFields($('sel'), doc, keeper.catalog, { send: (ops) => keeper.edit(ops), t });
+        drawMode($('mode'), $('mode-switch'), keeper.running, { t });
+      };
+      // the data folder panel: drawn when the lists are read, the selection or the catalog changes (not on each inspect)
+      // the selected entity is the one the fields panel shows (Inspect's selected); the panel is drawn again only when
+      // it changes, so a name being typed is not lost to each inspect
+      let listings = null;
+      let problem = null;
+      let shownFor;
+      const chosen = () => { const ids = Object.keys(keeper.inspect?.selected ?? {}); return ids.length === 1 ? Number(ids[0]) : null; };
+      const drawDataPanel = () => drawData($('data'), listings && dataLists(listings, keeper.prefabs), {
+        problem, selected: (shownFor = chosen()),
+        send: (ops) => keeper.edit(ops).then((r) => { if (r.ok && ops.some((o) => o.op === 'save' || o.op === 'reload')) refresh(); }),
+        refresh: () => refresh(), t,
+      });
+      const refresh = async () => {
+        const got = {};
+        const bad = [];
+        for (const folder of Object.keys(DATA_FOLDERS)) {
+          try { got[folder] = await port.list(folder); } catch (e) { bad.push(`${folder}: ${e.message ?? e}`); }
+        }
+        listings = got;
+        problem = bad.length ? bad.join('; ') : null;
+        drawDataPanel();
+      };
+      // the view: the whole scene, a press selects, Inspect's selected is shown while it is of the world the page knows
+      const view = drawView($('view'), THREE, SceneView, { pick: (id, add) => keeper.select(selectIds(id, keeper.selected, add)), t });
+      view.empty();
+      if (query.get('kinds') && view.view) {
+        try { (await import(query.get('kinds'))).default?.((name, maker) => view.view.registerKind(name, maker), THREE); } catch (e) { console.warn('editor: the kinds cannot be read', e); }
+      }
+      const markView = () => view.mark(markedIds({ inspect: keeper.inspect, epoch: keeper.epoch, sceneEpoch: keeper.scene.epoch }), keeper.inspect);
+      $('mode-switch').onclick = () => { const to = switchTo(keeper.running); if (to) keeper.edit(modeOps(to)); };
+      // undo and redo are the World's (op undo / redo with the page's by): the buttons show the counts of the last reply
+      // that had them and are off at 0. Ctrl/Cmd+Z undoes and Shift+Ctrl/Cmd+Z redoes only while no input has the focus
+      // (in an input it is the input's own undo of the letters)
+      const drawHistory = () => {
+        for (const step of ['undo', 'redo']) { $(step).disabled = !(step === 'undo' ? keeper.canUndo : keeper.canRedo); $(step).textContent = t(`editor.${step}`, { n: keeper.history[step] }); }
+      };
+      $('undo').onclick = () => keeper.undo();
+      $('redo').onclick = () => keeper.redo();
+      document.addEventListener('keydown', (e) => {
+        const typing = e.target instanceof Element && e.target.closest('input, select, textarea, [contenteditable]');
+        if (typing || e.altKey || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'z') return;
+        e.preventDefault();
+        if (e.shiftKey) keeper.redo(); else keeper.undo();
+      });
+      drawHistory();
+
+      keeper
+        .on('connection', (on) => { $('conn').textContent = t(on ? 'editor.connected' : 'editor.closed'); $('conn').className = on ? 'tag on' : 'tag'; })
+        .on('inspect', () => { draw(); markView(); if (chosen() !== shownFor) drawDataPanel(); })
+        .on('selection', () => { draw(); markView(); })
+        .on('history', drawHistory)
+        .on('scene', (diff) => { view.apply(diff, keeper.scene.epoch); markView(); if (diff.created.length || diff.removed.length) draw(); })
+        .on('catalog', (doc) => {
+          view.setCatalog(doc);
+          $('h-cat').textContent = `${t('editor.types', { n: keeper.types.length })} · ${t('editor.prefabs', { n: keeper.prefabs.length })}`;
+          draw();
+          drawDataPanel();
+          $('cat').textContent = keeper.types.map(([name, spec]) => `${name}: ${Object.entries(spec.fields ?? {}).map(([f, s]) => `${f} ${s.dtype}${s.shape?.length ? `[${s.shape}]` : ''}`).join(', ')}`).join('\n');
+        })
+        .on('errors', (e) => {
+          const { text, title } = bandOf(e, t); // dropped bundles and a refused undo or redo are said shortly
+          $('err').hidden = false;
+          $('err').textContent = text;
+          $('err').title = title;
+        })
+        .on('reply', (r) => { if (!r.errors?.length && !r.skipped?.length) $('err').hidden = true; });
+      $('h-entity').textContent = t('editor.entity');
+      $('h-sel').textContent = t('editor.selected');
+      $('h-data').textContent = t('editor.data');
+      keeper.start();
+      refresh();
+    }
+  </script>
+</body>
+</html>

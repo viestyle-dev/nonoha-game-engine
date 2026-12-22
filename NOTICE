@@ -1,0 +1,18 @@
+nonoha-game-engine
+Copyright 2026 VIE, Inc.
+
+This product includes third-party software. Each is distributed under its own
+licence; the files and licence texts are in this repository.
+
+- three.js 0.187.0 (MIT), Copyright 2010-2026 three.js authors.
+  https://github.com/mrdoob/three.js
+  Files: nonoha_game_engine/static/vendor/three-0.187.0/ (unmodified build
+  files, with LICENSE). Parts of it are also inside
+  nonoha_game_engine/static/nge-view.bundle.js (its licence comment is kept
+  at the end of that file).
+
+- nonoha-client-js 1.2.0 (Apache-2.0), Copyright 2026 VIE, Inc.
+  https://github.com/viestyle-dev/nonoha-client-js
+  Files: web/vendor/nonoha-client-js-1.2.0/ (unmodified build, with LICENSE
+  and NOTICE). It is also inside nonoha_game_engine/static/nge-view.bundle.js
+  (its banner is kept at the end of that file).

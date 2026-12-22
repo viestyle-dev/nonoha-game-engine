@@ -1,0 +1,175 @@
+{
+  "hidden": true,
+  "properties": {},
+  "nodes": {
+    "Loaded": {
+      "type": "GraphLoaded",
+      "properties": {}
+    },
+    "StepClock": {
+      "type": "HiResClock",
+      "properties": {}
+    },
+    "World": {
+      "type": "World",
+      "properties": {}
+    },
+    "SpawnerSystem": {
+      "type": "SpawnerSystem",
+      "properties": {}
+    },
+    "TimedSystem": {
+      "type": "TimedSystem",
+      "properties": {}
+    },
+    "LifetimeSystem": {
+      "type": "LifetimeSystem",
+      "properties": {}
+    },
+    "HierarchySystem": {
+      "type": "HierarchySystem",
+      "properties": {}
+    },
+    "Delivery": {
+      "type": "Delivery",
+      "properties": {}
+    },
+    "Inspect": {
+      "type": "Inspect",
+      "properties": {}
+    }
+  },
+  "inputs": {
+    "edit": {
+      "types": [
+        "str"
+      ]
+    },
+    "select": {
+      "types": [
+        "str"
+      ]
+    }
+  },
+  "outputs": {
+    "scene": {
+      "types": [
+        "u32[4]",
+        "u32",
+        "u32",
+        "u16[2]",
+        "f32[2]",
+        "i16[10]",
+        "f32[4]"
+      ]
+    },
+    "scene_full": {
+      "types": [
+        "u32[4]",
+        "u32",
+        "u32",
+        "u16[2]",
+        "f32[2]",
+        "i16[10]",
+        "f32[4]"
+      ]
+    },
+    "signals": {
+      "types": [
+        "u32[2]",
+        "f64",
+        "f32"
+      ]
+    },
+    "catalog": {
+      "types": [
+        "str"
+      ]
+    },
+    "stats": {
+      "types": [
+        "f32[8]"
+      ]
+    },
+    "edited": {
+      "types": [
+        "str"
+      ]
+    },
+    "inspect": {
+      "types": [
+        "str"
+      ]
+    }
+  },
+  "edges": [
+    {
+      "source": "Loaded.loaded",
+      "target": "StepClock.enabled"
+    },
+    {
+      "source": "StepClock.tick",
+      "target": "World.tick"
+    },
+    {
+      "source": "World.update",
+      "target": "SpawnerSystem.step"
+    },
+    {
+      "source": "SpawnerSystem.step",
+      "target": "TimedSystem.step"
+    },
+    {
+      "source": "TimedSystem.step",
+      "target": "LifetimeSystem.step"
+    },
+    {
+      "source": "World.late",
+      "target": "HierarchySystem.step"
+    },
+    {
+      "source": "World.publish",
+      "target": "Delivery.step"
+    },
+    {
+      "source": "Delivery.scene",
+      "target": ".scene"
+    },
+    {
+      "source": "Delivery.scene_full",
+      "target": ".scene_full"
+    },
+    {
+      "source": "Delivery.signals",
+      "target": ".signals"
+    },
+    {
+      "source": "Delivery.catalog",
+      "target": ".catalog"
+    },
+    {
+      "source": "Delivery.stats",
+      "target": ".stats"
+    },
+    {
+      "source": "Delivery.step",
+      "target": "Inspect.step"
+    },
+    {
+      "source": ".edit",
+      "target": "World.edit"
+    },
+    {
+      "source": ".select",
+      "target": "Inspect.select"
+    },
+    {
+      "source": "World.edited",
+      "target": ".edited"
+    },
+    {
+      "source": "Inspect.inspect",
+      "target": ".inspect"
+    }
+  ]
+}

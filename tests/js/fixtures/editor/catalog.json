@@ -1,0 +1,17 @@
+{
+  "kinds": ["none", "box", "ball"],
+  "prefabs": ["car", "wheel"],
+  "format": 2,
+  "schema": {
+    "Transform": {"persist": true, "fields": {
+      "pos": {"dtype": "float32", "shape": [3], "default": [0, 0, 0]},
+      "rot": {"dtype": "float32", "shape": [4], "default": [0, 0, 0, 1]},
+      "scale": {"dtype": "float32", "shape": [3], "default": [1, 1, 1]}}},
+    "Parent": {"persist": true, "fields": {"parent": {"dtype": "uint32", "shape": [], "default": 0}}},
+    "Kind": {"persist": true, "fields": {"kind": {"dtype": "uint16", "shape": [], "default": 0, "names": "kinds"}}},
+    "Velocity": {"persist": true, "fields": {"v": {"dtype": "float32", "shape": [3], "default": [0, 0, 0]}}}
+  },
+  "scene": ["ids", "kind", "t0", "pos", "rot", "scale", "flags"],
+  "steps": {"pos": 0.001, "rot": 3.0518509475997192e-05, "scale": 0.001},
+  "limits": {"max_public_entities": 64, "scene_max_hz": 2.0, "keyframe_s": 10.0, "signals_hz": 5.0, "globals_n": 4}
+}

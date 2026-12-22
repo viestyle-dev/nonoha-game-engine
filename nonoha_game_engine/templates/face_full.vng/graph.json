@@ -1,0 +1,31 @@
+{
+  "properties": {},
+  "nodes": {
+    "Proxy": {
+      "type": "GraphProxy",
+      "properties": {
+        "graph_name": "world"
+      }
+    }
+  },
+  "inputs": {},
+  "outputs": {
+    "scene": {
+      "types": [
+        "u32[4]",
+        "u32",
+        "u32",
+        "u16[2]",
+        "f32[2]",
+        "i16[10]",
+        "f32[4]"
+      ]
+    }
+  },
+  "edges": [
+    {
+      "source": "Proxy.scene_full",
+      "target": ".scene"
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "format": 1,
+  "components": {
+    "LocalTransform": {
+      "persist": true,
+      "requires": ["LocalToWorld"],
+      "fields": {
+        "pos": {"dtype": "float32", "shape": [3]},
+        "rot": {"dtype": "float32", "shape": [4], "default": [0, 0, 0, 1]},
+        "scale": {"dtype": "float32", "shape": [3], "default": [1, 1, 1]}
+      }
+    },
+    "Parent": {
+      "persist": true,
+      "fields": {"parent": {"dtype": "uint32"}}
+    },
+    "LocalToWorld": {
+      "public": true,
+      "fields": {
+        "pos": {"dtype": "float32", "shape": [3]},
+        "rot": {"dtype": "float32", "shape": [4], "default": [0, 0, 0, 1]},
+        "scale": {"dtype": "float32", "shape": [3], "default": [1, 1, 1]}
+      }
+    },
+    "Renderable": {
+      "public": true,
+      "persist": true,
+      "requires": ["Timed"],
+      "fields": {"kind": {"dtype": "uint16", "names": "kinds"}, "flags": {"dtype": "uint16"}}
+    },
+    "Timed": {
+      "public": true,
+      "fields": {"t0": {"dtype": "float32"}, "duration": {"dtype": "float32"}}
+    },
+    "Params": {
+      "public": true,
+      "persist": true,
+      "fields": {"values": {"dtype": "float32", "shape": [4]}}
+    },
+    "Lifetime": {
+      "fields": {"until": {"dtype": "float64"}}
+    },
+    "SpawnRequest": {
+      "command": true,
+      "fields": {
+        "prefab": {"dtype": "uint16"},
+        "pos": {"dtype": "float32", "shape": [3]},
+        "params": {"dtype": "float32", "shape": [4]}
+      }
+    },
+    "Start": {
+      "command": true,
+      "fields": {"duration": {"dtype": "float32"}}
+    }
+  }
+}

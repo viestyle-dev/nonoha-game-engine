@@ -1,0 +1,122 @@
+<!doctype html>
+<!--
+  A page for trying a renderer that draws every tick, on the same machine as the engine. Open it as
+    /plugins/nonoha_game_engine/static/host/index.html?graph=<a public graph>
+  The graph gives scene, signals and catalog at the world's tick rate (a Delivery whose limits are as high as the tick
+  rate) and takes the inputs `presented` (the node Presented) and, for ?clock=frame, `advance` (a World's tick).
+  It connects with the delivery 'all', draws with SceneView (smoothS 0: a thing is drawn where its tick put it), holds a
+  scene back until its tick is whole (TickAssembler), shows the number of the tick drawn, and says each newly shown tick
+  to the engine (Presenter).
+  ?clock=engine (default): the engine's own clock steps the world; the page draws the newest whole tick.
+  ?clock=frame: each display frame (requestAnimationFrame) sends `advance`: one frame, one tick.
+  ?probe=<kind name>: the x of the first thing of that kind, as drawn, is kept beside each frame (to compare the
+  picture with the tick's number afterwards).
+  ?drag=orbit: a drag turns the camera about the point it looks at (the scene editor's); the default (look) turns it about
+  where it stands. The keys walk (nge-viewpoint.js KEYMAP: W A S D or the arrows, Q E down and up, Shift faster, R back
+  to the start); the wheel brings it near the point it looks at. The camera is the page's (not the engine's).
+  ?eye=x,y,z&target=x,y,z: where the camera starts and what it looks at (metres; default 0,1.6,6.5 and 0,0.3,0). ?far=<metres>: how far it sees (default 100). ?kinds=<module>: what each kind looks like (as the view page's).
+  window.ngeHost holds { client, view, assembler, presenter, orbit, camera(), record() } for a test or a measurement.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nge host renderer</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b0d14; color: #d4d7e8; font: 15px/1.45 ui-monospace, Menlo, monospace; overflow: hidden; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #hud { position: fixed; left: 12px; top: 10px; white-space: pre; }
+    #tick { font-size: 34px; }
+    #keys { position: fixed; left: 12px; bottom: 10px; white-space: pre; opacity: 0.7; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <div id="hud"><div id="tick">–</div><div id="detail">?graph=</div></div>
+  <div id="keys">W A S D / ↑ ↓: walk   ← →: turn   Q E: down, up   Shift: faster   drag: look   wheel: nearer   R: start</div>
+  <script type="module">
+    import { THREE, NonohaClient, NgeClient, engineSource, SceneView } from '../nge-view.bundle.js';
+    import { TickAssembler, Presenter, tickValues } from '../nge-host.js';
+    import { Orbit, bindViewpoint, startFrom } from '../nge-viewpoint.js';
+
+    const query = new URLSearchParams(location.search);
+    const graph = query.get('graph');
+    if (!graph) throw new Error('host: no ?graph=');
+    const clock = query.get('clock') === 'frame' ? 'frame' : 'engine';
+    const probeKind = query.get('probe');
+
+    const now = () => performance.now() / 1000;
+    const source = engineSource(NonohaClient, { host: location.host, graph, delivery: 'all' });
+    const client = new NgeClient(source, { now });
+
+    const canvas = document.getElementById('view');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+    const scene = new THREE.Scene();
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x223344, 1.2));
+    scene.add(new THREE.GridHelper(8, 8, 0x39405c, 0x23283c));
+    const far = Number(query.get('far')); // ?far=<metres>: how far the camera sees (a world wider than the default)
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.01, far > 0.01 ? far : 100);
+    // where the camera starts (R comes back here): ?eye= and ?target=, else above the floor, in front of the world's middle
+    const START = startFrom(query, { eye: [0, 1.6, 6.5], target: [0, 0.3, 0] });
+    const orbit = new Orbit({ drag: query.get('drag') === 'orbit' ? 'orbit' : 'look' });
+    const toStart = () => orbit.lookFrom(START.eye, START.target);
+    toStart();
+    orbit.place(camera);
+    const viewpoint = bindViewpoint(canvas, orbit, { changed: () => orbit.place(camera), keys: window, reset: toStart });
+    const cameraNow = () => {
+      const d = camera.getWorldDirection(new THREE.Vector3());
+      return { position: camera.position.toArray(), direction: d.toArray(), target: [...orbit.target], r: orbit.r, theta: orbit.theta, phi: orbit.phi };
+    };
+    const root = new THREE.Group();
+    scene.add(root);
+    const view = new SceneView(THREE, { root, smoothS: 0 });
+    if (query.get('kinds')) { // ?kinds=<module>: its default export registers what each kind looks like (as the view page's)
+      try { (await import(query.get('kinds'))).default?.((name, maker) => view.registerKind(name, maker), THREE); } catch (e) { console.warn('host: the kinds cannot be read', e); }
+    }
+    client.on('catalog', (c) => view.setCatalog(c));
+    client.on('error', (e) => console.error('nge:', e));
+    const assembler = new TickAssembler(client, { apply: (diff) => view.apply(diff, now()), now });
+    const send = (portName, values) => source.client.dispatchInput({ portName, values });
+    const presenter = new Presenter({ send: (values) => send('presented', values), now });
+    client.start();
+
+    const probe = () => {
+      if (!probeKind) return null;
+      for (const a of view.activities.values()) if (view.kindName(a.row.kind) === probeKind) return a.object.position.x;
+      return null;
+    };
+    const tickEl = document.getElementById('tick'), detailEl = document.getElementById('detail');
+    let advanced = 0;
+    window.ngeHost = {
+      client, view, assembler, presenter, source, orbit, viewpoint, camera: cameraNow,
+      record: () => ({ clock, graph, frames: presenter.frames, arrivals: assembler.arrivals, counts: { ...presenter.counts },
+        assembled: { ...assembler.counts }, client: { ...client.counts }, advanced, visibility: document.visibilityState,
+        partial: client.state.partial, entities: client.state.entities.size, timeOrigin: performance.timeOrigin, camera: cameraNow() }),
+    };
+
+    function resize() {
+      renderer.setSize(innerWidth, innerHeight, false);
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+    }
+    addEventListener('resize', resize); resize();
+    let lastMs = null;
+    renderer.setAnimationLoop((ms) => {
+      viewpoint.tick(lastMs === null ? 0 : Math.min(0.1, (ms - lastMs) / 1000)); // a long pause does not walk far
+      lastMs = ms;
+      const current = assembler.current;
+      // drawn by the tick's own time (not by a clock here): what appears and disappears is the tick's too
+      view.frame(current ? current.time : null, now());
+      renderer.render(scene, camera);
+      presenter.frame(current, probe(), ms / 1000);
+      if (clock === 'frame' && send('advance', tickValues())) advanced++;
+      const c = presenter.counts;
+      tickEl.textContent = current ? `tick ${current.tick}` : '–';
+      detailEl.textContent = `${graph}  clock=${clock}  rev ${current ? current.rev : '–'}\n` +
+        `frames ${c.frames}  shown ${c.shown}  repeated ${c.repeated}  passed over ${c.passedOver}`;
+    });
+  </script>
+</body>
+</html>

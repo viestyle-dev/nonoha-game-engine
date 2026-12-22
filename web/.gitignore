@@ -1,0 +1,3 @@
+# made by npm ci and node build.mjs here (never commit)
+node_modules/
+meta.json
