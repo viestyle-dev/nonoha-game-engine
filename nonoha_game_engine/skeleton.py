@@ -5,7 +5,10 @@
   rest transform is taken in its parent joint's frame, through the nodes between them that are not joints. A node with
   a ``matrix`` or a scale other than 1 is not read (ValueError). Springs are the joints a VRM lists for its secondary
   motion (VRM 1.0: the joints of ``VRMC_springBone``; VRM 0.x: the bones of ``secondaryAnimation`` and the joints under
-  them) and the joints whose name holds one of ``spring_names``.
+  them) and the joints whose name holds one of ``spring_names``. Constraints are the joints' ``VRMC_node_constraint``
+  (roll, aim, rotation; ``joint_constraints``) whose source is a joint too, in the order they are solved; a constraint
+  that is not one of the three, has an axis or weight out of the extension's range, or constraints that wait on each
+  other: ValueError.
 - ``model_table(entries)``: ``(names, defs)`` of the resource table's list ``models`` (``requests.load_resources``):
   each entry is ``{"name", "file", ...}``; ``file`` is a path in the data folder; the other keys (``springs``,
   ``gains``, ``radii``: what ``articulation`` reads) are passed on.
@@ -20,14 +23,26 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-Vec3 = tuple[float, float, float]
-Quat = tuple[float, float, float, float]  # x, y, z, w (the glTF order)
+from .joint_constraints import (
+    KINDS,
+    JointConstraint,
+    Kind,
+    Quat,
+    Vec3,
+    quat_product,
+    rotate,
+)
+
 Transform = tuple[Vec3, Quat]
 
 GLB_MAGIC = b"glTF"
 CHUNK_JSON = 0x4E4F534A
 MODEL_SUFFIXES = (".glb", ".gltf", ".vrm")
 IDENTITY: Transform = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+ROLL_AXES: dict[str, Vec3] = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
+AIM_AXES: dict[str, Vec3] = {"PositiveX": (1.0, 0.0, 0.0), "NegativeX": (-1.0, 0.0, 0.0),
+                             "PositiveY": (0.0, 1.0, 0.0), "NegativeY": (0.0, -1.0, 0.0),
+                             "PositiveZ": (0.0, 0.0, 1.0), "NegativeZ": (0.0, 0.0, -1.0)}
 
 
 @dataclass(frozen=True)
@@ -38,6 +53,7 @@ class JointTable:
     rotations: tuple[Quat, ...]  # rest rotation in the parent joint's frame (in the model's frame for a root)
     humanoid: dict[str, int]  # a VRM humanoid bone's name -> its joint
     springs: tuple[int, ...]  # the joints that swing toward their rest rotation
+    constraints: tuple[JointConstraint, ...] = ()  # in the order they are solved
 
     def __len__(self) -> int:
         return len(self.names)
@@ -57,24 +73,10 @@ def read_gltf(path: Path) -> dict:
     raise ValueError(f"{path}: a glb without a JSON chunk")
 
 
-def _quat_mul(a: Quat, b: Quat) -> Quat:
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return (aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-            aw * bw - ax * bx - ay * by - az * bz)
-
-
-def _rotate(q: Quat, v: Vec3) -> Vec3:
-    x, y, z, _ = _quat_mul(_quat_mul(q, (v[0], v[1], v[2], 0.0)), (-q[0], -q[1], -q[2], q[3]))
-    return (x, y, z)
-
-
 def _compose(outer: Transform, inner: Transform) -> Transform:
     (to, qo), (ti, qi) = outer, inner
-    moved = _rotate(qo, ti)
-    return (to[0] + moved[0], to[1] + moved[1], to[2] + moved[2]), _quat_mul(qo, qi)
+    moved = rotate(qo, ti)
+    return (to[0] + moved[0], to[1] + moved[1], to[2] + moved[2]), quat_product(qo, qi)
 
 
 def _node_transform(node: dict, index: int) -> Transform:
@@ -112,6 +114,57 @@ def _spring_nodes(doc: dict, nodes: list) -> set[int]:
     return found
 
 
+def _constraints(nodes: list, index_of: dict[int, int], parents: list[int]) -> tuple[JointConstraint, ...]:
+    """The ``VRMC_node_constraint`` of the joints whose source is a joint too, sorted so that a constraint comes after
+    those whose destination is its source or above it (and, for an aim, above its destination)."""
+    found: list[JointConstraint] = []
+    for node, entry in enumerate(nodes):
+        written = entry.get("extensions", {}).get("VRMC_node_constraint", {}).get("constraint")
+        if written is None:
+            continue
+        kinds: list[Kind] = [k for k in KINDS if k in written]
+        if len(kinds) != 1:
+            raise ValueError(f"node {node}: a constraint is one of {', '.join(KINDS)}")
+        kind = kinds[0]
+        values = written[kind]
+        source = int(values["source"])
+        if source == node:
+            raise ValueError(f"node {node}: a constraint's source is not its own node")
+        weight = float(values.get("weight", 1.0))
+        if not 0.0 <= weight <= 1.0:
+            raise ValueError(f"node {node}: a constraint's weight is from 0 to 1")
+        axes = ROLL_AXES if kind == "roll" else AIM_AXES if kind == "aim" else {"": (0.0, 0.0, 0.0)}
+        axis = axes.get(values.get("rollAxis" if kind == "roll" else "aimAxis", ""))
+        if axis is None:
+            raise ValueError(f"node {node}: the {kind} axis is one of {', '.join(axes)}")
+        if node not in index_of or source not in index_of:  # a node no skin moves turns nothing that is drawn
+            continue
+        found.append(JointConstraint(kind, index_of[node], index_of[source], axis, weight,
+                                     _node_transform(entry, node)[1],
+                                     _node_transform(nodes[source], source)[1]))
+
+    def above(joint: int) -> set[int]:
+        up, out = parents[joint], set()
+        while up >= 0:
+            out.add(up)
+            up = parents[up]
+        return out
+
+    after = {c.joint: {c.source} | above(c.source) | (above(c.joint) if c.kind == "aim" else set()) for c in found}
+    ordered: list[JointConstraint] = []
+    done: set[int] = set()
+    waiting = sorted(found, key=lambda c: c.joint)
+    while waiting:
+        ready = [c for c in waiting if not (after[c.joint] & ({w.joint for w in waiting} - done - {c.joint}))]
+        if not ready:
+            raise ValueError("the constraints of joints " + ", ".join(str(c.joint) for c in waiting)
+                             + " wait on each other")
+        ordered.extend(ready)
+        done.update(c.joint for c in ready)
+        waiting = [c for c in waiting if c.joint not in done]
+    return tuple(ordered)
+
+
 def joint_table(doc: dict, spring_names: tuple[str, ...] = ()) -> JointTable:
     """The joints of every skin of ``doc`` (a glTF JSON), parents before children (then by node number)."""
     nodes = doc["nodes"]
@@ -145,13 +198,15 @@ def joint_table(doc: dict, spring_names: tuple[str, ...] = ()) -> JointTable:
     by_node = _spring_nodes(doc, nodes)
     springs = tuple(i for i, node in enumerate(ordered)
                     if node in by_node or any(part and part in names[i] for part in spring_names))
+    parents = [-1 if found[n][0] == -1 else index_of[found[n][0]] for n in ordered]
     return JointTable(
         names=names,
-        parents=tuple(-1 if found[n][0] == -1 else index_of[found[n][0]] for n in ordered),
+        parents=tuple(parents),
         offsets=tuple(found[n][1][0] for n in ordered),
         rotations=tuple(found[n][1][1] for n in ordered),
         humanoid={name: index_of[node] for name, node in _humanoid_nodes(doc).items() if node in index_of},
         springs=springs,
+        constraints=_constraints(nodes, index_of, parents),
     )
 
 

@@ -26,6 +26,11 @@ An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs
 {kind: [hz, damping ratio]}, "radii": {kind: metres}, "gravity": {kind: 0..1}}``; a kind not written takes
 ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity.
 
+Constraints: the joint table's constraints (a VRM's ``VRMC_node_constraint``: roll, aim, rotation; ``joint_constraints``)
+give their joints' rotations from the solved pose, in the pose the node writes. A constrained joint's body is driven
+toward the rotation its constraint gave in the step before, so the joints hung on it (a sleeve's springs) swing with it;
+its target is not read.
+
 Clips: an entity with ``Animator`` (``anim``) whose clip has joint tracks gets their rotations as its targets before it
 is solved: a joint named by a VRM humanoid bone or by its node name, a turn in the model's frame made relative to the
 joint's rest rotation (``model_to_rest``). Joints the clip does not name keep the targets written to them.
@@ -46,6 +51,7 @@ import numpy as np
 from nonoha_core.data_type import PropertyDataType
 
 from . import datafiles
+from .joint_constraints import JointConstraints
 from .skeleton import MODEL_SUFFIXES, JointTable, read_joint_table
 from .step import PHASE_UPDATE
 from .system_node import SystemNode
@@ -158,6 +164,8 @@ class Body:
         self.joint_of = {**{name: i for i, name in enumerate(table.names)}, **table.humanoid}  # a name -> its joint
         self.roots = np.flatnonzero(self.parents < 0)
         self.moving = np.flatnonzero(self.parents >= 0)
+        self.constraints = JointConstraints(table.constraints, table.parents, table.offsets, table.rotations)
+        self.constrained = np.array(self.constraints.joints, dtype=np.int64)
 
         # a joint's body runs from the joint to the mean of its children (a tip: on along its own offset, half as long)
         tip = np.zeros((n, 3))
@@ -249,11 +257,14 @@ class Solver:
         self.bodies = np.array([mj_name2id(self.model, mjtObj.mjOBJ_BODY, f"b{i}") for i in range(body.size)],
                                dtype=np.int64)
         self.carry = 0.0  # seconds of the world not solved yet
+        self._pose = self._solved()
 
     def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int) -> int:
         """Solve ``dt`` seconds (and the carry) toward ``targets`` (size × 4), pushed by ``forces`` (size × 3). Returns
-        the steps taken."""
-        self.model.qpos_spring[self.qpos] = unit_rotations(targets[self.body.moving])[:, XYZW_TO_WXYZ]
+        the steps taken. A constrained joint's body is driven toward its last constrained rotation instead."""
+        targets = unit_rotations(targets)
+        targets[self.body.constrained] = self._pose[self.body.constrained]
+        self.model.qpos_spring[self.qpos] = targets[self.body.moving][:, XYZW_TO_WXYZ]
         self.data.xfrc_applied[self.bodies, :3] = forces
         self.carry += max(float(dt), 0.0)
         steps = min(int(self.carry / self.h + 1e-9), max_steps)
@@ -262,13 +273,22 @@ class Solver:
         self.carry -= steps * self.h
         if self.carry >= self.h:  # more than max_steps behind: the time beyond is dropped
             self.carry = 0.0
+        if steps:
+            self._pose = self._solved()
         return steps
 
     def pose(self) -> np.ndarray:
-        """The rotation of each joint relative to its rest rotation (size × 4, x y z w); the identity for a root."""
+        """The rotation of each joint relative to its rest rotation (size × 4, x y z w), its constraint's for a
+        constrained joint; the identity for a root."""
+        return self._pose.copy()
+
+    def _solved(self) -> np.ndarray:
         out = np.zeros((self.body.size, 4))
         out[:, 3] = 1.0
         out[self.body.moving] = self.data.qpos[self.qpos][:, WXYZ_TO_XYZW]
+        if len(self.body.constraints):
+            given = self.body.constraints.apply(out.tolist())
+            out[self.body.constrained] = [given[j] for j in self.body.constraints.joints]
         return out
 
 

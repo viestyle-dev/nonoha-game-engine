@@ -176,6 +176,12 @@ names) and `model_defs` (the rest of each entry), so a page loads the same file.
   name a joint by its VRM humanoid bone or its node name, with rotations in the model's frame. `Articulation` writes
   them to the targets of an entity whose `Animator` plays the clip, made relative to each joint's rest rotation, so one
   clip plays on any model with those joints. The other joints keep their targets.
+- Constraints: a model's joints with a VRM node constraint (`VRMC_node_constraint` 1.0: `roll`, `aim`, `rotation`; a
+  twist bone, a sleeve or a shoulder that follows the arm) are given their rotation by it, from the solved pose, in the
+  `JointPose` the node writes; their targets are not read. A constrained joint's body is driven toward that rotation,
+  so the joints hung on it (a sleeve's springs) swing with it. Constraints are solved after the ones that turn their
+  source (or, for an aim, what is above it); a constraint whose source or destination is not a joint of a skin is not
+  read ([`joint_constraints.py`](../nonoha_game_engine/joint_constraints.py)).
 - Time: the tick's `dt` is solved in steps of `1 / hz` seconds (property `hz`, 60), the rest going on to the next
   tick; at most `max_steps` (4) steps are taken in one tick and the time beyond is dropped.
 - `PoseBundle` (publish) sends the poses to the pages as one small value ([delivery.md](delivery.md#pose)); a page
