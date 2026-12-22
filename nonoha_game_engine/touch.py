@@ -3,8 +3,8 @@
 ``Viewers`` takes, on its input ``viewer`` (f32[12], one row per viewer), what a page sends of the person in front of
 it: the viewer's number, the eye's position, whether a finger presses, and the line under the finger (``VIEWER``,
 in the world's frame: the root the page draws the world under). Each viewer is an entity with ``Viewer`` and
-``LocalTransform`` at the eye, and ``Renderable`` of the kind named by the property ``kind`` when the resource table
-has it (so a page can show where the viewers are). A viewer that sends nothing for ``timeout`` seconds is taken out.
+``LocalTransform`` at the eye, and ``Renderable`` of the kind named by the property ``kind`` (with ``Params``, so it is
+a row of the scene) when the resource table has it (so a page can show where the viewers are). A viewer that sends nothing for ``timeout`` seconds is taken out.
 
 ``RayHit`` tests the line of each pressing viewer against the capsules of the ``Articulated`` entities
 (``JointCapsules``, written by ``Articulation`` after its tick, so the test is on the pose of the tick before), as
@@ -61,7 +61,7 @@ class ViewersSystem(SystemNode):
 
     NODE_TYPE = "Viewers"
     PHASES = (PHASE_UPDATE,)
-    COMPONENTS: ClassVar[dict] = {"Viewer": VIEWER_TYPE, "LocalTransform": {}, "Renderable": {}}
+    COMPONENTS: ClassVar[dict] = {"Viewer": VIEWER_TYPE, "LocalTransform": {}, "Renderable": {}, "Params": {}}
     PROPERTIES: ClassVar[dict] = {
         "kind": {"description": "The kind (of the resource table's kinds) viewers are drawn as; empty: not drawn",
                  "data_type": "str", "default_value": "viewer"},
@@ -113,6 +113,7 @@ class ViewersSystem(SystemNode):
                 world.add(entity, "LocalTransform")
                 if kind is not None:
                     world.add(entity, "Renderable", kind=kind)
+                    world.add(entity, "Params")
             world.add(entity, "Viewer", number=number, touch=int(value[VIEWER["touch"]] > 0.5),
                       origin=value[VIEWER["origin"]], dir=value[VIEWER["dir"]], seen=ctx.now)
             world.col("LocalTransform", "pos")[world.indices(entity)] = value[VIEWER["eye"]]

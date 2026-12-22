@@ -16,6 +16,7 @@ from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.articulation import ArticulationSystem
 from nonoha_game_engine.ecs import World
 from nonoha_game_engine.schema import SCHEMA
+from nonoha_game_engine.snapshot import SCENE_FORM, form_components
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
 from nonoha_game_engine.touch import (
     VIEWER_VALUES,
@@ -110,6 +111,7 @@ def test_a_viewer_is_an_entity_at_its_eye_drawn_as_the_kind_and_taken_out_after_
     assert world.col("Viewer", "number")[row] == 3
     assert world.col("LocalTransform", "pos")[row].tolist() == pytest.approx([0.1, 1.6, 0.8])
     assert world.has("Renderable")[row] and world.col("Renderable", "kind")[row] == 1
+    assert all(world.has(name)[row] for name in form_components(SCENE_FORM))  # a row of the scene the pages draw
     chain.tick(row=viewer_row(3, (0.2, 1.6, 0.8)))
     assert len(world.view("Viewer")) == 1  # the same viewer: the same entity
     chain.tick(int(2.0 / DT) + 2)  # nothing comes for longer than the timeout
