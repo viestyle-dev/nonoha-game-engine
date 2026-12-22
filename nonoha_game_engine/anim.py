@@ -7,6 +7,11 @@ A clip is the file ``anims/<name>.anim.json`` of the data folder, read through t
      "tracks": [{"path": "arm", "type": "LocalTransform", "field": "rot", "interp": "nlerp",
                  "times": [0, 1, 2], "values": [[0, 0, 0, 1], [0, 0.7071, 0, 0.7071], [0, 0, 0, 1]]}]}
 
+- A track can name a joint of a model instead of a field: ``{"joint": "leftUpperArm", "interp": "nlerp", "times": [...],
+  "values": [...]}``. ``joint`` is a VRM humanoid bone's name or a joint's node name; a row is a rotation in the model's
+  frame (the joint's rest rotation turned by it, the VRM animation form), so one clip plays on any model that has the
+  joints. Only ``nlerp``; no ``path``, ``type`` or ``field``. ``AnimationSystem`` passes joint tracks over;
+  ``articulation.ArticulationSystem`` turns them into the entity's ``JointTargets``.
 - ``duration``: seconds, above 0. ``tracks``: one or more. ``path``: the names of the children from the animated
   entity down, joined by ``/`` (``""``: the entity itself; the rule of ``overrides`` in a scene). ``type``/``field``: the
   field written. ``interp``: ``linear``, ``step`` or ``nlerp`` (a quaternion x, y, z, w; 4 values). Which one is used is
@@ -66,6 +71,7 @@ class Track:
     interp: str
     times: np.ndarray  # (m,) float64, rising
     values: np.ndarray  # (m, k) float64
+    joint: str = ""  # a joint track: the joint's name (path, type and field are "")
 
 
 @dataclass(frozen=True)
@@ -97,6 +103,15 @@ def _track(t, i: int, duration: float) -> Track:
     where = f"track {i}"
     if not isinstance(t, dict):
         raise ClipError(f"{where}: a track is a JSON object")
+    if "joint" in t:
+        if not isinstance(t["joint"], str) or not t["joint"]:
+            raise ClipError(f"{where}: 'joint' is a joint's name")
+        if any(key in t for key in ("path", "type", "field")):
+            raise ClipError(f"{where}: a joint track has no 'path', 'type' or 'field'")
+        if t.get("interp") != "nlerp":
+            raise ClipError(f"{where}: a joint track is 'nlerp', got {t.get('interp')!r}")
+        times, values = _rows(t, where, duration)
+        return Track("", "", "", "nlerp", times, values, t["joint"])
     for key in ("path", "type", "field", "interp"):
         if not isinstance(t.get(key), str):
             raise ClipError(f"{where}: {key!r} is a text")
@@ -104,6 +119,12 @@ def _track(t, i: int, duration: float) -> Track:
         raise ClipError(f"{where}: 'type' and 'field' are names")
     if t["interp"] not in INTERPS:
         raise ClipError(f"{where}: 'interp' is one of {list(INTERPS)}, got {t['interp']!r}")
+    times, values = _rows(t, where, duration)
+    return Track(t["path"], t["type"], t["field"], t["interp"], times, values)
+
+
+def _rows(t: dict, where: str, duration: float) -> tuple[np.ndarray, np.ndarray]:
+    """The times and values of the track ``t``, checked."""
     times, values = t.get("times"), t.get("values")
     if not isinstance(times, list) or not times or not all(_number(x) for x in times):
         raise ClipError(f"{where}: 'times' is a list of seconds")
@@ -118,13 +139,14 @@ def _track(t, i: int, duration: float) -> Track:
         raise ClipError(f"{where}: the rows of 'values' are as long as each other")
     if t["interp"] == "nlerp" and k != 4:
         raise ClipError(f"{where}: 'nlerp' takes rows of 4 (a quaternion x, y, z, w), got {k}")
-    return Track(t["path"], t["type"], t["field"], t["interp"],
-                 np.asarray(times, dtype=np.float64), np.asarray(values, dtype=np.float64))
+    return np.asarray(times, dtype=np.float64), np.asarray(values, dtype=np.float64)
 
 
 def fit(clip: Clip, world) -> None:
-    """``ClipError`` when a track of ``clip`` does not fit the fields of ``world``."""
+    """``ClipError`` when a track of ``clip`` does not fit the fields of ``world`` (joint tracks are not fields)."""
     for i, tr in enumerate(clip.tracks):
+        if tr.joint:
+            continue
         ctype = world.types.get(tr.type)
         if ctype is None:
             raise ClipError(f"track {i}: the world has no type {tr.type!r}")
@@ -215,6 +237,8 @@ def animate(world, ctx, warn) -> None:
         if len(mine) == 0:
             continue
         for i, tr in enumerate(clip.tracks):
+            if tr.joint:
+                continue  # the Articulation's
             values = sample(tr, u)
             if tr.path == "":
                 targets = mine

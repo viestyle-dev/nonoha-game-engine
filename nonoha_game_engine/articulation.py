@@ -26,6 +26,10 @@ An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs
 {kind: [hz, damping ratio]}, "radii": {kind: metres}, "gravity": {kind: 0..1}}``; a kind not written takes
 ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity.
 
+Clips: an entity with ``Animator`` (``anim``) whose clip has joint tracks gets their rotations as its targets before it
+is solved: a joint named by a VRM humanoid bone or by its node name, a turn in the model's frame made relative to the
+joint's rest rotation (``model_to_rest``). Joints the clip does not name keep the targets written to them.
+
 Time: the world's ``ctx.dt`` is solved in steps of ``1 / hz`` seconds; what is left goes on to the next tick, and at
 most ``max_steps`` steps are taken in one tick (the time beyond is dropped, so a stalled world does not pile up steps).
 MuJoCo (the package ``mujoco-core``, the extra ``physics``) is imported when the node first runs; without it the node
@@ -78,6 +82,13 @@ def quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
     u, w = q[..., :3], q[..., 3:4]
     t = 2.0 * np.cross(u, v)
     return v + w * t + np.cross(u, t)
+
+
+def model_to_rest(rest_world: np.ndarray, q: np.ndarray) -> np.ndarray:
+    """A joint's rotation relative to its rest rotation, from ``q``, a turn in the model's frame of the joint at rest
+    (``rest_world``: its rest rotation in the model's frame): W⁻¹ q W."""
+    inverse = rest_world * np.array([-1.0, -1.0, -1.0, 1.0])
+    return quat_mul(quat_mul(inverse, q), rest_world)
 
 
 def unit_rotations(q: np.ndarray) -> np.ndarray:
@@ -144,6 +155,7 @@ class Body:
         kind[list(table.springs)] = 1
         self.kind = kind
         self.gravity = np.array([values.gravity[KINDS[k]] for k in kind])  # the part of its weight a body feels
+        self.joint_of = {**{name: i for i, name in enumerate(table.names)}, **table.humanoid}  # a name -> its joint
         self.roots = np.flatnonzero(self.parents < 0)
         self.moving = np.flatnonzero(self.parents >= 0)
 
@@ -166,6 +178,7 @@ class Body:
 
         # the inertia each joint carries: its subtree's bodies about the joint, at rest
         positions, rotations = self._rest_frames()
+        self.rest_world = rotations  # each joint's rest rotation in the model's frame
         centers = positions + quat_rotate(rotations, self.com)
         subtree = np.eye(n)  # subtree[a, b] is 1 when body b moves with joint a
         for i in range(n - 1, -1, -1):  # children come after parents, so a subtree is summed before its root
@@ -333,6 +346,7 @@ class ArticulationSystem(SystemNode):
         models = world.col("Articulated", "model")
         targets, pose, count = world.col("JointTargets", "rot"), world.col("JointPose", "rot"), world.col("JointPose", "count")
         forced = world.has("JointForces")
+        animated = world.has("Animator") if "Animator" in world.types else None
         force_joint, force_value = world.col("JointForces", "joint"), world.col("JointForces", "force")
         alive = set()
         for row, entity in zip(rows.tolist(), ids.tolist()):
@@ -346,6 +360,8 @@ class ArticulationSystem(SystemNode):
                 held = self._solvers[key] = (model, Solver(body, self.hz))
             solver = held[1]
             n = solver.body.size
+            if animated is not None and animated[row]:
+                self._clip_targets(world, ctx, row, solver.body, targets)
             forces = np.zeros((n, 3))
             if forced[row]:
                 for joint, value in zip(force_joint[row].tolist(), force_value[row]):
@@ -358,3 +374,31 @@ class ArticulationSystem(SystemNode):
             alive.add(key)
         for key in [k for k in self._solvers if k not in alive]:
             del self._solvers[key]
+
+    def _clip_targets(self, world, ctx, row: int, body: Body, targets: np.ndarray) -> None:
+        """Write the joint tracks of the clip the entity's ``Animator`` plays to its targets (see ``anim``)."""
+        from . import requests  # here: requests -> anim
+        from .anim import clip_times, sample
+        if not ctx.running:
+            return
+        number = int(world.col("Animator", "clip")[row])
+        names = ctx.resources.get("anims") or []
+        name = names[number] if 0 <= number < len(names) and isinstance(names[number], str) else None
+        clip = None if name is None else requests.anim_table(ctx).get(name)
+        if clip is None:  # the AnimationSystem says why
+            return
+        tracks = [tr for tr in clip.tracks if tr.joint]
+        if not tracks:
+            return
+        at = slice(row, row + 1)
+        u, written = clip_times(ctx.now, ctx.dt, world.col("Animator", "t0")[at], world.col("Animator", "speed")[at],
+                                world.col("Animator", "flags")[at], clip.duration)
+        if not written[0]:
+            return
+        for tr in tracks:
+            joint = body.joint_of.get(tr.joint)
+            if joint is None:
+                self._warn_once(f"clip {name} joint {tr.joint}", "the clip %r names a joint %r the model does not have",
+                                name, tr.joint)
+                continue
+            targets[row, joint] = model_to_rest(body.rest_world[joint], sample(tr, u)[0].astype(np.float64))

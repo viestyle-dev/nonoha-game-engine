@@ -15,12 +15,15 @@ import numpy as np
 import pytest
 
 from nonoha_game_engine import requests, systems, worlds
+from nonoha_game_engine.anim import FLAG_LOOP, AnimationSystem
 from nonoha_game_engine.articulation import (
     MAX_JOINTS,
     ArticulationSystem,
     Body,
     BodyValues,
     Solver,
+    model_to_rest,
+    quat_mul,
     unit_rotations,
 )
 from nonoha_game_engine.ecs import World
@@ -304,3 +307,45 @@ def test_node_without_mujoco_warns_and_does_nothing(world_of, caplog, monkeypatc
         tick(node, world_id, entry, 2)
     assert any("install nonoha-game-engine[physics]" in r.getMessage() for r in caplog.records)
     assert world.col("JointPose", "count")[world.indices(e)[0]] == 0
+
+
+# -- clips with joint tracks --
+
+def test_a_turn_in_the_model_frame_is_made_relative_to_the_rest_rotation():
+    rest = np.array(about_z(40))
+    turn = np.array([math.sin(math.radians(15)), 0.0, 0.0, math.cos(math.radians(15))])  # 30° about the model's x
+    relative = model_to_rest(rest, turn)
+    assert np.allclose(quat_mul(rest, relative), quat_mul(turn, rest), atol=1e-9)  # W rel = q W
+    assert np.allclose(model_to_rest(rest, np.array([0.0, 0.0, 0.0, 1.0])), [0, 0, 0, 1], atol=1e-9)  # rest stays
+
+
+def test_node_plays_the_joint_tracks_of_the_animator_clip_and_warns_once_for_a_joint_not_there(world_of, caplog):
+    world_id, entry = world_of()
+    data = entry.ctx.data_dir
+    (data / "anims").mkdir()
+    (data / "anims" / "bow.anim.json").write_text(json.dumps({"format": 1, "duration": 1.0, "tracks": [
+        {"joint": "spine", "interp": "nlerp", "times": [0], "values": [about_z(30)]},
+        {"joint": "Ribbon", "interp": "nlerp", "times": [0], "values": [about_z(20)]},
+        {"joint": "tail", "interp": "nlerp", "times": [0], "values": [about_z(10)]}]}))
+    (data / "resources.json").write_text(json.dumps({"format": 1, "kinds": ["none"], "anims": ["bow"],
+                                                     "models": [{"name": "m", "file": "models/m.vrm"}]}))
+    requests.load_resources(entry.ctx)
+    animation, node = AnimationSystem("animation"), ArticulationSystem("articulation")
+    for system in (animation, node):  # the first steps register the types
+        tick(system, world_id, entry)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    world.add(e, "Animator", clip=0, flags=FLAG_LOOP)
+    world.col("JointTargets", "rot")[world.indices(e), HEAD] = about_z(-25)  # a joint the clip does not name
+    with caplog.at_level(logging.WARNING):
+        tick(node, world_id, entry, 120)
+    row = int(world.indices(e)[0])
+    targets, pose = world.col("JointTargets", "rot")[row], world.col("JointPose", "rot")[row]
+    assert np.allclose(targets[SPINE], about_z(30), atol=1e-6)  # the humanoid name; the spine rests unturned
+    ribbon_rest = np.array([0, 0, math.sin(0.25), math.cos(0.25)])  # in the model's frame: the joints above rest unturned
+    assert np.allclose(quat_mul(ribbon_rest, targets[RIBBON]), quat_mul(np.array(about_z(20)), ribbon_rest), atol=1e-6)
+    assert np.allclose(targets[HEAD], about_z(-25), atol=1e-6)  # kept
+    assert angle(pose[SPINE]) == pytest.approx(30.0, abs=3.0)
+    assert sum("'tail'" in r.getMessage() for r in caplog.records) == 1
+    assert node.errors == 0

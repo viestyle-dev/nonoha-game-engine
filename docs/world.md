@@ -172,6 +172,10 @@ names) and `model_defs` (the rest of each entry), so a page loads the same file.
   before children, then by node number (`skeleton.joint_table`). A root joint is fixed to the entity.
 - Write `JointTargets` and `JointForces` between a `Query` and a `Write` (or from a clip), before `Articulation` in the
   update chain.
+- A clip's joint tracks (`{"joint": "leftUpperArm", "interp": "nlerp", ...}`, see [`anim.py`](../nonoha_game_engine/anim.py))
+  name a joint by its VRM humanoid bone or its node name, with rotations in the model's frame. `Articulation` writes
+  them to the targets of an entity whose `Animator` plays the clip, made relative to each joint's rest rotation, so one
+  clip plays on any model with those joints. The other joints keep their targets.
 - Time: the tick's `dt` is solved in steps of `1 / hz` seconds (property `hz`, 60), the rest going on to the next
   tick; at most `max_steps` (4) steps are taken in one tick and the time beyond is dropped.
 - `PoseBundle` (publish) sends the poses to the pages as one small value ([delivery.md](delivery.md#pose)); a page
