@@ -24,6 +24,7 @@ from nonoha_game_engine.articulation import (
     Solver,
     model_to_rest,
     quat_mul,
+    quat_rotate,
     unit_rotations,
 )
 from nonoha_game_engine.ecs import World
@@ -147,6 +148,8 @@ def test_table_refuses_a_scaled_or_matrix_node():
     ([{"name": "a"}], "'file' must be"),
     ([{"name": "a", "file": "a.png"}], "'file' must be"),
     ([{"name": "a", "file": "a.vrm"}, {"name": "a", "file": "b.vrm"}], "written twice"),
+    ([{"name": "a", "file": []}], "'file' must be"),
+    ([{"name": "a", "file": ["a.vrm", "a.png"]}], "'file' must be"),
 ])
 def test_model_table_refuses(entries, message):
     with pytest.raises(ValueError, match=message):
@@ -160,6 +163,39 @@ def test_resources_give_models_names_and_defs(tmp_path):
     assert requests.load_resources(ctx) is None
     assert ctx.resources["models"] == ["m"]
     assert ctx.resources["model_defs"] == [{"file": "models/m.vrm", "springs": ["Ribbon"]}]
+
+
+def test_model_table_takes_the_first_file_present_else_the_last():
+    entries = [{"name": "m", "file": ["models/own.vrm", "models/sample.vrm"], "springs": ["Bust"]}]
+    assert model_table(entries, lambda path: path == "models/own.vrm")[1] == [
+        {"file": "models/own.vrm", "springs": ["Bust"]}]
+    assert model_table(entries, lambda _path: False)[1][0]["file"] == "models/sample.vrm"
+
+
+def test_resources_take_a_model_file_put_in_the_data_folder_when_read_again(tmp_path):
+    (tmp_path / "resources.json").write_text(json.dumps(
+        {"format": 1, "kinds": ["none"], "models": [{"name": "m", "file": ["models/own.vrm", "models/m.vrm"]}]}))
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models/m.vrm").write_bytes(b"")
+    ctx = systems.Context(data_dir=tmp_path)
+    assert requests.load_resources(ctx) is None
+    assert ctx.resources["model_defs"] == [{"file": "models/m.vrm"}]
+    (tmp_path / "models/own.vrm").write_bytes(b"")
+    assert requests.load_resources(ctx) is None
+    assert ctx.resources["model_defs"] == [{"file": "models/own.vrm"}]
+
+
+def test_a_vrm_0_model_is_turned_half_round_to_face_plus_z():
+    vrm1, vrm0 = joint_table(model_doc()), joint_table(model_doc(vrm0=True))
+    assert vrm1.rotations[0] == (0.0, 0.0, 0.0, 1.0)
+    assert vrm0.rotations[0] == pytest.approx((0.0, 1.0, 0.0, 0.0))  # the root: half round about Y
+    assert vrm0.offsets[0] == pytest.approx(vrm1.offsets[0])  # on the Y axis: not moved
+    assert vrm0.rotations[1:] == vrm1.rotations[1:] and vrm0.offsets[1:] == vrm1.offsets[1:]  # under it: as they were
+    # the same nodes read as a VRM 0.x (it faces -Z) are turned half round: what was at -Z of the head is at +Z
+    hair1, hair0 = (quat_rotate(Body(t, BodyValues.read({})).rest_world[HEAD], np.array(t.offsets[HAIR]))
+                    for t in (vrm1, vrm0))
+    assert hair1 == pytest.approx((0.0, 0.1, -0.05))
+    assert hair0 == pytest.approx((0.0, 0.1, 0.05))
 
 
 @pytest.mark.parametrize("entry, message", [

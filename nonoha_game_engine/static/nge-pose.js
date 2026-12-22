@@ -63,6 +63,14 @@ export function readPoseBundle(bytes) {
   return { tick, time, rows };
 }
 
+/** Whether the model of a glTF JSON faces -Z (VRM 0.x; skeleton.faces_back). The engine's joint table turns such a
+ * model half round about Y, to the model's frame that faces +Z: a page turns its scene the same way
+ * (scene.rotation.y = Math.PI) before it draws the poses. */
+export function facesBack(json) {
+  const extensions = json?.extensions ?? {};
+  return 'VRM' in extensions && !('VRMC_vrm' in extensions);
+}
+
 /** The node numbers of a glTF's joints in the order of the engine's joint table (skeleton.joint_table): every joint of
  * every skin, parents before children (by the number of joints above), then by node number. */
 export function jointOrder(gltf) {

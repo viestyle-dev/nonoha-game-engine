@@ -9,9 +9,13 @@
   (roll, aim, rotation; ``joint_constraints``) whose source is a joint too, in the order they are solved; a constraint
   that is not one of the three, has an axis or weight out of the extension's range, or constraints that wait on each
   other: ValueError.
-- ``model_table(entries)``: ``(names, defs)`` of the resource table's list ``models`` (``requests.load_resources``):
-  each entry is ``{"name", "file", ...}``; ``file`` is a path in the data folder; the other keys (``springs``,
-  ``gains``, ``radii``: what ``articulation`` reads) are passed on.
+- The model's frame faces +Z, its left is +X (VRM 1.0 and glTF). A VRM 0.x model faces -Z: the transforms of its root
+  joints are turned half round about Y (``faces_back``), so a clip, a force and a gaze are written in one frame for
+  every model, and a page that draws it turns its scene the same way.
+- ``model_table(entries, present)``: ``(names, defs)`` of the resource table's list ``models``
+  (``requests.load_resources``): each entry is ``{"name", "file", ...}``; ``file`` is a path in the data folder, or a
+  list of paths of which the first that is ``present`` is taken (else the last: a file a user may put, then the one
+  shipped); the other keys (``springs``, ``gains``, ``radii``: what ``articulation`` reads) are passed on.
 
 Standard library only: the table is plain data, read once per model file.
 """
@@ -20,6 +24,7 @@ from __future__ import annotations
 
 import json
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +44,7 @@ GLB_MAGIC = b"glTF"
 CHUNK_JSON = 0x4E4F534A
 MODEL_SUFFIXES = (".glb", ".gltf", ".vrm")
 IDENTITY: Transform = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+HALF_TURN: Transform = ((0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0))  # half round about Y
 ROLL_AXES: dict[str, Vec3] = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
 AIM_AXES: dict[str, Vec3] = {"PositiveX": (1.0, 0.0, 0.0), "NegativeX": (-1.0, 0.0, 0.0),
                              "PositiveY": (0.0, 1.0, 0.0), "NegativeY": (0.0, -1.0, 0.0),
@@ -87,6 +93,12 @@ def _node_transform(node: dict, index: int) -> Transform:
     t = node.get("translation", (0.0, 0.0, 0.0))
     r = node.get("rotation", (0.0, 0.0, 0.0, 1.0))
     return (float(t[0]), float(t[1]), float(t[2])), (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
+
+
+def faces_back(doc: dict) -> bool:
+    """Whether the model of ``doc`` faces -Z (VRM 0.x) and is turned half round to the model's frame."""
+    extensions = doc.get("extensions", {})
+    return "VRM" in extensions and "VRMC_vrm" not in extensions
 
 
 def _humanoid_nodes(doc: dict) -> dict[str, int]:
@@ -182,6 +194,8 @@ def joint_table(doc: dict, spring_names: tuple[str, ...] = ()) -> JointTable:
         return up, transform
 
     found = {node: up_to_joint(node) for node in joint_nodes}
+    if faces_back(doc):
+        found = {node: (up, _compose(HALF_TURN, t) if up == -1 else t) for node, (up, t) in found.items()}
     depth: dict[int, int] = {}
     for node in joint_nodes:  # the chain up is walked once per joint; a cycle cannot occur in a glTF tree
         chain = []
@@ -214,10 +228,11 @@ def read_joint_table(path: Path, spring_names: tuple[str, ...] = ()) -> JointTab
     return joint_table(read_gltf(path), spring_names)
 
 
-def model_table(entries) -> tuple[list[str], list[dict]]:
+def model_table(entries, present: Callable[[str], bool] = lambda _path: True) -> tuple[list[str], list[dict]]:
     """``(names, defs)`` of the resource table's list ``models``: ``names[i]`` is the name of model ``i`` and
-    ``defs[i]`` the entry without its name (``file`` and the keys passed on). An entry that is not a dict with a name
-    and a ``file`` ending with one of ``MODEL_SUFFIXES``, or a name written twice: ValueError."""
+    ``defs[i]`` the entry without its name (``file``, the one path taken, and the keys passed on). ``file`` is a path
+    ending with one of ``MODEL_SUFFIXES`` or a list of them: the first ``present`` one is taken, else the last. An entry
+    that is not a dict with a name and such a ``file``, or a name written twice: ValueError."""
     if not isinstance(entries, list):
         # TRY004 is put aside: the form of a resource file; load_resources refuses it as a ValueError, as sound_table does
         raise ValueError("'models' must be a list")  # noqa: TRY004
@@ -228,10 +243,13 @@ def model_table(entries) -> tuple[list[str], list[dict]]:
             raise ValueError(f"'models'[{i}] must be a dict with a name")
         if entry["name"] in names:
             raise ValueError(f"'models'[{i}]: the name {entry['name']!r} is written twice")
-        file = entry.get("file")
-        if not (isinstance(file, str) and file.endswith(MODEL_SUFFIXES)):
+        given = entry.get("file")
+        listed = given if isinstance(given, list) else [given]
+        files = [f for f in listed if isinstance(f, str) and f.endswith(MODEL_SUFFIXES)]
+        if not files or len(files) != len(listed):
             raise ValueError(f"'models'[{i}]: 'file' must be a path in the data folder ending with "
-                             f"{', '.join(MODEL_SUFFIXES)}")
+                             f"{', '.join(MODEL_SUFFIXES)}, or a list of them")
         names.append(entry["name"])
-        defs.append({k: v for k, v in entry.items() if k != "name"})
+        taken = next((f for f in files if present(f)), files[-1])
+        defs.append({**{k: v for k, v in entry.items() if k != "name"}, "file": taken})
     return names, defs

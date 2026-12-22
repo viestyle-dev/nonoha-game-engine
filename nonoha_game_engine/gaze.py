@@ -15,8 +15,8 @@ maps (VRM 1.0 ``lookAt`` of type ``bone``; VRM 0.x ``firstPerson`` with ``lookAt
 ``inputMaxValue`` (``xRange``) degrees turns the eye up to ``outputScale`` (``yRange``) degrees, by the map of its side
 (inner, outer, up, down). A model whose look-at is not of bones does not turn its eyes here.
 
-The joints' places are those ``Articulation`` wrote in ``JointCapsules`` after the tick before. A model faces +Z (VRM 1.0
-and glTF) or -Z (VRM 0.x); its left is +X when it faces +Z.
+The joints' places are those ``Articulation`` wrote in ``JointCapsules`` after the tick before, in the model's frame:
+it faces +Z and its left is +X (a VRM 0.x model is turned to it when its joints are read: ``skeleton.faces_back``).
 
 Types:
 
@@ -113,7 +113,6 @@ class GazeRig:
     base: int  # the joint the neck (or the head) hangs on; -1: none
     eyes: tuple[int, int]  # left, right; -1: none
     rest_world: np.ndarray  # joints × 4
-    forward: float  # +1: the model faces +Z; -1: -Z
     look: LookAt | None
 
     @classmethod
@@ -129,22 +128,20 @@ class GazeRig:
         head, neck = bones["head"], bones.get("neck", -1)
         base = table.parents[neck if neck >= 0 else head]
         eyes = (bones.get("leftEye", -1), bones.get("rightEye", -1))
-        forward = -1.0 if "VRM" in (doc.get("extensions") or {}) else 1.0
-        return cls(head, neck, base, eyes, rest, forward, look_at(doc))
+        return cls(head, neck, base, eyes, rest, look_at(doc))
 
 
-def turn(yaw: float, pitch: float, forward: float) -> np.ndarray:
+def turn(yaw: float, pitch: float) -> np.ndarray:
     """The turn (x, y, z, w) in the model's frame that makes its forward look ``yaw`` degrees to its left and ``pitch``
     degrees up."""
-    half_yaw, half_pitch = math.radians(yaw) / 2, -forward * math.radians(pitch) / 2
+    half_yaw, half_pitch = math.radians(yaw) / 2, -math.radians(pitch) / 2
     return quat_mul(np.array([0.0, math.sin(half_yaw), 0.0, math.cos(half_yaw)]),
                     np.array([math.sin(half_pitch), 0.0, 0.0, math.cos(half_pitch)]))
 
 
-def yaw_pitch(direction: np.ndarray, forward: float) -> tuple[float, float]:
+def yaw_pitch(direction: np.ndarray) -> tuple[float, float]:
     """Degrees to the left and up of ``direction`` from the forward of a model at rest."""
     x, y, z = (float(v) for v in direction)
-    x, z = forward * x, forward * z
     return math.degrees(math.atan2(x, z)), math.degrees(math.atan2(y, math.hypot(x, z)))
 
 
@@ -242,16 +239,16 @@ class GazeSystem(SystemNode):
         if np.linalg.norm(line) < 1e-6:
             return
         base = quat_mul(r[rig.base], rig.rest_world[rig.base] * CONJUGATE) if rig.base >= 0 else np.array([0, 0, 0, 1.0])
-        yaw, pitch = yaw_pitch(quat_rotate(base * CONJUGATE, line), rig.forward)
+        yaw, pitch = yaw_pitch(quat_rotate(base * CONJUGATE, line))
         yaw = min(max(weight * yaw, -self.yaw), self.yaw)
         pitch = min(max(weight * pitch, -self.pitch), self.pitch)
         shares = [(rig.neck, self.neck), (rig.head, 1.0 - self.neck)] if rig.neck >= 0 else [(rig.head, 1.0)]
         for joint, part in shares:
-            turns[row, joint] = model_to_rest(rig.rest_world[joint], turn(part * yaw, part * pitch, rig.forward))
+            turns[row, joint] = model_to_rest(rig.rest_world[joint], turn(part * yaw, part * pitch))
         if rig.look is None:
             return
         head = quat_mul(r[rig.head], rig.rest_world[rig.head] * CONJUGATE)
-        side, up = yaw_pitch(quat_rotate(head * CONJUGATE, line), rig.forward)
+        side, up = yaw_pitch(quat_rotate(head * CONJUGATE, line))
         side, up = weight * side, weight * up
         pitch_eye = (rig.look.up if up > 0 else rig.look.down)(up)
         for joint, left in zip(rig.eyes, (True, False), strict=True):
@@ -259,4 +256,4 @@ class GazeSystem(SystemNode):
                 continue
             outward = side > 0 if left else side < 0
             yaw_eye = (rig.look.outer if outward else rig.look.inner)(side)
-            turns[row, joint] = model_to_rest(rig.rest_world[joint], turn(yaw_eye, pitch_eye, rig.forward))
+            turns[row, joint] = model_to_rest(rig.rest_world[joint], turn(yaw_eye, pitch_eye))

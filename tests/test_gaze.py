@@ -105,7 +105,7 @@ class Chain:
         assert rig is not None
         rest = rig.rest_world[joint]
         turned = quat_mul(r, rest * np.array([-1.0, -1.0, -1.0, 1.0]))
-        return yaw_pitch(quat_rotate(turned, np.array([0.0, 0.0, 1.0])), 1.0)
+        return yaw_pitch(quat_rotate(turned, np.array([0.0, 0.0, 1.0])))
 
 
 def eye_row(number: int, yaw: float, pitch: float = 0.0, distance: float = 1.0) -> np.ndarray:
@@ -115,11 +115,10 @@ def eye_row(number: int, yaw: float, pitch: float = 0.0, distance: float = 1.0) 
     return viewer_row(number, at)
 
 
-def test_a_turn_looks_the_way_its_yaw_and_pitch_say_for_either_facing():
-    for forward in (1.0, -1.0):
-        ahead = np.array([0.0, 0.0, forward])
-        assert yaw_pitch(quat_rotate(turn(30.0, 20.0, forward), ahead), forward) == pytest.approx((30.0, 20.0))
-    assert yaw_pitch(np.array([-1.0, 0.0, -1.0]), -1.0) == pytest.approx((45.0, 0.0))  # VRM 0.x: its left is -X
+def test_a_turn_looks_the_way_its_yaw_and_pitch_say_in_the_models_frame():
+    ahead = np.array([0.0, 0.0, 1.0])
+    assert yaw_pitch(quat_rotate(turn(30.0, 20.0), ahead)) == pytest.approx((30.0, 20.0))
+    assert yaw_pitch(np.array([1.0, 0.0, 1.0])) == pytest.approx((45.0, 0.0))  # its left is +X (a VRM 0.x too)
     assert RangeMap(90.0, 10.0)(-45.0) == pytest.approx(-5.0)
     assert RangeMap(90.0, 10.0)(120.0) == pytest.approx(10.0)  # held beyond the input
 

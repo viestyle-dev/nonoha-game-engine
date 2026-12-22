@@ -154,14 +154,19 @@ The model is an entry of the resource table's list `models`:
 
 | Key | Meaning |
 | --- | --- |
-| `file` | The model, a path in the data folder (`.glb`, `.gltf`, `.vrm`) |
+| `file` | The model, a path in the data folder (`.glb`, `.gltf`, `.vrm`), or a list of paths: the first one that is in the data folder when the table is read, else the last (`["models/own.vrm", "models/body.vrm"]`: a file a user puts, then the one shipped) |
 | `springs` | Parts of joint names that swing as springs, beside the joints the VRM lists for its secondary motion |
 | `gains` | By kind (`humanoid`: a VRM humanoid bone, `spring`, `other`): the natural frequency (Hz) and damping ratio of a joint's spring, for the inertia of the bodies it carries |
 | `radii` | By kind: the radius (metres) of the capsule from a joint to its children (density 1000 kg/m³) |
 | `gravity` | By kind: the part of gravity (0 to 1) the bodies feel. Not written: 0, and a joint holds its target |
 
 The kinds not written take the values above (`radii`, `gains`) and no gravity. The catalog carries `models` (the
-names) and `model_defs` (the rest of each entry), so a page loads the same file.
+names) and `model_defs` (the rest of each entry, with the one `file` taken), so a page loads the same file. The table is
+read at the start and again on the request `reload`.
+
+The model's frame faces +Z and its left is +X (VRM 1.0, glTF). A VRM 0.x model faces -Z: its root joints are turned half
+round about Y when its joints are read, so clips (the VRM animation form), forces, capsules and gazes are in one frame
+for every model. A page turns the scene of such a model the same way (`facesBack` of `nge-pose.js`).
 
 | Type | Marks | Fields |
 | --- | --- | --- |
@@ -229,7 +234,8 @@ An entity looks at a viewer by turns on top of its targets, solved with the rest
   with the turn of the joint above the neck taken off, gives a yaw and a pitch; the head turns that far, at most `yaw`
   (60) and `pitch` (30) degrees, the neck taking the part `neck` (0.4). The eyes take what is left by the model's VRM
   look-at range maps (type `bone`), read in the head's frame of the tick before.
-- A model faces +Z (VRM 1.0) or -Z (VRM 0.x). A model without a humanoid `head` does not look (said once).
+- The turns are in the model's frame ([Articulation](#articulation)). A model without a humanoid `head` does not look
+  (said once).
 - Choose whom to look at between a `Query` and a `Write` (for example the viewer of a contact), before `Gaze`.
 
 ## Files: scenes, prefabs, clips and the resource table

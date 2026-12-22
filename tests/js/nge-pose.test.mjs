@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { PoseRig, PoseTrack, jointOrder, readPoseBundle } from '../../nonoha_game_engine/static/nge-pose.js';
+import { PoseRig, PoseTrack, facesBack, jointOrder, readPoseBundle } from '../../nonoha_game_engine/static/nge-pose.js';
 import * as THREE from '../../nonoha_game_engine/static/vendor/three-0.187.0/three.module.js';
 
 const fixture = (name) => new URL(`./fixtures/pose/${name}`, import.meta.url);
@@ -112,4 +112,11 @@ test('PoseRig.fromGltf takes the nodes of the joints in the joint table order', 
   const objects = gltf.nodes.map((node) => Object.assign(new THREE.Bone(), { name: node.name }));
   const rig = await PoseRig.fromGltf({ parser: { json: gltf, getDependency: async (kind, i) => (kind === 'node' ? objects[i] : null) } });
   assert.deepEqual(rig.bones.map((b) => b.name), order.map((i) => gltf.nodes[i].name));
+});
+
+test('facesBack tells a VRM 0.x model (it faces -Z) from a VRM 1.0 and a plain glTF', () => {
+  assert.equal(facesBack({ extensions: { VRM: {} } }), true);
+  assert.equal(facesBack({ extensions: { VRMC_vrm: {} } }), false);
+  assert.equal(facesBack({ extensions: { VRM: {}, VRMC_vrm: {} } }), false);
+  assert.equal(facesBack({}), false);
 });
