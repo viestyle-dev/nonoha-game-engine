@@ -1,0 +1,91 @@
+// nge-pose.js: the page side of the PoseBundle node. It reads the files tests/test_pose_bundle.py keeps equal to what
+// the Python side makes (the bundle, the joint order), so the two sides cannot drift apart.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { PoseRig, PoseTrack, jointOrder, readPoseBundle } from '../../nonoha_game_engine/static/nge-pose.js';
+import * as THREE from '../../nonoha_game_engine/static/vendor/three-0.187.0/three.module.js';
+
+const fixture = (name) => new URL(`./fixtures/pose/${name}`, import.meta.url);
+const H = Math.SQRT1_2;
+const near = (actual, expected, eps = 1e-4) =>
+  assert.ok(actual.length === expected.length && expected.every((v, i) => Math.abs(actual[i] - v) < eps),
+    `${[...actual]} is not near ${expected}`);
+const bundleOf = (time, id, rot) => ({ tick: 0, time, rows: new Map([[id, { model: 0, count: rot.length / 4, rot: Float32Array.from(rot) }]]) });
+
+test('readPoseBundle reads the bundle the Python side makes', () => {
+  const bytes = new Uint8Array(readFileSync(fixture('bundle.bin')));
+  const { tick, time, rows } = readPoseBundle(bytes);
+  assert.equal(tick, 7);
+  assert.equal(time, 1.25);
+  assert.deepEqual([...rows.keys()], [3, (1 << 20) | 5]);
+  const a = rows.get(3);
+  assert.equal(a.model, 0);
+  assert.equal(a.count, 2);
+  near(a.rot, [0, 0, H, H, 0, 0, 0, 1]);
+  const b = rows.get((1 << 20) | 5);
+  assert.equal(b.model, 1);
+  near(b.rot, [0, H, 0, H, 0, 0, 0, 1, 0.5, 0.5, 0.5, 0.5]); // -q is sent as q; zeros as the identity
+});
+
+test('readPoseBundle reads a bundle that does not start on a multiple of 8, and refuses a broken one', () => {
+  const bytes = new Uint8Array(readFileSync(fixture('bundle.bin')));
+  const shifted = new Uint8Array(bytes.length + 3);
+  shifted.set(bytes, 3);
+  assert.equal(readPoseBundle(shifted.subarray(3)).rows.size, 2);
+  assert.throws(() => readPoseBundle(bytes.subarray(0, bytes.length - 2)), /ends inside a row/);
+  assert.throws(() => readPoseBundle(Uint8Array.from([...bytes, 0])), /bytes after its rows/);
+  const other = bytes.slice();
+  other[4] = 2;
+  assert.throws(() => readPoseBundle(other), /format 2/);
+  assert.throws(() => readPoseBundle(bytes.subarray(0, 8)), /16 bytes or more/);
+});
+
+test('jointOrder gives the joint table order of the Python side', () => {
+  const { gltf, order } = JSON.parse(readFileSync(fixture('joints.json'), 'utf8'));
+  assert.deepEqual(jointOrder(gltf), order);
+  assert.deepEqual(jointOrder({ nodes: [{}] }), []);
+});
+
+test('PoseTrack takes the pose between the two bundles around a time, the shorter way', () => {
+  const track = new PoseTrack({ keep: 3 });
+  track.push(bundleOf(1.0, 9, [0, 0, 0, 1]));
+  track.push(bundleOf(2.0, 9, [0, 0, -H, -H])); // the same turn as (0, 0, H, H): the shorter way goes through it
+  const out = new Float32Array(8);
+  assert.equal(track.sample(9, 1.5, out), 1);
+  const half = Math.sin(Math.PI / 8);
+  near(out.subarray(0, 4), [0, 0, half, Math.cos(Math.PI / 8)]);
+  track.sample(9, 0.5, out);
+  near(out.subarray(0, 4), [0, 0, 0, 1]); // before the first: the first
+  track.sample(9, 3.0, out);
+  near(out.subarray(0, 4), [0, 0, -H, -H]); // after the last: the last, as it came
+  assert.equal(track.sample(4, 1.5, out), 0); // an id no bundle has
+});
+
+test('PoseTrack keeps the last bundles and starts again when the time goes back', () => {
+  const track = new PoseTrack({ keep: 2 });
+  for (const t of [1, 2, 3]) track.push(bundleOf(t, 1, [0, 0, 0, 1]));
+  assert.deepEqual(track.bundles.map((b) => b.time), [2, 3]);
+  track.push(bundleOf(0.1, 1, [0, 0, 0, 1])); // a new run of the world
+  assert.deepEqual(track.bundles.map((b) => b.time), [0.1]);
+});
+
+test('PoseRig writes rest × pose on the bones and puts the rest back', () => {
+  const rest = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+  const bones = [new THREE.Bone(), new THREE.Bone()];
+  bones[0].quaternion.copy(rest);
+  const rig = new PoseRig(bones);
+  const turn = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 3);
+  assert.equal(rig.apply(Float32Array.from([...turn.toArray(), 0, 0, 0, 1, 0, 0, 0, 1])), 2); // a third joint: passed over
+  near(bones[0].quaternion.toArray(), rest.clone().multiply(turn).toArray(), 1e-6);
+  near(bones[1].quaternion.toArray(), [0, 0, 0, 1], 1e-6);
+  rig.reset();
+  near(bones[0].quaternion.toArray(), rest.toArray(), 1e-6);
+});
+
+test('PoseRig.fromGltf takes the nodes of the joints in the joint table order', async () => {
+  const { gltf, order } = JSON.parse(readFileSync(fixture('joints.json'), 'utf8'));
+  const objects = gltf.nodes.map((node) => Object.assign(new THREE.Bone(), { name: node.name }));
+  const rig = await PoseRig.fromGltf({ parser: { json: gltf, getDependency: async (kind, i) => (kind === 'node' ? objects[i] : null) } });
+  assert.deepEqual(rig.bones.map((b) => b.name), order.map((i) => gltf.nodes[i].name));
+});

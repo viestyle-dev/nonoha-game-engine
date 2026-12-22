@@ -46,6 +46,7 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `LifetimeSystem` | update | Destroys entities whose time is over or whose parent is gone |
 | `AnimationSystem` | update | Plays clips on entities with `Animator` |
 | `Articulation` | update | Solves the joints of entities with `Articulated` as one body ([below](#articulation)) |
+| `PoseBundle` | publish | Sends the `JointPose` of the `Articulated` entities as one bundle ([delivery.md](delivery.md#pose)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -173,6 +174,8 @@ names) and `model_defs` (the rest of each entry), so a page loads the same file.
   update chain.
 - Time: the tick's `dt` is solved in steps of `1 / hz` seconds (property `hz`, 60), the rest going on to the next
   tick; at most `max_steps` (4) steps are taken in one tick and the time beyond is dropped.
+- `PoseBundle` (publish) sends the poses to the pages as one small value ([delivery.md](delivery.md#pose)); a page
+  writes them on the bones of the same model with `static/nge-pose.js`.
 - A model has 1 to 256 joints. The columns hold 256 joints for every row of the world (about 8 KB per row for the two
   `rot` fields), so a world that uses `Articulation` keeps its `capacity` to what it needs.
 

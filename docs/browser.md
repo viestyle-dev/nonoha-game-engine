@@ -152,6 +152,40 @@ export default (registerKind, THREE) => {
 };
 ```
 
+## Poses: nge-pose.js
+
+`nge-pose.js` draws the poses of `PoseBundle` ([delivery.md](delivery.md#pose)) on the bones of a skinned model. It
+imports nothing, so a page uses it with the three.js it loads itself (the bundle's `THREE` has no `SkinnedMesh`) and
+loads the model the catalog's `model_defs` names with its own loader:
+
+| Export | What it does |
+| --- | --- |
+| `readPoseBundle(bytes)` | `{ tick, time, rows }`; `rows` maps an ID to `{ model, count, rot }` (`Float32Array`, 4 per joint) |
+| `PoseTrack` | `push(bundle)` keeps the last bundles by time; `sample(id, time, out)` takes the pose at `time` between the two around it (nlerp per joint) |
+| `jointOrder(gltf)` | The node numbers of the joints in the order of the engine's joint table (`skeleton.joint_table`) |
+| `PoseRig` | `PoseRig.fromGltf(gltf)` takes the joints' nodes of a model GLTFLoader loaded; `apply(rot)` writes rest × pose on each bone; `reset()` |
+
+```js
+import { PoseRig, PoseTrack, readPoseBundle } from '/plugins/nonoha_game_engine/static/nge-pose.js';
+
+const track = new PoseTrack();
+client.addOutputCallback(({ portName, values }) => {          // the graph sends PoseBundle.bundle to .pose
+  if (portName === 'pose') track.push(readPoseBundle(values[0].array));
+});
+const rig = await PoseRig.fromGltf(await loader.loadAsync(file)); // file: model_defs[model].file
+const rot = new Float32Array(256 * 4);
+renderer.setAnimationLoop(() => {
+  const now = client.pcNow();                                  // the engine time, from the signals
+  if (now !== null) rig.apply(rot, track.sample(id, now - delay, rot));
+  renderer.render(scene, camera);
+});
+```
+
+- `time` is `now` of the step, the clock `signals` carry, so a page draws every bundle the same `delay` behind the
+  engine and two pages show the same tick at the same moment.
+- A rotation is relative to the joint's rest rotation, as the model was loaded: `PoseRig` keeps the rest rotations it
+  found and writes rest × pose.
+
 ## Sound: SoundPlayer
 
 ```js

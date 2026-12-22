@@ -149,6 +149,30 @@ each, while the world runs.
 | 4 | `f32[3]` | N | Position in the world |
 | 5 | `f64` | N | t0 minus `now` (0 or below) |
 
+## pose
+
+The output `bundle` of `PoseBundle` (publish): the joints of every entity with `Articulated`, from its `JointPose`
+([world.md](world.md#articulation)), as one `u8` value. Send it to a page through an output of the graph; a world with
+no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](browser.md#poses-nge-posejs)).
+
+| Bytes | Type | Content |
+| --- | --- | --- |
+| 0 | `u32` | tick |
+| 4 | `u16` | format (1) |
+| 6 | `u16` | rows N |
+| 8 | `f64` | time: `now` of the step, the time of `signals` |
+| 16 | rows | N rows, each 8 + 8 J bytes |
+
+| Bytes of a row | Type | Content |
+| --- | --- | --- |
+| 0 | `u32` | ID |
+| 4 | `u16` | model (a number of the list `models`) |
+| 6 | `u16` | joints J (`JointPose.count`) |
+| 8 | `i16[J, 4]` | each joint's rotation relative to its rest rotation, x y z w in steps of 1/32767, w 0 or more |
+
+- Little endian. A row starts on a multiple of 8. It goes out at every publish step (the bundled sample model, 154
+  joints: 1,256 bytes).
+
 ## stats
 
 Sent by `Delivery` about once a second, for watching the load.
