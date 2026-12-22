@@ -390,10 +390,14 @@ def _declared():
 
 def test_every_type_a_node_declares_is_marked_persist():
     declared = _declared()
-    assert sorted(declared) == ["Animator", "Articulated", "JointForces", "JointPose", "JointTargets", "Sound"]  # a new one: decide its mark
-    # a command type is taken off at the end of every update, so it is the one kind not kept
+    assert sorted(declared) == ["Animator", "Articulated", "Contacts", "Dents", "JointCapsules", "JointForces",
+                                "JointPose", "JointTargets", "Sound", "Viewer"]  # a new one: decide its mark
+    # a command type is taken off at the end of every update; a type a system writes again at every tick from what
+    # came in that tick (the pages' viewers, their touches, the solver's capsules and dents) is a moment of a run:
+    # neither is kept
+    rewritten = {"Contacts", "Dents", "JointCapsules", "Viewer"}
     assert {name: bool(spec.get("persist")) for name, spec in declared.items()} == {
-        name: not spec.get("command") for name, spec in declared.items()}
+        name: not spec.get("command") and name not in rewritten for name, spec in declared.items()}
     assert [name for name, spec in declared.items() if spec.get("command")] == ["JointForces"]
 
 

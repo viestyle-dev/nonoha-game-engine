@@ -4,15 +4,20 @@
 //
 // The bundle (little endian): a head of 16 bytes (tick u32, format u16, rows u16, time f64: seconds since the world's
 // first tick, the time of the signals), then each row: entity id u32, model u16, joints u16, and per joint its
-// rotation relative to the rest rotation as i16 x, y, z, w in steps of 1/32767.
+// rotation relative to the rest rotation as i16 x, y, z, w in steps of 1/32767; then the row's surface: expressions u8,
+// dents u8, wetness u16 (1/65535), each expression's weight u8 (1/255), each dent (joint u16, point i16 x y z in mm of
+// the joint's frame, radius u16 mm, depth i16 in 0.1 mm), and zeros to a multiple of 8 bytes.
 
-export const POSE_FORMAT = 1;
+export const POSE_FORMAT = 2;
 export const POSE_HEAD_BYTES = 16;
 export const POSE_ROW_BYTES = 8;
+export const POSE_SURFACE_BYTES = 4;
+export const POSE_DENT_BYTES = 12;
 export const POSE_ROT_STEP = 1 / 32767;
 
-/** One bundle: { tick, time, rows: Map(id -> { model, count, rot: Float32Array(count * 4) }) }. Throws on another
- * format or a length that does not match the rows. */
+/** One bundle: { tick, time, rows: Map(id -> { model, count, rot: Float32Array(count * 4), expressions:
+ * Float32Array, wet, dents: [{ joint, point: [x, y, z], radius, depth }] }) } (metres). Throws on another format or a
+ * length that does not match the rows. */
 export function readPoseBundle(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.byteLength < POSE_HEAD_BYTES) throw new Error(`a pose bundle is ${POSE_HEAD_BYTES} bytes or more`);
@@ -33,7 +38,26 @@ export function readPoseBundle(bytes) {
     const rot = new Float32Array(joints * 4);
     for (let i = 0; i < joints * 4; i++) rot[i] = view.getInt16(at + i * 2, true) * POSE_ROT_STEP;
     at += joints * 8;
-    rows.set(id, { model, count: joints, rot });
+    if (at + POSE_SURFACE_BYTES > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
+    const nExpressions = view.getUint8(at);
+    const nDents = view.getUint8(at + 1);
+    const wet = view.getUint16(at + 2, true) / 65535;
+    const size = POSE_SURFACE_BYTES + nExpressions + nDents * POSE_DENT_BYTES;
+    const padded = size + ((8 - (size % 8)) % 8);
+    if (at + padded > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
+    const expressions = new Float32Array(nExpressions);
+    for (let i = 0; i < nExpressions; i++) expressions[i] = view.getUint8(at + POSE_SURFACE_BYTES + i) / 255;
+    const dents = [];
+    for (let i = 0, d = at + POSE_SURFACE_BYTES + nExpressions; i < nDents; i++, d += POSE_DENT_BYTES) {
+      dents.push({
+        joint: view.getUint16(d, true),
+        point: [view.getInt16(d + 2, true) / 1000, view.getInt16(d + 4, true) / 1000, view.getInt16(d + 6, true) / 1000],
+        radius: view.getUint16(d + 8, true) / 1000,
+        depth: view.getInt16(d + 10, true) / 10000,
+      });
+    }
+    at += padded;
+    rows.set(id, { model, count: joints, rot, expressions, wet, dents });
   }
   if (at !== bytes.byteLength) throw new Error('the pose bundle has bytes after its rows');
   return { tick, time, rows };
@@ -108,6 +132,31 @@ export class PoseTrack {
     const count = Math.min(a.row.count, out.length >> 2);
     for (let j = 0; j < count; j++) nlerpInto(out, j * 4, a.row.rot, b.row.rot, j * 4, t);
     return count;
+  }
+
+  /** The surface of entity `id` at engine time `time`, between the two bundles around it as sample() takes them:
+   * { expressions: Float32Array, wet, dents } (a dent of the earlier bundle, its depth toward the later one's on the
+   * same joint), or null when no bundle has the id. */
+  surface(id, time) {
+    let before = null;
+    let after = null;
+    for (const bundle of this.bundles) {
+      const row = bundle.rows.get(id);
+      if (!row) continue;
+      if (bundle.time <= time) before = { time: bundle.time, row };
+      else { after = { time: bundle.time, row }; break; }
+    }
+    const a = before ?? after;
+    if (!a) return null;
+    const b = after && before ? after : a;
+    const t = b === a ? 0 : (time - a.time) / (b.time - a.time);
+    const mix = (x, y) => x + (y - x) * t;
+    const expressions = Float32Array.from(a.row.expressions, (w, i) => mix(w, b.row.expressions[i] ?? w));
+    const dents = a.row.dents.map((dent) => {
+      const next = b.row.dents.find((d) => d.joint === dent.joint);
+      return { ...dent, depth: next ? mix(dent.depth, next.depth) : dent.depth };
+    });
+    return { expressions, wet: mix(a.row.wet, b.row.wet), dents };
   }
 }
 

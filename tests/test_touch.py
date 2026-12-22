@@ -1,0 +1,187 @@
+"""Viewers and RayHit (touch.py), with Articulation: a page's viewer becomes an entity, its pressing line touches the
+model's capsules, and the touch pushes the body and dents it at the point hit, in the one solver.
+
+The model is test_articulation's: Hips (y 1) > Spine (1.2) > Head (1.5) > hair and a ribbon.
+"""
+
+import json
+import logging
+import math
+
+import numpy as np
+import pytest
+from test_articulation import HEAD, SPINE, angle, glb, model_doc
+
+from nonoha_game_engine import requests, systems, worlds
+from nonoha_game_engine.articulation import ArticulationSystem
+from nonoha_game_engine.ecs import World
+from nonoha_game_engine.schema import SCHEMA
+from nonoha_game_engine.step import PHASE_UPDATE, make_step
+from nonoha_game_engine.touch import VIEWER_VALUES, RayHitSystem, ViewersSystem, line_capsules
+
+DT = 1.0 / 60.0
+
+
+def viewer_row(number: int, eye, touch: bool = False, origin=(0, 0, 0), direction=(0, 0, -1)) -> np.ndarray:
+    row = np.zeros((1, VIEWER_VALUES), dtype=np.float32)
+    row[0, :11] = [number, *eye, 1.0 if touch else 0.0, *origin, *direction]
+    return row
+
+
+@pytest.fixture
+def world_of(tmp_path):
+    """make(touch=None, kinds=...) -> (world_id, entry): a world (16 rows) whose data folder holds the model."""
+    put = []
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(model_doc()))
+
+    def make(touch=None, kinds=("none", "viewer")):
+        entry_def: dict = {"name": "m", "file": "models/m.vrm"}
+        if touch is not None:
+            entry_def["touch"] = touch
+        (tmp_path / "resources.json").write_text(json.dumps({"format": 1, "kinds": list(kinds), "models": [entry_def]}))
+        ctx = systems.Context(data_dir=tmp_path)
+        requests.load_resources(ctx)
+        entry = worlds.WorldEntry(World(16, SCHEMA), ctx, 7)
+        world_id = worlds.put(entry)
+        ctx.world_id = world_id
+        put.append((world_id, entry))
+        return world_id, entry
+
+    yield make
+    for world_id, entry in put:
+        worlds.drop(world_id, entry)
+
+
+class Chain:
+    """Viewers -> RayHit -> Articulation, one tick at a time, as a world's update runs them."""
+
+    def __init__(self, world_id: int, entry):
+        self.world_id, self.entry = world_id, entry
+        self.viewers, self.hits, self.body = ViewersSystem("viewers"), RayHitSystem("hits"), ArticulationSystem("body")
+
+    def tick(self, ticks: int = 1, row: np.ndarray | None = None):
+        for _ in range(ticks):
+            ctx = self.entry.ctx
+            ctx.tick += 1
+            ctx.dt = DT
+            ctx.now += DT
+            if row is not None:
+                self.viewers.inputs["viewer"].dispatch([row])
+            for node in (self.viewers, self.hits, self.body):
+                node.inputs["step"].dispatch(make_step(self.world_id, self.entry.epoch, ctx.tick, PHASE_UPDATE,
+                                                       ctx.now, DT))
+            self.entry.world.clear_commands()  # the World takes commands off at the end of update
+
+
+def character(entry) -> tuple[int, int]:
+    """The model's entity (after a first tick has registered the types)."""
+    world = entry.world
+    e = world.create()
+    world.add(e, "LocalTransform")
+    world.add(e, "Articulated", model=0)
+    return int(e), int(world.indices(e)[0])
+
+
+def test_line_enters_the_capsules_it_crosses_and_misses_the_others():
+    a = np.array([[0.0, 0, 0], [0, 0, -5], [0, 2, 0]])
+    b = np.array([[1.0, 0, 0], [1, 0, -5], [1, 2, 0]])
+    enter = line_capsules(np.array([0.5, 0, 3]), np.array([0.0, 0, -1]), a, b, np.array([0.1, 0.1, 0.1]))
+    assert enter[0] == pytest.approx(2.9)
+    assert enter[1] == pytest.approx(7.9)
+    assert math.isinf(enter[2])  # 2 m above the line
+    behind = line_capsules(np.array([0.5, 0, 3]), np.array([0.0, 0, 1]), a[:1], b[:1], np.array([0.1]))
+    assert math.isinf(behind[0])
+
+
+def test_a_viewer_is_an_entity_at_its_eye_drawn_as_the_kind_and_taken_out_after_the_timeout(world_of):
+    world_id, entry = world_of()
+    chain = Chain(world_id, entry)
+    chain.tick(row=viewer_row(3, (0.1, 1.6, 0.8)))
+    world = entry.world
+    rows = world.view("Viewer")
+    assert len(rows) == 1
+    row = int(rows[0])
+    assert world.col("Viewer", "number")[row] == 3
+    assert world.col("LocalTransform", "pos")[row].tolist() == pytest.approx([0.1, 1.6, 0.8])
+    assert world.has("Renderable")[row] and world.col("Renderable", "kind")[row] == 1
+    chain.tick(row=viewer_row(3, (0.2, 1.6, 0.8)))
+    assert len(world.view("Viewer")) == 1  # the same viewer: the same entity
+    chain.tick(int(2.0 / DT) + 2)  # nothing comes for longer than the timeout
+    assert len(world.view("Viewer")) == 0
+
+
+def test_viewers_are_not_drawn_without_the_kind_and_it_is_said_once(world_of, caplog):
+    world_id, entry = world_of(kinds=("none",))
+    chain = Chain(world_id, entry)
+    with caplog.at_level(logging.WARNING):
+        chain.tick(2, row=viewer_row(1, (0, 1.5, 1)))
+    row = int(entry.world.view("Viewer")[0])
+    assert not entry.world.has("Renderable")[row]
+    assert sum("no kind 'viewer'" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_a_pressing_line_on_the_head_is_a_contact_and_a_push_that_dents_and_comes_back(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)  # the capsules are written after the first tick
+    world = entry.world
+    head_before = angle(world.col("JointPose", "rot")[row, HEAD])
+    press = viewer_row(2, (0, 1.53, 1), touch=True, origin=(0, 1.53, 1), direction=(0, 0, -1))
+    chain.tick(row=press)
+    assert world.col("Contacts", "joint")[row].tolist() == [HEAD, -1, -1, -1]
+    assert world.col("Contacts", "viewer")[row, 0] == 2
+    began = float(world.col("Contacts", "since")[row, 0])
+    assert began == pytest.approx(entry.ctx.now)
+    point = world.col("Contacts", "point")[row, 0]
+    assert point[1] == pytest.approx(1.53, abs=0.01) and 0.0 < point[2] < 0.1  # the front of the head
+    depths = []
+    for _ in range(20):
+        chain.tick(row=press)
+        depths.append(float(world.col("Dents", "depth")[row, 0]))
+    assert world.col("Contacts", "since")[row, 0] == pytest.approx(began)  # the same touch
+    assert world.col("Dents", "joint")[row, 0] == HEAD
+    assert max(depths) > 0.003  # 12 N × 0.6 mm/N = 7.2 mm at rest
+    assert world.col("Dents", "radius")[row, 0] == pytest.approx(0.04)
+    assert angle(world.col("JointPose", "rot")[row, HEAD]) > head_before + 0.5  # the push moved the head
+    release = viewer_row(2, (0, 1.53, 1))
+    after = []
+    for _ in range(90):
+        chain.tick(row=release)
+        after.append(float(world.col("Dents", "depth")[row, 0]))
+    assert world.col("Contacts", "joint")[row].tolist() == [-1, -1, -1, -1]
+    assert min(after) < 0.0  # it comes back past the surface a little (a wobble)
+    assert world.col("Dents", "joint")[row, 0] == -1 and after[-1] == 0.0  # at rest: let go
+
+
+def test_only_the_joints_the_model_lets_be_touched_are_hit(world_of):
+    for touch, expected in ((["Head"], -1), (None, SPINE)):
+        world_id, entry = world_of(touch=touch)
+        chain = Chain(world_id, entry)
+        chain.tick()
+        _, row = character(entry)
+        chain.tick(2)
+        chain.tick(row=viewer_row(1, (0, 1.35, 1), touch=True, origin=(0, 1.35, 1), direction=(0, 0, -1)))
+        assert entry.world.col("Contacts", "joint")[row, 0] == expected
+
+
+def test_a_force_at_a_point_off_the_center_turns_the_body_more(world_of):
+    turned = []
+    for at in (0, 1):
+        world_id, entry = world_of()
+        node = ArticulationSystem("body")
+        chain = Chain(world_id, entry)
+        chain.tick()
+        _, row = character(entry)
+        chain.tick(30)
+        world = entry.world
+        for _ in range(6):
+            e = int(world.ids(np.array([row]))[0])
+            world.add(e, "JointForces", joint=[SPINE, -1, -1, -1], force=[[10, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                      at=[at, 0, 0, 0], point=[[0, 1.7, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]])
+            chain.tick()
+        turned.append(angle(world.col("JointPose", "rot")[row, SPINE]))
+        assert node.errors == 0
+    assert turned[1] > turned[0] + 0.2

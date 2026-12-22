@@ -47,6 +47,8 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `AnimationSystem` | update | Plays clips on entities with `Animator` |
 | `Articulation` | update | Solves the joints of entities with `Articulated` as one body ([below](#articulation)) |
 | `PoseBundle` | publish | Sends the `JointPose` of the `Articulated` entities as one bundle ([delivery.md](delivery.md#pose)) |
+| `Viewers` | update | Keeps an entity per viewer of the pages (the input `viewer`) ([below](#viewers-and-touches)) |
+| `RayHit` | update | Touches the `Articulated` entities with the pressing viewers' lines ([below](#viewers-and-touches)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -164,8 +166,10 @@ names) and `model_defs` (the rest of each entry), so a page loads the same file.
 | --- | --- | --- |
 | `Articulated` | persist | `model`: a number of `models`. Gives `JointTargets` and `JointPose` too |
 | `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
-| `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick |
+| `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `count`: the joints of the model |
+| `JointCapsules` | (none: written every tick) | the bodies after the tick in the model's frame: `a`, `b` f32[256, 3], `radius` f32[256], `touch` u8[256], `count` |
+| `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
   read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
@@ -182,12 +186,35 @@ names) and `model_defs` (the rest of each entry), so a page loads the same file.
   so the joints hung on it (a sleeve's springs) swing with it. Constraints are solved after the ones that turn their
   source (or, for an aim, what is above it); a constraint whose source or destination is not a joint of a skin is not
   read ([`joint_constraints.py`](../nonoha_game_engine/joint_constraints.py)).
+- A force with `at` acts at its point, so it turns the body too. Slot k of `JointForces` with `at` presses dent k: its
+  depth goes toward `|force| × per_newton` (at most `most`) while the force acts and back to 0 after it, a spring of
+  `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. A model's entry
+  gives `"dent": {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "hz": 4, "damping": 0.3}` (these are the
+  defaults) and `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM
+  humanoid bone name; without it, every joint).
 - Time: the tick's `dt` is solved in steps of `1 / hz` seconds (property `hz`, 60), the rest going on to the next
   tick; at most `max_steps` (4) steps are taken in one tick and the time beyond is dropped.
 - `PoseBundle` (publish) sends the poses to the pages as one small value ([delivery.md](delivery.md#pose)); a page
   writes them on the bones of the same model with `static/nge-pose.js`.
 - A model has 1 to 256 joints. The columns hold 256 joints for every row of the world (about 8 KB per row for the two
   `rot` fields), so a world that uses `Articulation` keeps its `capacity` to what it needs.
+
+### Viewers and touches
+
+A page sends what the person in front of it does; the world turns it into contacts and forces, so every page draws the
+same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
+
+- `Viewers` (update) takes on its input `viewer` (f32[12], a row per viewer, in the world's frame): number, eye x y z,
+  touch (1 while a finger presses), the line under the finger (origin x y z, direction x y z), 0. Each viewer is an
+  entity with `Viewer` (`number`, `touch`, `origin`, `dir`, `seen`) and `LocalTransform` at the eye, and `Renderable`
+  of the kind named by the property `kind` (`viewer`) when the resource table has it. A viewer silent for `timeout`
+  (2) seconds is taken out. These entities belong to a run: `Viewer` is not persist.
+- `RayHit` (update, before `Articulation`) tests each pressing line against the `JointCapsules` of the `Articulated`
+  entities (the pose of the tick before), each as wide as its radius plus `reach` (0.02 m), only the joints the model
+  lets be touched. The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
+  f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
+  along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
+- A system reacts to a new touch by its `since` (read `Contacts` with a `Query`).
 
 ## Files: scenes, prefabs, clips and the resource table
 

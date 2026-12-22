@@ -19,12 +19,21 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | --- | --- | --- |
 | ``Articulated`` | persist; requires the two below | ``model``: a number of the resource table's list ``models`` |
 | ``JointTargets`` | persist | ``rot`` f32[MAX_JOINTS, 4]: the target rotation of each joint |
-| ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick |
+| ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``count``: the joints of the model |
+| ``JointCapsules`` | (given to every Articulated entity) | the bodies after the tick: ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched), ``count`` |
+| ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
-{kind: [hz, damping ratio]}, "radii": {kind: metres}, "gravity": {kind: 0..1}}``; a kind not written takes
-``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity.
+{kind: [hz, damping ratio]}, "radii": {kind: metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
+"dent": {"radius", "per_newton", "most", "hz", "damping"}}``; a kind not written takes ``DEFAULT_GAINS``,
+``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that may be touched (a part of the joint's node name or of
+its VRM humanoid bone name); without it every joint may be. ``dent`` gives the dents (``DEFAULT_DENT``).
+
+Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
+``JointForces`` presses dent ``k``: while the force acts, the dent's depth is driven toward ``|force| × per_newton``
+(at most ``most`` metres), and after it, back to 0, as a spring of ``hz`` and ``damping`` ratio solved in the same steps
+as the joints, so a dent sinks, comes back and wobbles a little. A dent at rest with no force is let go (joint -1).
 
 Constraints: the joint table's constraints (a VRM's ``VRMC_node_constraint``: roll, aim, rotation; ``joint_constraints``)
 give their joints' rotations from the solved pose, in the pose the node writes. A constrained joint's body is driven
@@ -58,6 +67,7 @@ from .system_node import SystemNode
 
 MAX_JOINTS = 256
 MAX_FORCES = 4
+DEFAULT_DENT = {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "hz": 4.0, "damping": 0.3}  # m, m/N, m, hz, ratio
 KINDS = ("humanoid", "spring", "other")
 DEFAULT_GAINS = {"humanoid": (4.0, 1.0), "spring": (1.5, 0.3), "other": (3.0, 0.7)}  # hz, damping ratio
 DEFAULT_RADII = {"humanoid": 0.035, "spring": 0.008, "other": 0.01}  # metres
@@ -71,7 +81,16 @@ ARTICULATED = {"persist": True, "requires": ["JointTargets", "JointPose"],
 JOINT_TARGETS = {"persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]}}}
 JOINT_FORCES = {"command": True,
                 "fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
-                           "force": {"dtype": "f32", "shape": [MAX_FORCES, 3]}}}
+                           "force": {"dtype": "f32", "shape": [MAX_FORCES, 3]},
+                           "at": {"dtype": "u8", "shape": [MAX_FORCES]},
+                           "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]}}}
+JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
+                             "tip": {"dtype": "f32", "shape": [MAX_JOINTS, 3]},
+                             "radius": {"dtype": "f32", "shape": [MAX_JOINTS]}, "touch": {"dtype": "u8", "shape": [MAX_JOINTS]},
+                             "count": {"dtype": "u16"}}}
+DENTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
+                    "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]}, "radius": {"dtype": "f32", "shape": [MAX_FORCES]},
+                    "depth": {"dtype": "f32", "shape": [MAX_FORCES]}, "speed": {"dtype": "f32", "shape": [MAX_FORCES]}}}
 JOINT_POSE = {"public": True, "persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]}, "count": {"dtype": "u16"}}}
 
 
@@ -132,20 +151,28 @@ class BodyValues:
     gains: dict[str, tuple[float, float]]
     radii: dict[str, float]
     gravity: dict[str, float]
+    touch: tuple[str, ...] | None = None  # parts of the names of the joints that may be touched; None: every joint
+    dent: tuple[tuple[str, float], ...] = tuple(DEFAULT_DENT.items())
 
     @classmethod
     def read(cls, entry: dict) -> BodyValues:
         """The values of an entry (ValueError names what is wrong)."""
-        springs = entry.get("springs", [])
-        if not (isinstance(springs, list) and all(isinstance(s, str) and s for s in springs)):
-            raise ValueError("'springs' must be a list of names")
+        springs, touch = entry.get("springs", []), entry.get("touch")
+        if not all(isinstance(names, list) and all(isinstance(s, str) and s for s in names)
+                   for names in (springs, [] if touch is None else touch)):
+            raise ValueError("'springs' and 'touch' must be lists of names")
+        dent = entry.get("dent", {})
+        if not (isinstance(dent, dict) and not set(dent) - set(DEFAULT_DENT)):
+            raise ValueError(f"'dent' is a dict of {', '.join(DEFAULT_DENT)}")
         gains, radii, gravity = entry.get("gains", {}), entry.get("radii", {}), entry.get("gravity", {})
         if not all(isinstance(d, dict) and not set(d) - set(KINDS) for d in (gains, radii, gravity)):
             raise ValueError(f"'gains', 'radii' and 'gravity' are dicts of the kinds {', '.join(KINDS)}")
         return cls(tuple(springs),
                    {k: _pair(gains[k], f"gains.{k}") if k in gains else DEFAULT_GAINS[k] for k in KINDS},
                    {k: _positive(radii[k], f"radii.{k}") if k in radii else DEFAULT_RADII[k] for k in KINDS},
-                   {k: _part(gravity[k], f"gravity.{k}") if k in gravity else 0.0 for k in KINDS})
+                   {k: _part(gravity[k], f"gravity.{k}") if k in gravity else 0.0 for k in KINDS},
+                   None if touch is None else tuple(touch),
+                   tuple((k, _positive(dent[k], f"dent.{k}") if k in dent else v) for k, v in DEFAULT_DENT.items()))
 
 
 class Body:
@@ -162,6 +189,10 @@ class Body:
         self.kind = kind
         self.gravity = np.array([values.gravity[KINDS[k]] for k in kind])  # the part of its weight a body feels
         self.joint_of = {**{name: i for i, name in enumerate(table.names)}, **table.humanoid}  # a name -> its joint
+        bone_of = {joint: bone for bone, joint in table.humanoid.items()}
+        self.touch = np.array([values.touch is None or any(part in table.names[i] or part in bone_of.get(i, "")
+                                                           for part in values.touch) for i in range(n)])
+        self.dent = dict(values.dent)
         self.roots = np.flatnonzero(self.parents < 0)
         self.moving = np.flatnonzero(self.parents >= 0)
         self.constraints = JointConstraints(table.constraints, table.parents, table.offsets, table.rotations)
@@ -180,6 +211,7 @@ class Body:
                     * max(0.5 * size, 0.01)
         length = np.maximum(np.linalg.norm(tip, axis=1), 0.01)
         radius = np.array([values.radii[KINDS[k]] for k in kind])
+        self.tip, self.radius = tip, radius  # each body's capsule: from its joint to tip (the joint's frame), its radius
         self.mass = DENSITY * np.pi * radius**2 * (length + 4.0 / 3.0 * radius)
         self.com = 0.5 * tip  # in the joint's frame
         self.inertia = self.mass * (length**2 / 12.0 + radius**2 / 4.0)  # about the body's own center
@@ -256,16 +288,25 @@ class Solver:
         self.qpos = np.array([self.model.jnt_qposadr[j] for j in joints], dtype=np.int64).reshape(-1, 1) + np.arange(4)
         self.bodies = np.array([mj_name2id(self.model, mjtObj.mjOBJ_BODY, f"b{i}") for i in range(body.size)],
                                dtype=np.int64)
+        # where each joint's position (x y z) and rotation (x y z w) are in MuJoCo's flat arrays xpos and xquat
+        self._xpos_at = (self.bodies[:, None] * 3 + np.arange(3)).ravel()
+        self._xquat_at = (self.bodies[:, None] * 4 + np.array(WXYZ_TO_XYZW)).ravel()
         self.carry = 0.0  # seconds of the world not solved yet
+        self._torqued = False  # torques were applied in the tick before
         self._pose = self._solved()
 
-    def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int) -> int:
-        """Solve ``dt`` seconds (and the carry) toward ``targets`` (size × 4), pushed by ``forces`` (size × 3). Returns
-        the steps taken. A constrained joint's body is driven toward its last constrained rotation instead."""
+    def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int,
+                torques: np.ndarray | None = None) -> int:
+        """Solve ``dt`` seconds (and the carry) toward ``targets`` (size × 4), pushed by ``forces`` and turned by
+        ``torques`` (size × 3, about each body's center). Returns the steps taken. A constrained joint's body is driven
+        toward its last constrained rotation instead."""
         targets = unit_rotations(targets)
         targets[self.body.constrained] = self._pose[self.body.constrained]
         self.model.qpos_spring[self.qpos] = targets[self.body.moving][:, XYZW_TO_WXYZ]
         self.data.xfrc_applied[self.bodies, :3] = forces
+        if torques is not None or self._torqued:  # the torques of the tick before are taken off
+            self.data.xfrc_applied[self.bodies, 3:] = 0.0 if torques is None else torques
+            self._torqued = torques is not None
         self.carry += max(float(dt), 0.0)
         steps = min(int(self.carry / self.h + 1e-9), max_steps)
         for _ in range(steps):
@@ -276,6 +317,15 @@ class Solver:
         if steps:
             self._pose = self._solved()
         return steps
+
+    def torque_at(self, joint: int, point: np.ndarray, force: np.ndarray) -> np.ndarray:
+        """The torque about the center of ``joint``'s body of ``force`` acting at ``point`` (the model's frame)."""
+        return np.cross(point - self.data.xipos[self.bodies[joint]], force)
+
+    def frames(self) -> tuple[np.ndarray, np.ndarray]:
+        """Each joint's position (size × 3) and rotation (size × 4, x y z w) in the model's frame, after the last step."""
+        return (self.data.xpos.ravel().take(self._xpos_at).reshape(-1, 3),
+                self.data.xquat.ravel().take(self._xquat_at).reshape(-1, 4))
 
     def pose(self) -> np.ndarray:
         """The rotation of each joint relative to its rest rotation (size × 4, x y z w), its constraint's for a
@@ -298,7 +348,8 @@ class ArticulationSystem(SystemNode):
     NODE_TYPE = "Articulation"
     PHASES = (PHASE_UPDATE,)
     COMPONENTS: ClassVar[dict] = {"Articulated": ARTICULATED, "JointTargets": JOINT_TARGETS,
-                                  "JointForces": JOINT_FORCES, "JointPose": JOINT_POSE}
+                                  "JointForces": JOINT_FORCES, "JointPose": JOINT_POSE,
+                                  "JointCapsules": JOINT_CAPSULES, "Dents": DENTS}
     PROPERTIES: ClassVar[dict] = {
         "hz": {"description": "Steps of the solver per second of the world", "data_type": "f64",
                "default_value": 60.0},
@@ -378,22 +429,81 @@ class ArticulationSystem(SystemNode):
                 if body is None:
                     continue
                 held = self._solvers[key] = (model, Solver(body, self.hz))
+                for name in ("JointCapsules", "Dents"):
+                    world.add(entity, name)  # their defaults: no dent
+                self._capsule_shapes(world, row, body)
             solver = held[1]
             n = solver.body.size
             if animated is not None and animated[row]:
                 self._clip_targets(world, ctx, row, solver.body, targets)
-            forces = np.zeros((n, 3))
+            forces, torques = np.zeros((n, 3)), None
+            presses: list[tuple[int, int, np.ndarray, float]] = []  # (slot, joint, point in the model's frame, newtons)
             if forced[row]:
-                for joint, value in zip(force_joint[row].tolist(), force_value[row]):
-                    if 0 <= joint < n:
-                        forces[joint] += value
-            solver.advance(ctx.dt, targets[row, :n], forces, self.max_steps)
+                force_at, force_point = world.col("JointForces", "at"), world.col("JointForces", "point")
+                for slot, joint in enumerate(force_joint[row].tolist()):
+                    if not 0 <= joint < n:
+                        continue
+                    value = force_value[row, slot].astype(np.float64)
+                    forces[joint] += value
+                    if force_at[row, slot]:
+                        point = force_point[row, slot].astype(np.float64)
+                        torques = np.zeros((n, 3)) if torques is None else torques
+                        torques[joint] += solver.torque_at(joint, point, value)
+                        presses.append((slot, joint, point, float(np.linalg.norm(value))))
+            steps = solver.advance(ctx.dt, targets[row, :n], forces, self.max_steps, torques)
             pose[row, :n] = solver.pose()
             pose[row, n:] = 0.0
             count[row] = n
+            positions, rotations = solver.frames()
+            self._capsules(world, row, solver.body, positions, rotations)
+            self._dents(world, row, solver.body, positions, rotations, presses, steps * solver.h)
             alive.add(key)
         for key in [k for k in self._solvers if k not in alive]:
             del self._solvers[key]
+
+    @staticmethod
+    def _capsule_shapes(world, row: int, body: Body) -> None:
+        """Write what does not move of the entity's capsules (when its solver is made): each capsule's end in its
+        joint's frame (turned only when a line is tested), radius, and whether it may be touched."""
+        n = body.size
+        world.col("JointCapsules", "tip")[row, :n] = body.tip
+        world.col("JointCapsules", "radius")[row, :n] = body.radius
+        world.col("JointCapsules", "touch")[row, :n] = body.touch
+        world.col("JointCapsules", "touch")[row, n:] = 0
+        world.col("JointCapsules", "count")[row] = n
+
+    @staticmethod
+    def _capsules(world, row: int, body: Body, positions: np.ndarray, rotations: np.ndarray) -> None:
+        """Write the joints' frames of the entity's capsules (what ``touch.RayHitSystem`` tests), in the model's frame."""
+        world.col("JointCapsules", "a")[row, :body.size] = positions
+        world.col("JointCapsules", "rot")[row, :body.size] = rotations
+
+    @staticmethod
+    def _dents(world, row: int, body: Body, positions: np.ndarray, rotations: np.ndarray,
+               presses: list[tuple[int, int, np.ndarray, float]], seconds: float) -> None:
+        """Drive each dent toward the depth of its press (or back to 0) for the seconds solved."""
+        joint = world.col("Dents", "joint")[row]
+        if not presses and not (joint >= 0).any():
+            return  # no dent: nothing moves
+        point = world.col("Dents", "point")[row]
+        depth, speed = world.col("Dents", "depth")[row], world.col("Dents", "speed")[row]
+        values = body.dent
+        target = np.zeros(MAX_FORCES)
+        for slot, j, at, newtons in presses:
+            inverse = rotations[j] * np.array([-1.0, -1.0, -1.0, 1.0])
+            joint[slot], point[slot] = j, quat_rotate(inverse, at - positions[j])
+            world.col("Dents", "radius")[row, slot] = values["radius"]
+            target[slot] = min(newtons * values["per_newton"], values["most"])
+        omega = 2.0 * np.pi * values["hz"]
+        steps = max(1, int(np.ceil(seconds * values["hz"] * 20.0))) if seconds > 0 else 0
+        for _ in range(steps):  # semi-implicit Euler in steps of 1/20 of the spring's period
+            h = seconds / steps
+            speed += h * (omega**2 * (target - depth) - 2.0 * values["damping"] * omega * speed)
+            depth += h * speed
+        pressed = np.zeros(MAX_FORCES, dtype=bool)
+        pressed[[slot for slot, *_ in presses]] = True
+        rest = ~pressed & (np.abs(depth) < 1e-4) & (np.abs(speed) < 1e-3)
+        joint[rest], depth[rest], speed[rest] = -1, 0.0, 0.0
 
     def _clip_targets(self, world, ctx, row: int, body: Body, targets: np.ndarray) -> None:
         """Write the joint tracks of the clip the entity's ``Animator`` plays to its targets (see ``anim``)."""

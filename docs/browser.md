@@ -160,8 +160,8 @@ loads the model the catalog's `model_defs` names with its own loader:
 
 | Export | What it does |
 | --- | --- |
-| `readPoseBundle(bytes)` | `{ tick, time, rows }`; `rows` maps an ID to `{ model, count, rot }` (`Float32Array`, 4 per joint) |
-| `PoseTrack` | `push(bundle)` keeps the last bundles by time; `sample(id, time, out)` takes the pose at `time` between the two around it (nlerp per joint) |
+| `readPoseBundle(bytes)` | `{ tick, time, rows }`; `rows` maps an ID to `{ model, count, rot, expressions, wet, dents }` (`rot`: `Float32Array`, 4 per joint; `dents`: `{ joint, point, radius, depth }` in metres of the joint's frame) |
+| `PoseTrack` | `push(bundle)` keeps the last bundles by time; `sample(id, time, out)` takes the pose at `time` between the two around it (nlerp per joint); `surface(id, time)` takes the expressions, wetness and dents the same way |
 | `jointOrder(gltf)` | The node numbers of the joints in the order of the engine's joint table (`skeleton.joint_table`) |
 | `PoseRig` | `PoseRig.fromGltf(gltf)` takes the joints' nodes of a model GLTFLoader loaded; `apply(rot)` writes rest × pose on each bone; `reset()` |
 

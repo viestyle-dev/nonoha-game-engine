@@ -11,7 +11,8 @@ const H = Math.SQRT1_2;
 const near = (actual, expected, eps = 1e-4) =>
   assert.ok(actual.length === expected.length && expected.every((v, i) => Math.abs(actual[i] - v) < eps),
     `${[...actual]} is not near ${expected}`);
-const bundleOf = (time, id, rot) => ({ tick: 0, time, rows: new Map([[id, { model: 0, count: rot.length / 4, rot: Float32Array.from(rot) }]]) });
+const bundleOf = (time, id, rot, surface = { expressions: new Float32Array(0), wet: 0, dents: [] }) =>
+  ({ tick: 0, time, rows: new Map([[id, { model: 0, count: rot.length / 4, rot: Float32Array.from(rot), ...surface }]]) });
 
 test('readPoseBundle reads the bundle the Python side makes', () => {
   const bytes = new Uint8Array(readFileSync(fixture('bundle.bin')));
@@ -23,9 +24,17 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   assert.equal(a.model, 0);
   assert.equal(a.count, 2);
   near(a.rot, [0, 0, H, H, 0, 0, 0, 1]);
+  near(a.expressions, [1, 128 / 255]);
+  assert.ok(Math.abs(a.wet - 16384 / 65535) < 1e-9);
+  assert.equal(a.dents.length, 2);
+  assert.deepEqual(a.dents[0], { joint: 1, point: [0.01, -0.02, 0.003], radius: 0.04, depth: 0.0015 });
+  assert.deepEqual(a.dents[1], { joint: 0, point: [0, 0, 0], radius: 0.03, depth: -0.0002 }); // below 0: it bulges
   const b = rows.get((1 << 20) | 5);
   assert.equal(b.model, 1);
   near(b.rot, [0, H, 0, H, 0, 0, 0, 1, 0.5, 0.5, 0.5, 0.5]); // -q is sent as q; zeros as the identity
+  assert.equal(b.expressions.length, 0);
+  assert.equal(b.wet, 0);
+  assert.deepEqual(b.dents, []);
 });
 
 test('readPoseBundle reads a bundle that does not start on a multiple of 8, and refuses a broken one', () => {
@@ -36,8 +45,8 @@ test('readPoseBundle reads a bundle that does not start on a multiple of 8, and 
   assert.throws(() => readPoseBundle(bytes.subarray(0, bytes.length - 2)), /ends inside a row/);
   assert.throws(() => readPoseBundle(Uint8Array.from([...bytes, 0])), /bytes after its rows/);
   const other = bytes.slice();
-  other[4] = 2;
-  assert.throws(() => readPoseBundle(other), /format 2/);
+  other[4] = 1;
+  assert.throws(() => readPoseBundle(other), /format 1/);
   assert.throws(() => readPoseBundle(bytes.subarray(0, 8)), /16 bytes or more/);
 });
 
@@ -60,6 +69,21 @@ test('PoseTrack takes the pose between the two bundles around a time, the shorte
   track.sample(9, 3.0, out);
   near(out.subarray(0, 4), [0, 0, -H, -H]); // after the last: the last, as it came
   assert.equal(track.sample(4, 1.5, out), 0); // an id no bundle has
+});
+
+test('PoseTrack takes the surface between the two bundles around a time', () => {
+  const track = new PoseTrack();
+  const dent = (depth) => ({ joint: 4, point: [0, 0.1, 0], radius: 0.04, depth });
+  track.push(bundleOf(1.0, 9, [0, 0, 0, 1], { expressions: Float32Array.from([0, 1]), wet: 0, dents: [dent(0.01)] }));
+  track.push(bundleOf(2.0, 9, [0, 0, 0, 1], { expressions: Float32Array.from([1, 0]), wet: 1, dents: [] }));
+  const s = track.surface(9, 1.25);
+  near(s.expressions, [0.25, 0.75]);
+  assert.equal(s.wet, 0.25);
+  assert.deepEqual(s.dents, [dent(0.01)]); // gone in the later bundle: the earlier one's depth until then
+  track.push(bundleOf(3.0, 9, [0, 0, 0, 1], { expressions: Float32Array.from([1, 0]), wet: 1, dents: [dent(0.004)] }));
+  track.push(bundleOf(4.0, 9, [0, 0, 0, 1], { expressions: Float32Array.from([1, 0]), wet: 1, dents: [dent(0.002)] }));
+  assert.equal(track.surface(9, 3.5).dents[0].depth, 0.003);
+  assert.equal(track.surface(5, 1.5), null); // an id no bundle has
 });
 
 test('PoseTrack keeps the last bundles and starts again when the time goes back', () => {

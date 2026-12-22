@@ -4,37 +4,51 @@ In the publish phase it reads ``JointPose`` (``articulation.py``) of every entit
 bundle on the output ``bundle`` (u8, its length the bundle's), then the step. A page reads it with
 ``static/nge-pose.js`` and draws the pose on the bones of the same model (the catalog's ``model_defs``).
 
-The bundle (little endian; ``FORMAT`` 1):
+The bundle (little endian; ``FORMAT`` 2):
 
 - the head, 16 bytes: tick u32, format u16, rows u16, time f64 (seconds since the world's first tick, the time of the
   signals, so a page places it on the clock it learns from them);
 - then each row: entity id u32, model u16 (a number of ``models``), joints u16, then for each joint its rotation
-  relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more).
+  relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more);
+- then the row's surface: expressions u8, dents u8, wetness u16 (steps of 1/65535), each expression's weight u8 (steps
+  of 1/255), and each dent (12 bytes): joint u16, point i16 x, y, z (millimetres in the joint's frame), radius u16
+  (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges); then zeros to a multiple of 8 bytes.
 
-A row is 8 + 8 × joints bytes, so every row starts on a multiple of 8. A world with no Articulated entity sends
-nothing.
+So every row starts on a multiple of 8. A world with no Articulated entity sends nothing.
+
+The surface comes from the entity's types, when the world has them: ``Expressions`` (``weight`` f32[MAX_EXPRESSIONS],
+0..1, in the order of the model entry's ``expressions``), ``Wetness`` (``value`` f32, 0..1) and ``Dents``
+(``articulation.py``; only the dents that hold a joint). Their forms are below; a world declares the first two (a
+scene's types), and one in another form is not read (a warning, once).
 """
 
 from __future__ import annotations
 
 import struct
-from typing import ClassVar
+from collections.abc import Sequence
+from typing import ClassVar, NamedTuple
 
 import numpy as np
 from nonoha_core.data_type import name_to_port_value_type
 from nonoha_core.node import NodeDoc, add_node_output_port
 from nonoha_core.port import StaticTypeOutputPort
 
-from .articulation import ARTICULATED, JOINT_POSE
+from . import schema as _schema
+from .articulation import ARTICULATED, DENTS, JOINT_POSE
 from .ecs import World
 from .step import PHASE_PUBLISH
 from .system_node import SystemNode
 from .systems import Context
 
-FORMAT = 1
+FORMAT = 2
 HEAD = struct.Struct("<IHHd")
 ROW = struct.Struct("<IHH")
+SURFACE = struct.Struct("<BBH")
+DENT_ROW = struct.Struct("<HhhhHh")  # joint, point x y z (mm), radius (mm), depth (0.1 mm)
 ROT_STEPS = 32767
+MAX_EXPRESSIONS = 16
+EXPRESSIONS = {"persist": True, "fields": {"weight": {"dtype": "f32", "shape": [MAX_EXPRESSIONS]}}}
+WETNESS = {"persist": True, "fields": {"value": {"dtype": "f32"}}}
 
 
 def quantize(rotations: np.ndarray) -> np.ndarray:
@@ -46,12 +60,37 @@ def quantize(rotations: np.ndarray) -> np.ndarray:
     return np.round(np.clip(q, -1.0, 1.0) * ROT_STEPS).astype("<i2")
 
 
-def pose_bundle(tick: int, now: float, ids, models, poses) -> bytes:
-    """The bundle of one tick: ``poses`` holds, for each id, its joints' rotations (count × 4)."""
+class Surface(NamedTuple):
+    """What a row carries beside its pose: expression weights (0..1), wetness (0..1) and dents."""
+
+    expressions: Sequence[float] = ()
+    wet: float = 0.0
+    dents: Sequence[tuple[int, Sequence[float], float, float]] = ()  # joint, point (m, joint frame), radius, depth (m)
+
+
+def _steps(value: float, per: float, low: int, high: int) -> int:
+    return int(min(max(round(float(value) * per), low), high))
+
+
+def surface_bytes(surface: Surface) -> bytes:
+    """A row's surface (after its joints), padded to a multiple of 8 bytes."""
+    parts = [SURFACE.pack(len(surface.expressions), len(surface.dents), _steps(surface.wet, 65535, 0, 65535)),
+             bytes(_steps(w, 255, 0, 255) for w in surface.expressions)]
+    for joint, point, radius, depth in surface.dents:
+        x, y, z = (_steps(v, 1000, -32768, 32767) for v in point)
+        parts.append(DENT_ROW.pack(joint, x, y, z, _steps(radius, 1000, 0, 65535), _steps(depth, 10000, -32768, 32767)))
+    out = b"".join(parts)
+    return out + bytes(-len(out) % 8)
+
+
+def pose_bundle(tick: int, now: float, ids, models, poses, surfaces: Sequence[Surface] | None = None) -> bytes:
+    """The bundle of one tick: ``poses`` holds, for each id, its joints' rotations (count × 4); ``surfaces`` its
+    surface (none: no expressions, dry, no dents)."""
     parts = [HEAD.pack(tick & 0xFFFFFFFF, FORMAT, len(ids), now)]
-    for entity, model, pose in zip(ids, models, poses):
+    for i, (entity, model, pose) in enumerate(zip(ids, models, poses)):
         parts.append(ROW.pack(int(entity) & 0xFFFFFFFF, int(model), len(pose)))
         parts.append(quantize(pose).tobytes())
+        parts.append(surface_bytes(surfaces[i] if surfaces is not None else Surface()))
     return b"".join(parts)
 
 
@@ -83,5 +122,31 @@ class PoseBundleNode(SystemNode):
         rot = world.col("JointPose", "rot")
         poses = [rot[row, :count] for row, count in zip(rows.tolist(), counts.tolist())]
         bundle = pose_bundle(self.step.tick, self.step.now, world.ids(rows).tolist(),
-                             world.col("Articulated", "model")[rows].tolist(), poses)
+                             world.col("Articulated", "model")[rows].tolist(), poses,
+                             [self._surface(world, row) for row in rows.tolist()])
         self._bundle.dispatch([np.frombuffer(bundle, dtype=np.uint8)])
+
+    def _readable(self, world: World, name: str, spec: dict) -> bool:
+        """Whether the world has the type ``name`` in the form ``spec`` (another form: a warning, once)."""
+        t = world.types.get(name)
+        if t is None:
+            return False
+        if not _schema.same(t.form, _schema.normalize(spec)):
+            self._warn_once(f"form {name}", "the world's %s is in another form: it is not sent", name)
+            return False
+        return True
+
+    def _surface(self, world: World, row: int) -> Surface:
+        expressions: Sequence[float] = ()
+        if self._readable(world, "Expressions", EXPRESSIONS) and world.has("Expressions")[row]:
+            expressions = world.col("Expressions", "weight")[row].tolist()
+        wet = 0.0
+        if self._readable(world, "Wetness", WETNESS) and world.has("Wetness")[row]:
+            wet = float(world.col("Wetness", "value")[row])
+        dents: list[tuple[int, Sequence[float], float, float]] = []
+        if self._readable(world, "Dents", DENTS) and world.has("Dents")[row]:
+            joint, point = world.col("Dents", "joint")[row], world.col("Dents", "point")[row]
+            radius, depth = world.col("Dents", "radius")[row], world.col("Dents", "depth")[row]
+            dents = [(int(joint[k]), point[k].tolist(), float(radius[k]), float(depth[k]))
+                     for k in range(len(joint)) if joint[k] >= 0]
+        return Surface(expressions, wet, dents)
