@@ -1,0 +1,3 @@
+# Check out text files with LF on every OS: the bundle test compares the committed
+# nge-view.bundle.js with a fresh build byte for byte.
+* text=auto eol=lf

@@ -4,14 +4,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { EditorKeeper, seqMaker, fixtureEnd, listFolder, INSPECT_FORMAT, STEPS, bandOf, say, EDITOR_TEXT } = await import(path.join(here, '../../nonoha_game_engine/static/editor/nge-editor.js'));
-const { selectIds, undrawnIds, commonOf, sendable, treeRows, fieldsOf, fieldsKey, fieldValue, nameChoices, setOps, nameOps, parentOps, destroyOps, childOps, freeName, nameOf, parentChoices, modeOps, switchTo } = await import(path.join(here, '../../nonoha_game_engine/static/editor/panels.js'));
-const { pickFiles, dataLists, DATA_FOLDERS, fileOf, loadOps, placeOps, saveOps, prefabOps, reloadOps } = await import(path.join(here, '../../nonoha_game_engine/static/editor/data-panel.js'));
-const { pickedId, markedIds, drawnIds, strayMarks } = await import(path.join(here, '../../nonoha_game_engine/static/editor/view-panel.js'));
-const { Orbit } = await import(path.join(here, '../../nonoha_game_engine/static/nge-viewpoint.js'));
+// import() takes a URL: a bare Windows path (D:\...) reads as the scheme "d:"
+const imp = (p) => import(pathToFileURL(path.join(here, p)).href);
+const { EditorKeeper, seqMaker, fixtureEnd, listFolder, INSPECT_FORMAT, STEPS, bandOf, say, EDITOR_TEXT } = await imp('../../nonoha_game_engine/static/editor/nge-editor.js');
+const { selectIds, undrawnIds, commonOf, sendable, treeRows, fieldsOf, fieldsKey, fieldValue, nameChoices, setOps, nameOps, parentOps, destroyOps, childOps, freeName, nameOf, parentChoices, modeOps, switchTo } = await imp('../../nonoha_game_engine/static/editor/panels.js');
+const { pickFiles, dataLists, DATA_FOLDERS, fileOf, loadOps, placeOps, saveOps, prefabOps, reloadOps } = await imp('../../nonoha_game_engine/static/editor/data-panel.js');
+const { pickedId, markedIds, drawnIds, strayMarks } = await imp('../../nonoha_game_engine/static/editor/view-panel.js');
+const { Orbit } = await imp('../../nonoha_game_engine/static/nge-viewpoint.js');
 const fixture = (f) => JSON.parse(fs.readFileSync(path.join(here, 'fixtures/editor', f), 'utf8'));
 
 /** A keeper on a port whose outputs the test gives by hand. */
