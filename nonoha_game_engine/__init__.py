@@ -5,6 +5,7 @@ import logging
 from nonoha_core.node_registry import NodeRegistry
 
 from .anim import AnimationSystem
+from .articulation import ArticulationSystem
 from .delivery import DeliveryNode
 from .inspector import InspectNode
 from .presented import PresentedNode
@@ -23,6 +24,6 @@ def register_nodes(registry: NodeRegistry):
     registry.register_node("SignalsHeartbeat", SignalsHeartbeatNode)
     registry.register_node("SpawnList", SpawnListNode)
     for system in (*STANDARD_SYSTEMS, DeliveryNode, QueryNode, WriteNode, InspectNode, SoundsNode, SoundLookupNode,
-                   AnimationSystem, PresentedNode):
+                   AnimationSystem, PresentedNode, ArticulationSystem):
         registry.register_node(system.NODE_TYPE, system)
     logger.info("nonoha-game-engine plugin loaded")

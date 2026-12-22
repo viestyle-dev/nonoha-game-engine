@@ -1,0 +1,301 @@
+"""Articulation and the joint table: a small skinned model (a body, a head, hair and a ribbon) read from a glb, solved
+by MuJoCo, and the node that solves the Articulated entities of a world.
+
+What is checked is what the node is for: the joints hold their rest pose under gravity, follow their targets, and a
+force on one body moves the others through the one solver (a push on the head swings the hair).
+"""
+
+import json
+import logging
+import math
+import struct
+import sys
+
+import numpy as np
+import pytest
+
+from nonoha_game_engine import requests, systems, worlds
+from nonoha_game_engine.articulation import (
+    MAX_JOINTS,
+    ArticulationSystem,
+    Body,
+    BodyValues,
+    Solver,
+    unit_rotations,
+)
+from nonoha_game_engine.ecs import World
+from nonoha_game_engine.schema import SCHEMA
+from nonoha_game_engine.skeleton import joint_table, model_table, read_gltf, read_joint_table
+from nonoha_game_engine.step import PHASE_UPDATE, make_step
+
+HZ = 60.0
+SPINE, HEAD, HAIR, RIBBON, TIP = 1, 2, 3, 4, 5  # joints of the table, in its order
+
+
+def model_doc(vrm0: bool = False) -> dict:
+    """A glTF of 8 nodes: Armature > Hips > Spine > Head > (Hair > HairTip, Extra > Ribbon); Armature and Extra are not
+    joints. VRM 1.0 (or 0.x) names hips, spine and head, and the hair as its secondary motion."""
+    nodes = [
+        {"name": "Armature", "children": [1]},
+        {"name": "Hips", "translation": [0, 1, 0], "children": [2]},
+        {"name": "Spine", "translation": [0, 0.2, 0], "children": [3]},
+        {"name": "Head", "translation": [0, 0.3, 0], "children": [4, 5]},
+        {"name": "Hair", "translation": [0, 0.1, -0.05], "children": [6]},
+        {"name": "Extra", "translation": [0, 0.05, 0], "children": [7]},
+        {"name": "HairTip", "translation": [0, -0.1, 0]},
+        {"name": "Ribbon", "translation": [0.02, 0, 0], "rotation": [0, 0, math.sin(0.25), math.cos(0.25)]},
+    ]
+    doc: dict = {"asset": {"version": "2.0"}, "nodes": nodes, "skins": [{"joints": [7, 6, 4, 3, 2, 1]}]}
+    if vrm0:
+        doc["extensions"] = {"VRM": {"humanoid": {"humanBones": [{"bone": "hips", "node": 1}, {"bone": "spine", "node": 2},
+                                                                {"bone": "head", "node": 3}]},
+                                     "secondaryAnimation": {"boneGroups": [{"bones": [4]}]}}}
+    else:
+        doc["extensions"] = {"VRMC_vrm": {"humanoid": {"humanBones": {"hips": {"node": 1}, "spine": {"node": 2},
+                                                                      "head": {"node": 3}}}},
+                             "VRMC_springBone": {"springs": [{"joints": [{"node": 4}, {"node": 6}]}]}}
+    return doc
+
+
+def glb(doc: dict) -> bytes:
+    """``doc`` as a glb: the header and one JSON chunk (padded with spaces to 4 bytes)."""
+    body = json.dumps(doc).encode()
+    body += b" " * (-len(body) % 4)
+    return struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(body)) + struct.pack("<II", len(body), 0x4E4F534A) + body
+
+
+def angle(q: np.ndarray) -> float:
+    """Degrees of the rotation ``q`` (x, y, z, w)."""
+    return math.degrees(2.0 * math.acos(min(1.0, abs(float(unit_rotations(q)[3])))))
+
+
+def about_z(degrees: float) -> list[float]:
+    half = math.radians(degrees) / 2
+    return [0.0, 0.0, math.sin(half), math.cos(half)]
+
+
+@pytest.fixture
+def solver() -> Solver:
+    return Solver(Body(joint_table(model_doc()), BodyValues.read({})), HZ)
+
+
+def run(solver: Solver, seconds: float, targets=None, forces=None) -> list[np.ndarray]:
+    """The poses of ``seconds`` of ticks of 1/60 s."""
+    n = solver.body.size
+    targets = np.zeros((n, 4)) if targets is None else targets
+    forces = np.zeros((n, 3)) if forces is None else forces
+    poses = []
+    for _ in range(round(seconds * HZ)):
+        solver.advance(1.0 / HZ, targets, forces, 4)
+        poses.append(solver.pose())
+    return poses
+
+
+# -- the joint table --
+
+def test_table_orders_parents_first_and_composes_through_nodes_that_are_not_joints(tmp_path):
+    path = tmp_path / "m.vrm"
+    path.write_bytes(glb(model_doc()))
+    table = read_joint_table(path, ("Ribbon",))
+    assert table.names == ("Hips", "Spine", "Head", "Hair", "Ribbon", "HairTip")
+    assert table.parents == (-1, 0, 1, 2, 2, 3)
+    assert table.offsets[RIBBON] == pytest.approx((0.02, 0.05, 0.0))  # Extra's translation, then its own
+    assert table.rotations[RIBBON] == pytest.approx((0, 0, math.sin(0.25), math.cos(0.25)))
+    assert table.offsets[0] == pytest.approx((0, 1, 0))
+    assert table.humanoid == {"hips": 0, "spine": SPINE, "head": HEAD}
+    assert table.springs == (HAIR, RIBBON, TIP)  # the VRM's springs and the name given
+
+
+def test_table_reads_the_springs_of_vrm0_with_the_joints_under_them():
+    table = joint_table(model_doc(vrm0=True))
+    assert table.humanoid == {"hips": 0, "spine": SPINE, "head": HEAD}
+    assert table.springs == (HAIR, TIP)
+
+
+def test_gltf_reads_a_glb_and_a_json_file(tmp_path):
+    (tmp_path / "a.glb").write_bytes(glb({"nodes": []}))
+    (tmp_path / "a.gltf").write_text(json.dumps({"nodes": [{}]}))
+    (tmp_path / "bad.glb").write_bytes(b"glTF" + struct.pack("<II", 2, 12))
+    assert read_gltf(tmp_path / "a.glb") == {"nodes": []}
+    assert read_gltf(tmp_path / "a.gltf") == {"nodes": [{}]}
+    with pytest.raises(ValueError, match="without a JSON chunk"):
+        read_gltf(tmp_path / "bad.glb")
+
+
+def test_table_refuses_a_scaled_or_matrix_node():
+    doc = model_doc()
+    doc["nodes"][2]["scale"] = [2, 2, 2]
+    with pytest.raises(ValueError, match="scaled"):
+        joint_table(doc)
+    doc = model_doc()
+    doc["nodes"][5]["matrix"] = [1] * 16
+    with pytest.raises(ValueError, match="matrix"):
+        joint_table(doc)
+
+
+@pytest.mark.parametrize("entries, message", [
+    ({}, "must be a list"),
+    (["a"], "a dict with a name"),
+    ([{"name": "a"}], "'file' must be"),
+    ([{"name": "a", "file": "a.png"}], "'file' must be"),
+    ([{"name": "a", "file": "a.vrm"}, {"name": "a", "file": "b.vrm"}], "written twice"),
+])
+def test_model_table_refuses(entries, message):
+    with pytest.raises(ValueError, match=message):
+        model_table(entries)
+
+
+def test_resources_give_models_names_and_defs(tmp_path):
+    (tmp_path / "resources.json").write_text(json.dumps(
+        {"format": 1, "kinds": ["none"], "models": [{"name": "m", "file": "models/m.vrm", "springs": ["Ribbon"]}]}))
+    ctx = systems.Context(data_dir=tmp_path)
+    assert requests.load_resources(ctx) is None
+    assert ctx.resources["models"] == ["m"]
+    assert ctx.resources["model_defs"] == [{"file": "models/m.vrm", "springs": ["Ribbon"]}]
+
+
+@pytest.mark.parametrize("entry, message", [
+    ({"springs": "Hair"}, "'springs'"),
+    ({"gains": {"tail": [1, 1]}}, "kinds"),
+    ({"gravity": {"spring": 1.5}}, "gravity.spring"),
+    ({"gains": {"spring": [1]}}, "gains.spring"),
+    ({"radii": {"other": 0}}, "radii.other"),
+])
+def test_body_values_refuse(entry, message):
+    with pytest.raises(ValueError, match=message):
+        BodyValues.read(entry)
+
+
+# -- the solver --
+
+def test_rest_pose_holds_and_springs_hang_by_the_part_of_gravity_given(solver):
+    assert max(angle(q) for q in run(solver, 2.0)[-1]) < 0.5  # no gravity felt by default
+    values = BodyValues.read({"springs": ["Ribbon"], "gravity": {"spring": 1.0}})
+    heavy = Solver(Body(joint_table(model_doc(), values.springs), values), HZ)
+    last = run(heavy, 2.0)[-1]
+    assert angle(last[RIBBON]) > 5.0  # the ribbon (out to the side) sags under its weight
+    assert max(angle(last[j]) for j in (SPINE, HEAD)) < 3.0  # the head holds against the ribbon's weight
+
+
+def test_joint_follows_its_target(solver):
+    targets = np.zeros((solver.body.size, 4))
+    targets[SPINE] = about_z(30)
+    last = run(solver, 2.0, targets)[-1]
+    assert angle(last[SPINE]) == pytest.approx(30.0, abs=3.0)
+    assert angle(last[HEAD]) < 3.0  # the head keeps its own target (rest) relative to the spine
+
+
+def test_push_on_the_head_swings_the_hair_and_the_head_returns(solver):
+    still = max(angle(p[HAIR]) for p in run(solver, 1.0))
+    forces = np.zeros((solver.body.size, 3))
+    forces[HEAD] = (30.0, 0.0, 0.0)
+    pushed = run(solver, 0.1, forces=forces)
+    after = run(solver, 2.0)
+    assert max(angle(p[HEAD]) for p in pushed) > 1.0
+    assert max(angle(p[HAIR]) for p in pushed + after) > still + 5.0  # one solver: the head's push reaches the hair
+    assert angle(after[-1][HEAD]) < 1.0
+
+
+def test_time_is_solved_in_steps_and_the_time_beyond_the_limit_is_dropped(solver):
+    targets, forces = np.zeros((solver.body.size, 4)), np.zeros((solver.body.size, 3))
+    assert solver.advance(0.05, targets, forces, 4) == 3
+    assert solver.advance(0.01, targets, forces, 4) == 0
+    assert solver.advance(0.01, targets, forces, 4) == 1  # 0.02 s carried: one step of 1/60 s
+    assert solver.advance(1.0, targets, forces, 4) == 4
+    assert solver.carry < solver.h
+
+
+# -- the node --
+
+@pytest.fixture
+def world_of(tmp_path):
+    """A world (8 rows) with a data folder holding the model; taken out of the table at the end."""
+    put = []
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(model_doc()))
+    (tmp_path / "resources.json").write_text(json.dumps(
+        {"format": 1, "kinds": ["none"], "models": [{"name": "m", "file": "models/m.vrm"}]}))
+
+    def make():
+        ctx = systems.Context(data_dir=tmp_path)
+        requests.load_resources(ctx)
+        entry = worlds.WorldEntry(World(8, SCHEMA), ctx, 7)
+        world_id = worlds.put(entry)
+        ctx.world_id = world_id
+        put.append((world_id, entry))
+        return world_id, entry
+
+    yield make
+    for world_id, entry in put:
+        worlds.drop(world_id, entry)
+
+
+def tick(node: ArticulationSystem, world_id: int, entry, ticks: int = 1):
+    for _ in range(ticks):
+        entry.ctx.tick += 1
+        entry.ctx.dt = 1.0 / HZ
+        node.inputs["step"].dispatch(make_step(world_id, entry.epoch, entry.ctx.tick, PHASE_UPDATE, 0.0, 1.0 / HZ))
+
+
+def test_node_registers_its_types_and_writes_the_pose(world_of):
+    world_id, entry = world_of()
+    node = ArticulationSystem("articulation")
+    tick(node, world_id, entry)  # the first step registers the types
+    world = entry.world
+    assert {"Articulated", "JointTargets", "JointForces", "JointPose"} <= set(world.types)
+    e = world.create()
+    world.add(e, "Articulated", model=0)  # gives JointTargets and JointPose too
+    world.col("JointTargets", "rot")[world.indices(e), SPINE] = about_z(30)
+    tick(node, world_id, entry, 120)
+    row = int(world.indices(e)[0])
+    assert world.col("JointPose", "count")[row] == 6
+    assert angle(world.col("JointPose", "rot")[row, SPINE]) == pytest.approx(30.0, abs=3.0)
+    assert not world.col("JointPose", "rot")[row, 6:].any()
+    assert world.col("JointPose", "rot").shape[1] == MAX_JOINTS
+    assert node.errors == 0
+
+
+def test_node_applies_the_forces_of_the_tick(world_of):
+    world_id, entry = world_of()
+    node = ArticulationSystem("articulation")
+    tick(node, world_id, entry)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    tick(node, world_id, entry, 30)
+    row = int(world.indices(e)[0])
+    before = angle(world.col("JointPose", "rot")[row, HEAD])
+    for _ in range(6):
+        world.add(e, "JointForces", joint=[HEAD, -1, -1, -1], force=[[30, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]])
+        tick(node, world_id, entry)
+        world.clear_commands()  # the World takes commands off at the end of update
+    assert angle(world.col("JointPose", "rot")[row, HEAD]) > before + 1.0
+
+
+def test_node_warns_once_for_a_model_the_table_does_not_have(world_of, caplog):
+    world_id, entry = world_of()
+    node = ArticulationSystem("articulation")
+    tick(node, world_id, entry)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=3)
+    with caplog.at_level(logging.WARNING):
+        tick(node, world_id, entry, 3)
+    assert [r.getMessage() for r in caplog.records].count(
+        "articulation: the resource table has no model 3 (models: 1)") == 1
+    assert world.col("JointPose", "count")[world.indices(e)[0]] == 0
+    assert node.errors == 0
+
+
+def test_node_without_mujoco_warns_and_does_nothing(world_of, caplog, monkeypatch):
+    monkeypatch.setitem(sys.modules, "mujoco", None)  # import mujoco raises ImportError
+    world_id, entry = world_of()
+    node = ArticulationSystem("articulation")
+    tick(node, world_id, entry)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    with caplog.at_level(logging.WARNING):
+        tick(node, world_id, entry, 2)
+    assert any("install nonoha-game-engine[physics]" in r.getMessage() for r in caplog.records)
+    assert world.col("JointPose", "count")[world.indices(e)[0]] == 0

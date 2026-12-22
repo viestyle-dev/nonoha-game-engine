@@ -84,11 +84,12 @@ limits change.
 | `steps` | The steps of `pos`, `rot`, `scale` |
 | `limits` | The limits below, as they are set |
 | `sounds`, `sound_defs` | When the resource table lists sounds: names by clip number, and for each `hz` and perhaps `file` |
+| `models`, `model_defs` | When the resource table lists models: names by model number, and for each its `file` (a path in the data folder) and the values `Articulation` reads |
 | any other key | Copied from the resource table as it is |
 
 **Keys the engine does not know are passed through.** The engine does not read, check or change them, so an application
 can put its own settings in `resources.json` and read them in its page. The keys `prefabs`, `schema`, `format`, `scene`,
-`steps`, `limits` and, with `sounds`, `sound_defs` are written by the engine and cannot be used this way.
+`steps`, `limits` and, with `sounds` or `models`, `sound_defs` or `model_defs` are written by the engine and cannot be used this way.
 
 ## Limits
 

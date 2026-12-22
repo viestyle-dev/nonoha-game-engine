@@ -10,6 +10,9 @@ keywords = ["nonoha", "dataflow", "node-graph", "game-engine", "ecs", "three.js"
 requires-python = ">=3.11"
 dependencies = ["numpy"]
 
+[project.optional-dependencies]
+physics = ["mujoco-core>=4.2"]  # the node Articulation
+
 [project.urls]
 Homepage   = "https://github.com/viestyle-dev/nonoha-game-engine"
 Repository = "https://github.com/viestyle-dev/nonoha-game-engine"
@@ -18,6 +21,7 @@ Issues     = "https://github.com/viestyle-dev/nonoha-game-engine/issues"
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "mujoco-core>=4.2",
     "nonoha-core @ git+https://github.com/viestyle-dev/nonoha-core.git@v1.3.0",
 ]
 

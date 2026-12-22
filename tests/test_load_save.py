@@ -390,8 +390,11 @@ def _declared():
 
 def test_every_type_a_node_declares_is_marked_persist():
     declared = _declared()
-    assert sorted(declared) == ["Animator", "Sound"]  # a new one: decide its mark
-    assert {name: bool(spec.get("persist")) for name, spec in declared.items()} == {name: True for name in declared}
+    assert sorted(declared) == ["Animator", "Articulated", "JointForces", "JointPose", "JointTargets", "Sound"]  # a new one: decide its mark
+    # a command type is taken off at the end of every update, so it is the one kind not kept
+    assert {name: bool(spec.get("persist")) for name, spec in declared.items()} == {
+        name: not spec.get("command") for name, spec in declared.items()}
+    assert [name for name, spec in declared.items() if spec.get("command")] == ["JointForces"]
 
 
 ROUND = {"Sound": {"clip": 0, "t0": 5.0, "gain": 0.5, "rate": 2.0, "flags": 1},

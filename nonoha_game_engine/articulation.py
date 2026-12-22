@@ -1,0 +1,360 @@
+"""Articulation: the joints of a skinned model as one physical body (MuJoCo), driven toward target rotations and
+pushed by forces, integrated together in one solver.
+
+The body (``Body``) is built from a joint table (``skeleton.JointTable``): one rigid body per joint, a capsule from the
+joint toward its children, of density 1000 kg/m³. Every joint that has a parent joint is a ball joint with a spring
+toward its target rotation and a damper; a root joint is fixed to the entity. A joint's spring is given as the natural
+frequency and damping ratio of the subtree it carries (``gains``), by its kind: ``humanoid`` (a VRM humanoid bone),
+``spring`` (a joint of the model's secondary motion), ``other``. Gravity pulls along the model's -Y (glTF is Y up); a
+body feels the part ``gravity`` of it by its kind (MuJoCo's ``gravcomp`` takes the rest away). The default is 0 for
+every kind: a spring frequency fit for a joint's inertia lets a small body sag far under its weight, so a body holds
+its target pose unless the model's entry asks for its weight.
+
+Rotations are relative to the joint's rest rotation (x, y, z, w): the identity is the rest pose. A row of zeros is
+read as the identity, so a target that was never written holds the rest pose.
+
+Types (declared by the node ``Articulation``; a joint table may have up to ``MAX_JOINTS`` joints):
+
+| Type | Marks | Fields |
+| --- | --- | --- |
+| ``Articulated`` | persist; requires the two below | ``model``: a number of the resource table's list ``models`` |
+| ``JointTargets`` | persist | ``rot`` f32[MAX_JOINTS, 4]: the target rotation of each joint |
+| ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick |
+| ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``count``: the joints of the model |
+
+An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
+{kind: [hz, damping ratio]}, "radii": {kind: metres}, "gravity": {kind: 0..1}}``; a kind not written takes
+``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity.
+
+Time: the world's ``ctx.dt`` is solved in steps of ``1 / hz`` seconds; what is left goes on to the next tick, and at
+most ``max_steps`` steps are taken in one tick (the time beyond is dropped, so a stalled world does not pile up steps).
+MuJoCo (the package ``mujoco-core``, the extra ``physics``) is imported when the node first runs; without it the node
+warns once and does nothing.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import ClassVar
+
+import numpy as np
+from nonoha_core.data_type import PropertyDataType
+
+from . import datafiles
+from .skeleton import MODEL_SUFFIXES, JointTable, read_joint_table
+from .step import PHASE_UPDATE
+from .system_node import SystemNode
+
+MAX_JOINTS = 256
+MAX_FORCES = 4
+KINDS = ("humanoid", "spring", "other")
+DEFAULT_GAINS = {"humanoid": (4.0, 1.0), "spring": (1.5, 0.3), "other": (3.0, 0.7)}  # hz, damping ratio
+DEFAULT_RADII = {"humanoid": 0.035, "spring": 0.008, "other": 0.01}  # metres
+DENSITY = 1000.0  # kg/m³
+GRAVITY = (0.0, -9.81, 0.0)
+XYZW_TO_WXYZ = [3, 0, 1, 2]
+WXYZ_TO_XYZW = [1, 2, 3, 0]
+
+ARTICULATED = {"persist": True, "requires": ["JointTargets", "JointPose"],
+               "fields": {"model": {"dtype": "u16", "names": "models"}}}
+JOINT_TARGETS = {"persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]}}}
+JOINT_FORCES = {"command": True,
+                "fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
+                           "force": {"dtype": "f32", "shape": [MAX_FORCES, 3]}}}
+JOINT_POSE = {"public": True, "persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]}, "count": {"dtype": "u16"}}}
+
+
+def quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ax, ay, az, aw = np.moveaxis(a, -1, 0)
+    bx, by, bz, bw = np.moveaxis(b, -1, 0)
+    return np.stack([aw * bx + ax * bw + ay * bz - az * by,
+                     aw * by - ax * bz + ay * bw + az * bx,
+                     aw * bz + ax * by - ay * bx + az * bw,
+                     aw * bw - ax * bx - ay * by - az * bz], axis=-1)
+
+
+def quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    u, w = q[..., :3], q[..., 3:4]
+    t = 2.0 * np.cross(u, v)
+    return v + w * t + np.cross(u, t)
+
+
+def unit_rotations(q: np.ndarray) -> np.ndarray:
+    """``q`` (…, 4) made unit length; a row of zeros (or one too small to have a direction) is the identity."""
+    q = np.asarray(q, dtype=np.float64)
+    norm = np.linalg.norm(q, axis=-1, keepdims=True)
+    return np.where(norm > 1e-6, q / np.maximum(norm, 1e-6), np.array([0.0, 0.0, 0.0, 1.0]))
+
+
+def _pair(value, what: str) -> tuple[float, float]:
+    if not (isinstance(value, list) and len(value) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in value)):
+        raise ValueError(f"{what} must be [hz, damping ratio], both above 0")
+    return float(value[0]), float(value[1])
+
+
+def _part(value, what: str) -> float:
+    if not (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1):
+        raise ValueError(f"{what} must be a number from 0 to 1")
+    return float(value)
+
+
+def _positive(value, what: str) -> float:
+    if not (isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
+        raise ValueError(f"{what} must be a number above 0")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class BodyValues:
+    """What a ``models`` entry gives the body: the parts of the spring joints' names; the gains, radii and the part of
+    gravity felt, by kind."""
+
+    springs: tuple[str, ...]
+    gains: dict[str, tuple[float, float]]
+    radii: dict[str, float]
+    gravity: dict[str, float]
+
+    @classmethod
+    def read(cls, entry: dict) -> BodyValues:
+        """The values of an entry (ValueError names what is wrong)."""
+        springs = entry.get("springs", [])
+        if not (isinstance(springs, list) and all(isinstance(s, str) and s for s in springs)):
+            raise ValueError("'springs' must be a list of names")
+        gains, radii, gravity = entry.get("gains", {}), entry.get("radii", {}), entry.get("gravity", {})
+        if not all(isinstance(d, dict) and not set(d) - set(KINDS) for d in (gains, radii, gravity)):
+            raise ValueError(f"'gains', 'radii' and 'gravity' are dicts of the kinds {', '.join(KINDS)}")
+        return cls(tuple(springs),
+                   {k: _pair(gains[k], f"gains.{k}") if k in gains else DEFAULT_GAINS[k] for k in KINDS},
+                   {k: _positive(radii[k], f"radii.{k}") if k in radii else DEFAULT_RADII[k] for k in KINDS},
+                   {k: _part(gravity[k], f"gravity.{k}") if k in gravity else 0.0 for k in KINDS})
+
+
+class Body:
+    """The arrays of a joint table and the bodies, masses and spring gains built from it."""
+
+    def __init__(self, table: JointTable, values: BodyValues):
+        n = self.size = len(table)
+        self.parents = np.array(table.parents, dtype=np.int64)
+        self.offsets = np.array(table.offsets, dtype=np.float64).reshape(n, 3)
+        self.rest = unit_rotations(np.array(table.rotations, dtype=np.float64).reshape(n, 4))
+        kind = np.full(n, 2)
+        kind[list(table.humanoid.values())] = 0
+        kind[list(table.springs)] = 1
+        self.kind = kind
+        self.gravity = np.array([values.gravity[KINDS[k]] for k in kind])  # the part of its weight a body feels
+        self.roots = np.flatnonzero(self.parents < 0)
+        self.moving = np.flatnonzero(self.parents >= 0)
+
+        # a joint's body runs from the joint to the mean of its children (a tip: on along its own offset, half as long)
+        tip = np.zeros((n, 3))
+        for i in range(n):
+            children = np.flatnonzero(self.parents == i)
+            if len(children):
+                tip[i] = self.offsets[children].mean(axis=0)
+            else:
+                along = self.offsets[i] if self.parents[i] >= 0 else np.array([0.0, 0.1, 0.0])
+                size = float(np.linalg.norm(along))
+                tip[i] = quat_rotate(self.rest[i] * np.array([-1.0, -1.0, -1.0, 1.0]), along) / max(size, 1e-9) \
+                    * max(0.5 * size, 0.01)
+        length = np.maximum(np.linalg.norm(tip, axis=1), 0.01)
+        radius = np.array([values.radii[KINDS[k]] for k in kind])
+        self.mass = DENSITY * np.pi * radius**2 * (length + 4.0 / 3.0 * radius)
+        self.com = 0.5 * tip  # in the joint's frame
+        self.inertia = self.mass * (length**2 / 12.0 + radius**2 / 4.0)  # about the body's own center
+
+        # the inertia each joint carries: its subtree's bodies about the joint, at rest
+        positions, rotations = self._rest_frames()
+        centers = positions + quat_rotate(rotations, self.com)
+        subtree = np.eye(n)  # subtree[a, b] is 1 when body b moves with joint a
+        for i in range(n - 1, -1, -1):  # children come after parents, so a subtree is summed before its root
+            if self.parents[i] >= 0:
+                subtree[self.parents[i]] += subtree[i]
+        arm = centers[None, :, :] - positions[:, None, :]
+        carried = subtree @ self.inertia + (subtree * np.einsum("abk,abk->ab", arm, arm)) @ self.mass
+        omega = np.array([2.0 * np.pi * values.gains[KINDS[k]][0] for k in kind])
+        ratio = np.array([values.gains[KINDS[k]][1] for k in kind])
+        self.kp = carried * omega**2
+        self.kd = 2.0 * ratio * carried * omega
+
+    def _rest_frames(self) -> tuple[np.ndarray, np.ndarray]:
+        """Positions and rotations of the joints in the model's frame, at rest."""
+        positions = np.zeros((self.size, 3))
+        rotations = np.zeros((self.size, 4))
+        for i in range(self.size):  # parents come first
+            up = self.parents[i]
+            if up < 0:
+                positions[i], rotations[i] = self.offsets[i], self.rest[i]
+            else:
+                positions[i] = positions[up] + quat_rotate(rotations[up], self.offsets[i])
+                rotations[i] = quat_mul(rotations[up], self.rest[i])
+        return positions, rotations
+
+    def mjcf(self, timestep: float) -> str:
+        """The body as an MJCF document, the step ``timestep`` seconds."""
+        def numbers(values) -> str:
+            return " ".join(f"{float(v):.9g}" for v in np.ravel(values))
+
+        lines: list[str] = []
+
+        def write(i: int, indent: str) -> None:
+            inertia = max(float(self.inertia[i]), 1e-9)
+            lines.append(f'{indent}<body name="b{i}" pos="{numbers(self.offsets[i])}" '
+                         f'quat="{numbers(self.rest[i][XYZW_TO_WXYZ])}" gravcomp="{1.0 - float(self.gravity[i]):.9g}">')
+            lines.append(f'{indent}  <inertial pos="{numbers(self.com[i])}" mass="{float(self.mass[i]):.9g}" '
+                         f'diaginertia="{inertia:.9g} {inertia:.9g} {inertia:.9g}"/>')
+            if self.parents[i] >= 0:
+                lines.append(f'{indent}  <joint name="j{i}" type="ball" stiffness="{float(self.kp[i]):.9g}" '
+                             f'damping="{float(self.kd[i]):.9g}"/>')
+            for child in np.flatnonzero(self.parents == i):
+                write(int(child), indent + "  ")
+            lines.append(f"{indent}</body>")
+
+        for root in self.roots:
+            write(int(root), "    ")
+        return "\n".join(['<mujoco model="articulation">',
+                          f'  <option timestep="{timestep:.9g}" integrator="implicitfast" gravity="{numbers(GRAVITY)}"/>',
+                          "  <worldbody>", *lines, "  </worldbody>", "</mujoco>"])
+
+
+class Solver:
+    """One entity's body in MuJoCo, and the time it has not solved yet."""
+
+    def __init__(self, body: Body, hz: float):
+        # the extra "physics" (mujoco-core; ArticulationSystem checks it is there). Its compiled modules have no stubs,
+        # so the checker cannot see these names of its documented API
+        from mujoco import MjData, MjModel, mj_name2id, mj_step, mjtObj  # pyright: ignore[reportAttributeAccessIssue]
+
+        self._mj_step = mj_step
+        self.body = body
+        self.h = 1.0 / hz
+        self.model = MjModel.from_xml_string(body.mjcf(self.h))
+        self.data = MjData(self.model)
+        joints = [mj_name2id(self.model, mjtObj.mjOBJ_JOINT, f"j{i}") for i in body.moving]
+        self.qpos = np.array([self.model.jnt_qposadr[j] for j in joints], dtype=np.int64).reshape(-1, 1) + np.arange(4)
+        self.bodies = np.array([mj_name2id(self.model, mjtObj.mjOBJ_BODY, f"b{i}") for i in range(body.size)],
+                               dtype=np.int64)
+        self.carry = 0.0  # seconds of the world not solved yet
+
+    def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int) -> int:
+        """Solve ``dt`` seconds (and the carry) toward ``targets`` (size × 4), pushed by ``forces`` (size × 3). Returns
+        the steps taken."""
+        self.model.qpos_spring[self.qpos] = unit_rotations(targets[self.body.moving])[:, XYZW_TO_WXYZ]
+        self.data.xfrc_applied[self.bodies, :3] = forces
+        self.carry += max(float(dt), 0.0)
+        steps = min(int(self.carry / self.h + 1e-9), max_steps)
+        for _ in range(steps):
+            self._mj_step(self.model, self.data)
+        self.carry -= steps * self.h
+        if self.carry >= self.h:  # more than max_steps behind: the time beyond is dropped
+            self.carry = 0.0
+        return steps
+
+    def pose(self) -> np.ndarray:
+        """The rotation of each joint relative to its rest rotation (size × 4, x y z w); the identity for a root."""
+        out = np.zeros((self.body.size, 4))
+        out[:, 3] = 1.0
+        out[self.body.moving] = self.data.qpos[self.qpos][:, WXYZ_TO_XYZW]
+        return out
+
+
+class ArticulationSystem(SystemNode):
+    """Solve the joints of the Articulated entities as one body: targets, forces, gravity and springs (MuJoCo)"""
+
+    NODE_TYPE = "Articulation"
+    PHASES = (PHASE_UPDATE,)
+    COMPONENTS: ClassVar[dict] = {"Articulated": ARTICULATED, "JointTargets": JOINT_TARGETS,
+                                  "JointForces": JOINT_FORCES, "JointPose": JOINT_POSE}
+    PROPERTIES: ClassVar[dict] = {
+        "hz": {"description": "Steps of the solver per second of the world", "data_type": "f64",
+               "default_value": 60.0},
+        "max_steps": {"description": "Most steps in one tick (the time beyond is dropped)", "data_type": "i32",
+                      "default_value": 4},
+    }
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.hz = 60.0
+        self.max_steps = 4
+        self._solvers: dict[tuple[int, int, int], tuple[int, Solver]] = {}  # (world, epoch, id) -> (model, solver)
+        self._bodies: dict[tuple[int, int], Body | None] = {}  # (world, model) -> its body; None: it cannot be read
+        self._read_at: tuple[int, int, int] = (0, 0, -1)  # the world, epoch and resources_rev the bodies were read at
+
+    def set_properties(self, properties: dict[str, PropertyDataType]):
+        hz = float(properties.get("hz", self.hz))  # type: ignore[arg-type]  # a property of data_type f64
+        max_steps = int(properties.get("max_steps", self.max_steps))  # type: ignore[arg-type]  # data_type i32
+        if not (hz > 0 and max_steps >= 1):
+            raise ValueError("hz must be above 0 and max_steps 1 or more")
+        self.properties.update(properties)
+        if hz != self.hz:
+            self._solvers.clear()  # their step length changes
+        self.hz, self.max_steps = hz, max_steps
+        if self.parent_graph is not None:
+            self.parent_graph.notify_properties_changed(self)
+
+    def _body(self, ctx, model: int) -> Body | None:
+        """The body of the model ``model`` of the resource table (read once per reading of the table)."""
+        key = (ctx.world_id, model)
+        if key in self._bodies:
+            return self._bodies[key]
+        body = None
+        names, defs = ctx.resources.get("models", []), ctx.resources.get("model_defs", [])
+        if not 0 <= model < len(defs):
+            self._warn_once(f"model {model}", "the resource table has no model %d (models: %d)", model, len(names))
+        elif ctx.data_dir is None:
+            self._warn_once("data_dir", "the world has no data folder to read models from")
+        else:
+            try:
+                values = BodyValues.read(defs[model])
+                path = datafiles.resolve(ctx.data_dir, defs[model]["file"], MODEL_SUFFIXES)
+                table = read_joint_table(Path(path), values.springs)
+                if not 1 <= len(table) <= MAX_JOINTS:
+                    raise ValueError(f"it has {len(table)} joints (1..{MAX_JOINTS} are solved)")
+                body = Body(table, values)
+            except (OSError, ValueError, KeyError) as e:
+                self._warn_once(f"model {model}", "model %r is not solved: %s", names[model], e)
+        self._bodies[key] = body
+        return body
+
+    def run(self, world, ctx):
+        try:
+            import mujoco  # noqa: F401  # only whether it is there; Solver uses it
+        except ImportError:
+            self._warn_once("mujoco", "MuJoCo is not installed: install nonoha-game-engine[physics] (mujoco-core)")
+            return
+        at = (ctx.world_id, ctx.epoch, ctx.resources_rev)
+        if at != self._read_at:  # another run, or the table read again: bodies and solvers are made again
+            self._read_at = at
+            self._bodies.clear()
+            self._solvers.clear()
+        rows = world.view("Articulated", "JointTargets", "JointPose")
+        ids = world.ids(rows)
+        models = world.col("Articulated", "model")
+        targets, pose, count = world.col("JointTargets", "rot"), world.col("JointPose", "rot"), world.col("JointPose", "count")
+        forced = world.has("JointForces")
+        force_joint, force_value = world.col("JointForces", "joint"), world.col("JointForces", "force")
+        alive = set()
+        for row, entity in zip(rows.tolist(), ids.tolist()):
+            key = (ctx.world_id, ctx.epoch, entity)
+            model = int(models[row])
+            held = self._solvers.get(key)
+            if held is None or held[0] != model:
+                body = self._body(ctx, model)
+                if body is None:
+                    continue
+                held = self._solvers[key] = (model, Solver(body, self.hz))
+            solver = held[1]
+            n = solver.body.size
+            forces = np.zeros((n, 3))
+            if forced[row]:
+                for joint, value in zip(force_joint[row].tolist(), force_value[row]):
+                    if 0 <= joint < n:
+                        forces[joint] += value
+            solver.advance(ctx.dt, targets[row, :n], forces, self.max_steps)
+            pose[row, :n] = solver.pose()
+            pose[row, n:] = 0.0
+            count[row] = n
+            alive.add(key)
+        for key in [k for k in self._solvers if k not in alive]:
+            del self._solvers[key]

@@ -45,6 +45,7 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `TimedSystem` | update | Turns `Start` into `Timed`, and `Lifetime` when it has a duration |
 | `LifetimeSystem` | update | Destroys entities whose time is over or whose parent is gone |
 | `AnimationSystem` | update | Plays clips on entities with `Animator` |
+| `Articulation` | update | Solves the joints of entities with `Articulated` as one body ([below](#articulation)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -127,6 +128,53 @@ Put your own nodes between a `Query` and a `Write` to compute on the world witho
 - `input_types` accepts data in another number type of the same kind, for example `f64[3]` into an `f32[3]` column.
 
 Connect `Query.step` to `Write.step` so that the write comes after the data in the same tick.
+
+## Articulation
+
+`Articulation` solves the joints of a skinned model (glTF, glb, VRM) as one physical body with MuJoCo: each joint is a
+ball joint with a spring toward its target rotation and a damper, and forces push on the joints' bodies. Targets,
+forces and the swing of a model's secondary motion (hair, cloth) are integrated in the same step, so a push on one
+body moves the bodies hung on it. It needs the extra `physics` (`pip install nonoha-game-engine[physics]`, which
+installs `mujoco-core`); without it the node warns once and does nothing. A nonoha Hub workspace lists `mujoco-core`
+in its own dependencies, as Hub does not keep a plugin's extras.
+
+The model is an entry of the resource table's list `models`:
+
+```json
+{"format": 1, "kinds": ["none"],
+ "models": [{"name": "body", "file": "models/body.vrm", "springs": ["Skirt"],
+             "gains": {"humanoid": [4, 1], "spring": [1.5, 0.3], "other": [3, 0.7]},
+             "radii": {"humanoid": 0.035, "spring": 0.008, "other": 0.01},
+             "gravity": {"spring": 0.2}}]}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `file` | The model, a path in the data folder (`.glb`, `.gltf`, `.vrm`) |
+| `springs` | Parts of joint names that swing as springs, beside the joints the VRM lists for its secondary motion |
+| `gains` | By kind (`humanoid`: a VRM humanoid bone, `spring`, `other`): the natural frequency (Hz) and damping ratio of a joint's spring, for the inertia of the bodies it carries |
+| `radii` | By kind: the radius (metres) of the capsule from a joint to its children (density 1000 kg/m³) |
+| `gravity` | By kind: the part of gravity (0 to 1) the bodies feel. Not written: 0, and a joint holds its target |
+
+The kinds not written take the values above (`radii`, `gains`) and no gravity. The catalog carries `models` (the
+names) and `model_defs` (the rest of each entry), so a page loads the same file.
+
+| Type | Marks | Fields |
+| --- | --- | --- |
+| `Articulated` | persist | `model`: a number of `models`. Gives `JointTargets` and `JointPose` too |
+| `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
+| `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick |
+| `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `count`: the joints of the model |
+
+- A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
+  read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
+  before children, then by node number (`skeleton.joint_table`). A root joint is fixed to the entity.
+- Write `JointTargets` and `JointForces` between a `Query` and a `Write` (or from a clip), before `Articulation` in the
+  update chain.
+- Time: the tick's `dt` is solved in steps of `1 / hz` seconds (property `hz`, 60), the rest going on to the next
+  tick; at most `max_steps` (4) steps are taken in one tick and the time beyond is dropped.
+- A model has 1 to 256 joints. The columns hold 256 joints for every row of the world (about 8 KB per row for the two
+  `rot` fields), so a world that uses `Articulation` keeps its `capacity` to what it needs.
 
 ## Files: scenes, prefabs, clips and the resource table
 

@@ -5,7 +5,8 @@ public state to browsers.
 
 - **An ECS world as a node.** The `World` node owns entities and typed components (NumPy columns). System nodes are
   chained after it and run once per tick: `SpawnerSystem`, `TimedSystem`, `LifetimeSystem`, `HierarchySystem`,
-  `AnimationSystem`, and your own computation between `Query` (read columns) and `Write` (write them back).
+  `AnimationSystem`, `Articulation` (joints solved as one body with MuJoCo, the extra `physics`), and your own
+  computation between `Query` (read columns) and `Write` (write them back).
 - **Delivery of the public state.** `Delivery` sends the scene (quantized rows, changes and keyframes), signals and a
   catalog as binary port values; `Sounds` / `SoundLookup` send a table of sounds; `Presented` and
   `SignalsHeartbeat` support clients that present frames themselves.
