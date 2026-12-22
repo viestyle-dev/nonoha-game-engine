@@ -3,7 +3,10 @@ pushed by forces, integrated together in one solver.
 
 The body (``Body``) is built from a joint table (``skeleton.JointTable``): one rigid body per joint, a capsule from the
 joint toward its children, of density 1000 kg/m³. Every joint that has a parent joint is a ball joint with a spring
-toward its target rotation and a damper; a root joint is fixed to the entity. A joint's spring is given as the natural
+toward its target rotation and a damper; a root joint is fixed to the entity. A joint with no child joint that no vertex
+of the model follows (``JointTable.undrawn``: the end bones of a VRM's chains) has no ball joint: its body is fixed to
+its parent's and it keeps its rest rotation (or its constraint's), as its turn is not seen and a light body at the end
+of a chain swings far and makes the solver unstable. A joint's spring is given as the natural
 frequency and damping ratio of the subtree it carries (``gains``), by its kind: ``humanoid`` (a VRM humanoid bone),
 ``spring`` (a joint of the model's secondary motion), ``other``. Gravity pulls along the model's -Y (glTF is Y up); a
 body feels the part ``gravity`` of it by its kind (MuJoCo's ``gravcomp`` takes the rest away). The default is 0 for
@@ -47,6 +50,11 @@ Clips: an entity with ``Animator`` (``anim``) whose clip has joint tracks gets t
 is solved: a joint named by a VRM humanoid bone or by its node name, a turn in the model's frame made relative to the
 joint's rest rotation (``model_to_rest``). Joints the clip does not name keep the targets written to them.
 
+Turning speed: the targets a joint is driven toward turn toward the written ones (clip, turns) at most ``max_turn``
+radians per second, from the rest pose, so a clip that changes or a gaze that moves to another viewer does not jerk the
+body and fling what hangs on it. 4 rad/s keeps up with a clip's own motion (a wave) and holds the swing of hair to a
+few tens of degrees when a clip changes.
+
 Time: the world's ``ctx.dt`` is solved in steps of ``1 / hz`` seconds; what is left goes on to the next tick, and at
 most ``max_steps`` steps are taken in one tick (the time beyond is dropped, so a stalled world does not pile up steps).
 MuJoCo (the package ``mujoco-core``, the extra ``physics``) is imported when the node first runs; without it the node
@@ -75,6 +83,7 @@ KINDS = ("humanoid", "spring", "other")
 DEFAULT_GAINS = {"humanoid": (4.0, 1.0), "spring": (1.5, 0.3), "other": (3.0, 0.7)}  # hz, damping ratio
 DEFAULT_RADII = {"humanoid": 0.035, "spring": 0.008, "other": 0.01}  # metres
 DENSITY = 1000.0  # kg/m³
+CONJUGATE = np.array([-1.0, -1.0, -1.0, 1.0])  # times a unit rotation (x, y, z, w): its inverse
 GRAVITY = (0.0, -9.81, 0.0)
 XYZW_TO_WXYZ = [3, 0, 1, 2]
 WXYZ_TO_XYZW = [1, 2, 3, 0]
@@ -106,6 +115,24 @@ def quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
                      aw * bw - ax * bx - ay * by - az * bz], axis=-1)
 
 
+def turn_toward(current: np.ndarray, goal: np.ndarray, most: float) -> np.ndarray:
+    """Each rotation of ``current`` (n × 4, x y z w) turned toward the same row of ``goal`` by at most ``most`` radians,
+    the short way. The rows within ``most`` of their goal (most of them, most ticks) take it as it is."""
+    out = goal.copy()
+    if most >= np.pi:
+        return out  # no two rotations are further apart
+    far = np.abs(np.einsum("ij,ij->i", current, goal)) < np.cos(0.5 * most)  # |dot| is the cosine of half the angle
+    if not far.any():
+        return out
+    start = current[far]
+    turn = quat_mul(goal[far], start * CONJUGATE)  # goal = turn × current
+    axis = turn[:, :3] / np.maximum(np.linalg.norm(turn[:, :3], axis=1, keepdims=True), 1e-12)
+    axis[turn[:, 3] < 0.0] *= -1.0  # the short way
+    step = np.concatenate([axis * np.sin(0.5 * most), np.full((len(start), 1), np.cos(0.5 * most))], axis=1)
+    out[far] = unit_rotations(quat_mul(step, start))
+    return out
+
+
 def quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
     u, w = q[..., :3], q[..., 3:4]
     t = 2.0 * np.cross(u, v)
@@ -115,7 +142,7 @@ def quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
 def model_to_rest(rest_world: np.ndarray, q: np.ndarray) -> np.ndarray:
     """A joint's rotation relative to its rest rotation, from ``q``, a turn in the model's frame of the joint at rest
     (``rest_world``: its rest rotation in the model's frame): W⁻¹ q W."""
-    inverse = rest_world * np.array([-1.0, -1.0, -1.0, 1.0])
+    inverse = rest_world * CONJUGATE
     return quat_mul(quat_mul(inverse, q), rest_world)
 
 
@@ -197,7 +224,12 @@ class Body:
                                                            for part in values.touch) for i in range(n)])
         self.dent = dict(values.dent)
         self.roots = np.flatnonzero(self.parents < 0)
-        self.moving = np.flatnonzero(self.parents >= 0)
+        parent_of_some = np.zeros(n, dtype=bool)
+        parent_of_some[self.parents[self.parents >= 0]] = True
+        undrawn = np.zeros(n, dtype=bool)
+        undrawn[list(table.undrawn)] = True
+        self.jointed = (self.parents >= 0) & ~(undrawn & ~parent_of_some)  # has a ball joint (see the module)
+        self.moving = np.flatnonzero(self.jointed)
         self.constraints = JointConstraints(table.constraints, table.parents, table.offsets, table.rotations)
         self.constrained = np.array(self.constraints.joints, dtype=np.int64)
 
@@ -210,7 +242,7 @@ class Body:
             else:
                 along = self.offsets[i] if self.parents[i] >= 0 else np.array([0.0, 0.1, 0.0])
                 size = float(np.linalg.norm(along))
-                tip[i] = quat_rotate(self.rest[i] * np.array([-1.0, -1.0, -1.0, 1.0]), along) / max(size, 1e-9) \
+                tip[i] = quat_rotate(self.rest[i] * CONJUGATE, along) / max(size, 1e-9) \
                     * max(0.5 * size, 0.01)
         length = np.maximum(np.linalg.norm(tip, axis=1), 0.01)
         radius = np.array([values.radii[KINDS[k]] for k in kind])
@@ -260,7 +292,7 @@ class Body:
                          f'quat="{numbers(self.rest[i][XYZW_TO_WXYZ])}" gravcomp="{1.0 - float(self.gravity[i]):.9g}">')
             lines.append(f'{indent}  <inertial pos="{numbers(self.com[i])}" mass="{float(self.mass[i]):.9g}" '
                          f'diaginertia="{inertia:.9g} {inertia:.9g} {inertia:.9g}"/>')
-            if self.parents[i] >= 0:
+            if self.jointed[i]:
                 lines.append(f'{indent}  <joint name="j{i}" type="ball" stiffness="{float(self.kp[i]):.9g}" '
                              f'damping="{float(self.kd[i]):.9g}"/>')
             for child in np.flatnonzero(self.parents == i):
@@ -295,15 +327,21 @@ class Solver:
         self._xpos_at = (self.bodies[:, None] * 3 + np.arange(3)).ravel()
         self._xquat_at = (self.bodies[:, None] * 4 + np.array(WXYZ_TO_XYZW)).ravel()
         self.carry = 0.0  # seconds of the world not solved yet
+        self.driven = np.zeros((body.size, 4))
+        self.driven[:, 3] = 1.0  # the targets the joints are driven toward, turned toward the written ones (max_turn)
         self._torqued = False  # torques were applied in the tick before
         self._pose = self._solved()
 
     def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int,
-                torques: np.ndarray | None = None) -> int:
+                torques: np.ndarray | None = None, max_turn: float = 0.0) -> int:
         """Solve ``dt`` seconds (and the carry) toward ``targets`` (size × 4), pushed by ``forces`` and turned by
-        ``torques`` (size × 3, about each body's center). Returns the steps taken. A constrained joint's body is driven
+        ``torques`` (size × 3, about each body's center). Returns the steps taken. The joints are driven toward
+        ``targets`` turned to at most ``max_turn`` radians per second (0: at once). A constrained joint's body is driven
         toward its last constrained rotation instead."""
         targets = unit_rotations(targets)
+        if max_turn > 0.0:
+            targets = turn_toward(self.driven, targets, max_turn * max(float(dt), 0.0))
+        self.driven = targets.copy()
         targets[self.body.constrained] = self._pose[self.body.constrained]
         self.model.qpos_spring[self.qpos] = targets[self.body.moving][:, XYZW_TO_WXYZ]
         self.data.xfrc_applied[self.bodies, :3] = forces
@@ -358,12 +396,15 @@ class ArticulationSystem(SystemNode):
                "default_value": 60.0},
         "max_steps": {"description": "Most steps in one tick (the time beyond is dropped)", "data_type": "i32",
                       "default_value": 4},
+        "max_turn": {"description": "Most radians per second a joint's target turns toward the one written (0: at once)",
+                     "data_type": "f64", "default_value": 4.0},
     }
 
     def __init__(self, name: str):
         super().__init__(name)
         self.hz = 60.0
         self.max_steps = 4
+        self.max_turn = 4.0
         self._solvers: dict[tuple[int, int, int], tuple[int, Solver]] = {}  # (world, epoch, id) -> (model, solver)
         self._bodies: dict[tuple[int, int], Body | None] = {}  # (world, model) -> its body; None: it cannot be read
         self._read_at: tuple[int, int, int] = (0, 0, -1)  # the world, epoch and resources_rev the bodies were read at
@@ -371,12 +412,13 @@ class ArticulationSystem(SystemNode):
     def set_properties(self, properties: dict[str, PropertyDataType]):
         hz = float(properties.get("hz", self.hz))  # type: ignore[arg-type]  # a property of data_type f64
         max_steps = int(properties.get("max_steps", self.max_steps))  # type: ignore[arg-type]  # data_type i32
-        if not (hz > 0 and max_steps >= 1):
-            raise ValueError("hz must be above 0 and max_steps 1 or more")
+        max_turn = float(properties.get("max_turn", self.max_turn))  # type: ignore[arg-type]  # data_type f64
+        if not (hz > 0 and max_steps >= 1 and max_turn >= 0):
+            raise ValueError("hz must be above 0, max_steps 1 or more and max_turn 0 or more")
         self.properties.update(properties)
         if hz != self.hz:
             self._solvers.clear()  # their step length changes
-        self.hz, self.max_steps = hz, max_steps
+        self.hz, self.max_steps, self.max_turn = hz, max_steps, max_turn
         if self.parent_graph is not None:
             self.parent_graph.notify_properties_changed(self)
 
@@ -457,7 +499,7 @@ class ArticulationSystem(SystemNode):
             goal = targets[row, :n]
             if turned is not None and turned[row]:  # a turn on top of the target (gaze.GazeSystem)
                 goal = quat_mul(unit_rotations(goal), unit_rotations(world.col("JointTurns", "rot")[row, :n]))
-            steps = solver.advance(ctx.dt, goal, forces, self.max_steps, torques)
+            steps = solver.advance(ctx.dt, goal, forces, self.max_steps, torques, self.max_turn)
             pose[row, :n] = solver.pose()
             pose[row, n:] = 0.0
             count[row] = n
@@ -497,7 +539,7 @@ class ArticulationSystem(SystemNode):
         values = body.dent
         target = np.zeros(MAX_FORCES)
         for slot, j, at, newtons in presses:
-            inverse = rotations[j] * np.array([-1.0, -1.0, -1.0, 1.0])
+            inverse = rotations[j] * CONJUGATE
             joint[slot], point[slot] = j, quat_rotate(inverse, at - positions[j])
             world.col("Dents", "radius")[row, slot] = values["radius"]
             target[slot] = min(newtons * values["per_newton"], values["most"])

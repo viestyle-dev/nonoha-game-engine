@@ -5,6 +5,7 @@ What is checked is what the node is for: the joints hold their rest pose under g
 force on one body moves the others through the one solver (a push on the head swings the hair).
 """
 
+import base64
 import json
 import logging
 import math
@@ -66,11 +67,29 @@ def model_doc(vrm0: bool = False) -> dict:
     return doc
 
 
-def glb(doc: dict) -> bytes:
-    """``doc`` as a glb: the header and one JSON chunk (padded with spaces to 4 bytes)."""
+def glb(doc: dict, binary: bytes = b"") -> bytes:
+    """``doc`` as a glb: the header, one JSON chunk (padded with spaces to 4 bytes) and the binary chunk if given."""
     body = json.dumps(doc).encode()
     body += b" " * (-len(body) % 4)
-    return struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(body)) + struct.pack("<II", len(body), 0x4E4F534A) + body
+    chunks = struct.pack("<II", len(body), 0x4E4F534A) + body
+    if binary:
+        binary += b"\0" * (-len(binary) % 4)
+        chunks += struct.pack("<II", len(binary), 0x004E4942) + binary
+    return struct.pack("<4sII", b"glTF", 2, 12 + len(chunks)) + chunks
+
+
+def skinned(doc: dict, weighted: list[int]) -> tuple[dict, bytes]:
+    """``doc`` with a mesh of one vertex per number of the skin's joints in ``weighted`` (weight 1), and its bytes."""
+    joints = b"".join(struct.pack("<4B", j, 0, 0, 0) for j in weighted)
+    weights = b"".join(struct.pack("<4f", 1.0, 0.0, 0.0, 0.0) for _ in weighted)
+    accessors = [{"bufferView": 0, "componentType": 5121, "count": len(weighted), "type": "VEC4"},
+                 {"bufferView": 1, "componentType": 5126, "count": len(weighted), "type": "VEC4"}]
+    return {**doc, "nodes": [*doc["nodes"], {"name": "Body", "mesh": 0, "skin": 0}],
+            "buffers": [{"byteLength": len(joints) + len(weights)}],
+            "bufferViews": [{"buffer": 0, "byteLength": len(joints)},
+                            {"buffer": 0, "byteOffset": len(joints), "byteLength": len(weights)}],
+            "accessors": accessors,
+            "meshes": [{"primitives": [{"attributes": {"JOINTS_0": 0, "WEIGHTS_0": 1}}]}]}, joints + weights
 
 
 def angle(q: np.ndarray) -> float:
@@ -129,6 +148,20 @@ def test_gltf_reads_a_glb_and_a_json_file(tmp_path):
     assert read_gltf(tmp_path / "a.gltf") == {"nodes": [{}]}
     with pytest.raises(ValueError, match="without a JSON chunk"):
         read_gltf(tmp_path / "bad.glb")
+
+
+def test_table_names_the_joints_no_vertex_follows(tmp_path):
+    doc, binary = skinned(model_doc(), [5, 4, 3, 2])  # the skin's hips, spine, head and hair; not the ribbon, the tip
+    (tmp_path / "m.vrm").write_bytes(glb(doc, binary))
+    assert read_joint_table(tmp_path / "m.vrm").undrawn == (RIBBON, TIP)
+    uri = "data:application/octet-stream;base64," + base64.b64encode(binary).decode()
+    (tmp_path / "m.gltf").write_text(json.dumps({**doc, "buffers": [{"byteLength": len(binary), "uri": uri}]}))
+    assert read_joint_table(tmp_path / "m.gltf").undrawn == (RIBBON, TIP)
+    (tmp_path / "m bin.bin").write_bytes(binary)
+    (tmp_path / "n.gltf").write_text(json.dumps({**doc, "buffers": [{"byteLength": len(binary), "uri": "m%20bin.bin"}]}))
+    assert read_joint_table(tmp_path / "n.gltf").undrawn == (RIBBON, TIP)
+    (tmp_path / "bones.vrm").write_bytes(glb(model_doc()))
+    assert read_joint_table(tmp_path / "bones.vrm").undrawn == ()  # no skinned mesh: no joint is taken as undrawn
 
 
 def test_table_refuses_a_scaled_or_matrix_node():
@@ -240,6 +273,48 @@ def test_push_on_the_head_swings_the_hair_and_the_head_returns(solver):
     assert angle(after[-1][HEAD]) < 1.0
 
 
+def test_an_end_joint_no_vertex_follows_has_no_joint_and_moves_with_its_parent():
+    table = joint_table(model_doc(), weighted={1, 2, 3})  # hips, spine, head: the hair has a child, so it keeps a joint
+    solver = Solver(Body(table, BodyValues.read({})), HZ)
+    assert solver.model.njnt == 3
+    assert solver.body.jointed.tolist() == [False, True, True, True, False, False]
+    targets = np.zeros((solver.body.size, 4))
+    targets[HEAD], targets[RIBBON] = about_z(30), about_z(40)
+    before = solver.frames()[0][RIBBON].copy()
+    last = run(solver, 2.0, targets)[-1]
+    assert angle(last[HEAD]) == pytest.approx(30.0, abs=3.0)
+    assert angle(last[RIBBON]) < 1e-6 and angle(last[TIP]) < 1e-6  # their rest rotation: their targets are not read
+    assert np.linalg.norm(solver.frames()[0][RIBBON] - before) > 0.01  # fixed to the head, it moves with it
+
+
+def test_targets_turn_toward_the_written_ones_at_most_max_turn(solver):
+    targets, forces = np.zeros((solver.body.size, 4)), np.zeros((solver.body.size, 3))
+    targets[SPINE] = about_z(90)
+    for _ in range(6):  # 0.1 s
+        solver.advance(1.0 / HZ, targets, forces, 4, max_turn=2.0)
+    assert angle(solver.driven[SPINE]) == pytest.approx(math.degrees(0.2), abs=0.01)
+    for _ in range(round(2.0 * HZ)):
+        solver.advance(1.0 / HZ, targets, forces, 4, max_turn=2.0)
+    assert angle(solver.driven[SPINE]) == pytest.approx(90.0, abs=0.01)
+    assert angle(solver.pose()[SPINE]) == pytest.approx(90.0, abs=3.0)
+    solver.advance(1.0 / HZ, np.zeros((solver.body.size, 4)), forces, 4)  # 0: at once
+    assert angle(solver.driven[SPINE]) < 1e-6
+
+
+def test_a_target_that_jumps_flings_the_hair_less_when_its_turn_is_limited():
+    def swing(max_turn: float) -> float:
+        solver = Solver(Body(joint_table(model_doc()), BodyValues.read({})), HZ)
+        targets, forces = np.zeros((solver.body.size, 4)), np.zeros((solver.body.size, 3))
+        targets[SPINE] = about_z(60)  # without the limit the hair swings past 170°
+        most = 0.0
+        for _ in range(round(2.0 * HZ)):
+            solver.advance(1.0 / HZ, targets, forces, 4, max_turn=max_turn)
+            most = max(most, angle(solver.pose()[HAIR]))
+        return most
+
+    assert swing(4.0) < 0.5 * swing(0.0)
+
+
 def test_time_is_solved_in_steps_and_the_time_beyond_the_limit_is_dropped(solver):
     targets, forces = np.zeros((solver.body.size, 4)), np.zeros((solver.body.size, 3))
     assert solver.advance(0.05, targets, forces, 4) == 3
@@ -279,6 +354,14 @@ def tick(node: ArticulationSystem, world_id: int, entry, ticks: int = 1):
         entry.ctx.tick += 1
         entry.ctx.dt = 1.0 / HZ
         node.inputs["step"].dispatch(make_step(world_id, entry.epoch, entry.ctx.tick, PHASE_UPDATE, 0.0, 1.0 / HZ))
+
+
+def test_node_refuses_a_max_turn_below_0():
+    node = ArticulationSystem("articulation")
+    with pytest.raises(ValueError, match="max_turn"):
+        node.set_properties({"max_turn": -1.0})
+    node.set_properties({"max_turn": 0.0})
+    assert node.max_turn == 0.0
 
 
 def test_node_registers_its_types_and_writes_the_pose(world_of):

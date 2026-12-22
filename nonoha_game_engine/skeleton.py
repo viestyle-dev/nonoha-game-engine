@@ -8,7 +8,8 @@
   them) and the joints whose name holds one of ``spring_names``. Constraints are the joints' ``VRMC_node_constraint``
   (roll, aim, rotation; ``joint_constraints``) whose source is a joint too, in the order they are solved; a constraint
   that is not one of the three, has an axis or weight out of the extension's range, or constraints that wait on each
-  other: ValueError.
+  other: ValueError. ``undrawn`` are the joints that no vertex of the file's skinned meshes follows (``JOINTS_n`` with a
+  weight above 0); a file with no skinned mesh has none.
 - The model's frame faces +Z, its left is +X (VRM 1.0 and glTF). A VRM 0.x model faces -Z: the transforms of its root
   joints are turned half round about Y (``faces_back``), so a clip, a force and a gaze are written in one frame for
   every model, and a page that draws it turns its scene the same way.
@@ -17,16 +18,20 @@
   list of paths of which the first that is ``present`` is taken (else the last: a file a user may put, then the one
   shipped); the other keys (``springs``, ``gains``, ``radii``: what ``articulation`` reads) are passed on.
 
-Standard library only: the table is plain data, read once per model file.
+The table is plain data, read once per model file; NumPy reads the vertices' joints and weights.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote
+
+import numpy as np
 
 from .joint_constraints import (
     KINDS,
@@ -42,6 +47,9 @@ Transform = tuple[Vec3, Quat]
 
 GLB_MAGIC = b"glTF"
 CHUNK_JSON = 0x4E4F534A
+CHUNK_BIN = 0x004E4942
+COMPONENTS = {5121: "<u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}  # glTF componentType -> NumPy dtype
+TYPE_SIZES = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
 MODEL_SUFFIXES = (".glb", ".gltf", ".vrm")
 IDENTITY: Transform = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
 HALF_TURN: Transform = ((0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0))  # half round about Y
@@ -60,6 +68,7 @@ class JointTable:
     humanoid: dict[str, int]  # a VRM humanoid bone's name -> its joint
     springs: tuple[int, ...]  # the joints that swing toward their rest rotation
     constraints: tuple[JointConstraint, ...] = ()  # in the order they are solved
+    undrawn: tuple[int, ...] = ()  # the joints no vertex follows (none when the file has no skinned mesh)
 
     def __len__(self) -> int:
         return len(self.names)
@@ -67,16 +76,76 @@ class JointTable:
 
 def read_gltf(path: Path) -> dict:
     """The JSON of a glTF file: the whole ``.gltf``, or the JSON chunk of a glb (``.glb``, ``.vrm``)."""
-    data = Path(path).read_bytes()
+    return _read_chunks(Path(path))[0]
+
+
+def _read_chunks(path: Path) -> tuple[dict, bytes | None]:
+    """The JSON of a glTF file and a glb's binary chunk (None for a ``.gltf``)."""
+    data = path.read_bytes()
     if data[:4] != GLB_MAGIC:
-        return json.loads(data)
+        return json.loads(data), None
+    doc, binary = None, None
     offset = 12
     while offset + 8 <= len(data):
         length, kind = struct.unpack_from("<II", data, offset)
-        if kind == CHUNK_JSON:
-            return json.loads(data[offset + 8: offset + 8 + length])
+        if kind == CHUNK_JSON and doc is None:
+            doc = json.loads(data[offset + 8: offset + 8 + length])
+        elif kind == CHUNK_BIN and binary is None:
+            binary = data[offset + 8: offset + 8 + length]
         offset += 8 + length
-    raise ValueError(f"{path}: a glb without a JSON chunk")
+    if doc is None:
+        raise ValueError(f"{path}: a glb without a JSON chunk")
+    return doc, binary
+
+
+def read_buffers(path: Path, doc: dict, binary: bytes | None) -> list[bytes]:
+    """The bytes of each of ``doc``'s buffers: a glb's binary chunk (the buffer with no ``uri``), a base64 data URI, or
+    a file beside ``path``."""
+    out = []
+    for buffer in doc.get("buffers", []):
+        uri = buffer.get("uri")
+        if uri is None:
+            if binary is None:
+                raise ValueError(f"{path}: a buffer with no uri outside a glb")
+            out.append(binary)
+        elif uri.startswith("data:"):
+            out.append(base64.b64decode(uri.split(",", 1)[1]))
+        else:
+            out.append((Path(path).parent / unquote(uri)).read_bytes())
+    return out
+
+
+def _accessor(doc: dict, buffers: list[bytes], index: int) -> np.ndarray:
+    """The values of accessor ``index`` (count × components); zeros for one with no buffer view (sparse is not read)."""
+    accessor = doc["accessors"][index]
+    dtype = np.dtype(COMPONENTS[accessor["componentType"]])
+    size = TYPE_SIZES[accessor["type"]]
+    if "bufferView" not in accessor:
+        return np.zeros((accessor["count"], size), dtype=dtype)
+    view = doc["bufferViews"][accessor["bufferView"]]
+    stride = view.get("byteStride") or dtype.itemsize * size
+    return np.ndarray((accessor["count"], size), dtype=dtype, buffer=buffers[view["buffer"]],
+                      offset=view.get("byteOffset", 0) + accessor.get("byteOffset", 0),
+                      strides=(stride, dtype.itemsize))
+
+
+def weighted_nodes(doc: dict, buffers: list[bytes]) -> set[int] | None:
+    """The joint nodes a vertex of a skinned mesh follows (a weight above 0); None when ``doc`` has no skinned mesh."""
+    out: set[int] | None = None
+    for node in doc.get("nodes", []):
+        if "mesh" not in node or "skin" not in node:
+            continue
+        joints = doc["skins"][node["skin"]]["joints"]
+        for primitive in doc["meshes"][node["mesh"]]["primitives"]:
+            attributes = primitive.get("attributes", {})
+            n = 0
+            while f"JOINTS_{n}" in attributes and f"WEIGHTS_{n}" in attributes:
+                out = set() if out is None else out
+                used = np.unique(_accessor(doc, buffers, attributes[f"JOINTS_{n}"])[
+                    _accessor(doc, buffers, attributes[f"WEIGHTS_{n}"]) > 0])
+                out.update(int(joints[i]) for i in used.tolist() if i < len(joints))
+                n += 1
+    return out
 
 
 def _compose(outer: Transform, inner: Transform) -> Transform:
@@ -177,8 +246,9 @@ def _constraints(nodes: list, index_of: dict[int, int], parents: list[int]) -> t
     return tuple(ordered)
 
 
-def joint_table(doc: dict, spring_names: tuple[str, ...] = ()) -> JointTable:
-    """The joints of every skin of ``doc`` (a glTF JSON), parents before children (then by node number)."""
+def joint_table(doc: dict, spring_names: tuple[str, ...] = (), weighted: set[int] | None = None) -> JointTable:
+    """The joints of every skin of ``doc`` (a glTF JSON), parents before children (then by node number); ``weighted``:
+    the joint nodes a vertex follows (``weighted_nodes``; None: every joint is drawn)."""
     nodes = doc["nodes"]
     joint_nodes = sorted({int(j) for skin in doc.get("skins", []) for j in skin["joints"]})
     joint_set = set(joint_nodes)
@@ -221,11 +291,13 @@ def joint_table(doc: dict, spring_names: tuple[str, ...] = ()) -> JointTable:
         humanoid={name: index_of[node] for name, node in _humanoid_nodes(doc).items() if node in index_of},
         springs=springs,
         constraints=_constraints(nodes, index_of, parents),
+        undrawn=() if weighted is None else tuple(i for i, node in enumerate(ordered) if node not in weighted),
     )
 
 
 def read_joint_table(path: Path, spring_names: tuple[str, ...] = ()) -> JointTable:
-    return joint_table(read_gltf(path), spring_names)
+    doc, binary = _read_chunks(Path(path))
+    return joint_table(doc, spring_names, weighted_nodes(doc, read_buffers(Path(path), doc, binary)))
 
 
 def model_table(entries, present: Callable[[str], bool] = lambda _path: True) -> tuple[list[str], list[dict]]:
