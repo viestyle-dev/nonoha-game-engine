@@ -164,6 +164,25 @@ def test_it_looks_at_the_viewer_named_or_else_the_nearest(world_of):
     assert abs(chain.looking(HEAD)[0]) < 1.0
 
 
+def test_a_viewer_who_comes_nearer_turns_the_head_over_without_a_jump_or_an_unstable_step(world_of):
+    chain = Chain(*world_of())
+    chain.tick(120, [eye_row(1, -40.0, distance=2.0)])
+    assert chain.looking(HEAD)[0] == pytest.approx(-40.0, abs=3.0)
+    rows = [eye_row(1, -40.0, distance=2.0), eye_row(2, 60.0, distance=1.0)]  # a new viewer, nearer: 100 degrees over
+    n = int(chain.entry.world.col("JointCapsules", "count")[chain.row])
+    turned, last = [], chain.entry.world.col("JointCapsules", "rot")[chain.row, :n].astype(np.float64)
+    for _ in range(120):
+        chain.tick(1, rows)
+        now = chain.entry.world.col("JointCapsules", "rot")[chain.row, :n].astype(np.float64)
+        dots = np.abs(np.sum(now * last, axis=1)).clip(0.0, 1.0)
+        turned.append(float(np.degrees(2.0 * np.arccos(dots)).max()))
+        last = now
+    assert chain.looking(HEAD)[0] == pytest.approx(60.0, abs=3.0)
+    assert max(turned) < 15.0  # at most 4 rad/s (3.8 degrees a tick) and the swing of what follows
+    solver = next(iter(chain.nodes[2]._solvers.values()))[1]
+    assert solver.resets == 0
+
+
 def test_no_weight_or_no_viewer_is_no_turn_and_the_turns_go_with_the_gaze(world_of):
     world_id, entry = world_of()
     chain = Chain(world_id, entry, {"weight": 0.0})

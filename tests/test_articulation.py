@@ -315,6 +315,49 @@ def test_a_target_that_jumps_flings_the_hair_less_when_its_turn_is_limited():
     assert swing(4.0) < 0.5 * swing(0.0)
 
 
+def press_hair(max_bend: float, newtons: float = 12.0) -> tuple[int, float]:
+    """(resets, the most the hair turned in degrees) of 2 s of ticks of 1/45 s, pressing the hair from the front at its
+    surface (as RayHit pushes) from 0.67 s to 2 s."""
+    solver = Solver(Body(joint_table(model_doc()), BodyValues.read({})), HZ)
+    n = solver.body.size
+    targets = np.zeros((n, 4))
+    most = 0.0
+    for k in range(90):
+        forces, torques = np.zeros((n, 3)), None
+        if k >= 30:
+            point = solver.center(HAIR) + np.array([0.0, 0.0, 0.03])
+            force = solver.bounded(HAIR, point, np.array([0.0, 0.0, -newtons]), max_bend)
+            forces[HAIR], torques = force, np.zeros((n, 3))
+            torques[HAIR] = solver.torque_at(HAIR, point, force)
+        solver.advance(1.0 / 45.0, targets, forces, 4, torques)
+        most = max(most, angle(solver.pose()[HAIR]))
+    return solver.resets, most
+
+
+def test_a_force_on_a_light_body_is_scaled_down_to_max_bend_and_the_solver_stays_stable(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT where it runs when it goes unstable
+    assert press_hair(0.0)[0] > 0  # as given, 12 N on 22 g of hair: MuJoCo puts the body back at rest
+    for newtons in (12.0, 50.0):
+        resets, most = press_hair(0.5, newtons)
+        assert resets == 0 and 10.0 < most < 60.0  # it bends, within about twice max_bend (the spring overshoots)
+
+
+def test_a_force_is_scaled_so_no_joint_from_it_up_is_held_more_than_max_bend(solver):
+    point = solver.center(HAIR) + np.array([0.0, 0.0, 0.03])
+    positions, _ = solver.frames()
+
+    def bends(force: np.ndarray) -> list[float]:  # radians the force would hold the hair, head and spine from their targets
+        return [float(np.linalg.norm(np.cross(point - positions[j], force)) / solver.body.kp[j])
+                for j in (HAIR, HEAD, SPINE)]
+
+    held = solver.bounded(HAIR, point, np.array([0.0, 0.0, -12.0]), 0.5)
+    assert max(bends(held)) == pytest.approx(0.5)
+    assert held / np.linalg.norm(held) == pytest.approx([0.0, 0.0, -1.0])  # the same way
+    within = 0.5 * held
+    assert solver.bounded(HAIR, point, within, 0.5) == pytest.approx(within)  # within the bend: as given
+    assert solver.bounded(HAIR, point, np.array([0.0, 0.0, -12.0]), 0.0) == pytest.approx([0.0, 0.0, -12.0])
+
+
 def test_time_is_solved_in_steps_and_the_time_beyond_the_limit_is_dropped(solver):
     targets, forces = np.zeros((solver.body.size, 4)), np.zeros((solver.body.size, 3))
     assert solver.advance(0.05, targets, forces, 4) == 3
@@ -354,6 +397,36 @@ def tick(node: ArticulationSystem, world_id: int, entry, ticks: int = 1):
         entry.ctx.tick += 1
         entry.ctx.dt = 1.0 / HZ
         node.inputs["step"].dispatch(make_step(world_id, entry.epoch, entry.ctx.tick, PHASE_UPDATE, 0.0, 1.0 / HZ))
+
+
+def test_node_refuses_a_max_bend_below_0():
+    node = ArticulationSystem("articulation")
+    with pytest.raises(ValueError, match="max_bend"):
+        node.set_properties({"max_bend": -0.1})
+    node.set_properties({"max_bend": 0.0})
+    assert node.max_bend == 0.0
+
+
+def test_node_says_each_time_a_body_is_put_back_at_rest_1_2_4_times(world_of, caplog, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    world_id, entry = world_of()
+    node = ArticulationSystem("articulation")
+    node.set_properties({"max_bend": 0.0})  # forces as given: 60 N on the hair is far beyond what it carries
+    tick(node, world_id, entry)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(120):
+            world.add(e, "JointForces", joint=[HAIR, -1, -1, -1], force=[[0, 0, -60], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                      at=[1, 0, 0, 0], point=[[0, 1.6, 0.0], [0, 0, 0], [0, 0, 0], [0, 0, 0]])
+            tick(node, world_id, entry)
+            world.clear_commands()
+    resets = next(iter(node._solvers.values()))[1].resets
+    said = [r.getMessage() for r in caplog.records if "put back at rest" in r.getMessage()]
+    assert resets >= 2
+    assert len(said) == resets.bit_length()  # at 1, 2, 4, ...
+    assert said[0].endswith("(1 times)")
 
 
 def test_node_refuses_a_max_turn_below_0():

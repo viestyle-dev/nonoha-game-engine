@@ -209,6 +209,12 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   chains: `JointTable.undrawn`, read from the skinned meshes' `JOINTS_n` and `WEIGHTS_n`) has no joint in the solver.
   Its body is fixed to its parent's and its rotation stays the rest (or its constraint's): its turn would not be seen,
   and the light body at the end of a chain swung out of control. A file with no skinned mesh has every joint solved.
+- Forces on light bodies: a force (`JointForces`) is scaled down so that its torque on the joint it pushes, and on each
+  joint above it, holds that joint at most `max_bend` radians from its target (property `max_bend`, 0.5; 0: as given).
+  A touch of 12 N on a strand of a VRM character's hair (10 to 20 g) went unstable in 31 of its 67 touchable joints;
+  with 0.5 none does, and a joint that carries the head or an arm takes the push as given.
+- Unstable steps: when MuJoCo finds a bad acceleration it puts the body back at rest. The node counts these per entity
+  and says so when the count reaches 1, 2, 4, 8, ... (MuJoCo's own log says it once a run).
 - `PoseBundle` (publish) sends the poses to the pages as one small value ([delivery.md](delivery.md#pose)); a page
   writes them on the bones of the same model with `static/nge-pose.js`.
 - A model has 1 to 256 joints. The columns hold 256 joints for every row of the world (about 8 KB per row for the two

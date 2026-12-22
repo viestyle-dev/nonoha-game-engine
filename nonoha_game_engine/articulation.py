@@ -55,6 +55,15 @@ radians per second, from the rest pose, so a clip that changes or a gaze that mo
 body and fling what hangs on it. 4 rad/s keeps up with a clip's own motion (a wave) and holds the swing of hair to a
 few tens of degrees when a clip changes.
 
+Forces on light bodies: a force (``JointForces``) is scaled down so that the torque it gives the joint it pushes, and
+each joint above it, holds that joint at most ``max_bend`` radians from its target (the joint's stiffness × the bend).
+A touch of 12 N on a strand of hair (10 to 20 g) is otherwise thousands of times its weight: MuJoCo's acceleration goes
+bad and it puts the body back at rest. A joint that carries the head or an arm takes the same push as given.
+
+Unstable steps: when MuJoCo finds a bad acceleration it puts the body back at rest (its time goes back to 0). The
+solver counts these (``Solver.resets``) and the node says so each time the count reaches 1, 2, 4, 8, ... (MuJoCo's own
+log says it once a run).
+
 Time: the world's ``ctx.dt`` is solved in steps of ``1 / hz`` seconds; what is left goes on to the next tick, and at
 most ``max_steps`` steps are taken in one tick (the time beyond is dropped, so a stalled world does not pile up steps).
 MuJoCo (the package ``mujoco-core``, the extra ``physics``) is imported when the node first runs; without it the node
@@ -312,13 +321,14 @@ class Solver:
     def __init__(self, body: Body, hz: float):
         # the extra "physics" (mujoco-core; ArticulationSystem checks it is there). Its compiled modules have no stubs,
         # so the checker cannot see these names of its documented API
-        from mujoco import MjData, MjModel, mj_name2id, mj_step, mjtObj  # pyright: ignore[reportAttributeAccessIssue]
+        from mujoco import MjData, MjModel, mj_forward, mj_name2id, mj_step, mjtObj  # pyright: ignore[reportAttributeAccessIssue]
 
         self._mj_step = mj_step
         self.body = body
         self.h = 1.0 / hz
         self.model = MjModel.from_xml_string(body.mjcf(self.h))
         self.data = MjData(self.model)
+        mj_forward(self.model, self.data)  # the frames at rest, before the first step (where a force acts)
         joints = [mj_name2id(self.model, mjtObj.mjOBJ_JOINT, f"j{i}") for i in body.moving]
         self.qpos = np.array([self.model.jnt_qposadr[j] for j in joints], dtype=np.int64).reshape(-1, 1) + np.arange(4)
         self.bodies = np.array([mj_name2id(self.model, mjtObj.mjOBJ_BODY, f"b{i}") for i in range(body.size)],
@@ -330,6 +340,7 @@ class Solver:
         self.driven = np.zeros((body.size, 4))
         self.driven[:, 3] = 1.0  # the targets the joints are driven toward, turned toward the written ones (max_turn)
         self._torqued = False  # torques were applied in the tick before
+        self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
         self._pose = self._solved()
 
     def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int,
@@ -350,8 +361,11 @@ class Solver:
             self._torqued = torques is not None
         self.carry += max(float(dt), 0.0)
         steps = min(int(self.carry / self.h + 1e-9), max_steps)
+        until = self.data.time + (steps - 0.5) * self.h
         for _ in range(steps):
             self._mj_step(self.model, self.data)
+        if steps and self.data.time < until:  # MuJoCo put the body back at rest (and its time back to 0)
+            self.resets += 1
         self.carry -= steps * self.h
         if self.carry >= self.h:  # more than max_steps behind: the time beyond is dropped
             self.carry = 0.0
@@ -362,6 +376,24 @@ class Solver:
     def torque_at(self, joint: int, point: np.ndarray, force: np.ndarray) -> np.ndarray:
         """The torque about the center of ``joint``'s body of ``force`` acting at ``point`` (the model's frame)."""
         return np.cross(point - self.data.xipos[self.bodies[joint]], force)
+
+    def center(self, joint: int) -> np.ndarray:
+        """The center of ``joint``'s body (the model's frame), where a force without a point acts."""
+        return self.data.xipos[self.bodies[joint]].copy()
+
+    def bounded(self, joint: int, point: np.ndarray, force: np.ndarray, max_bend: float) -> np.ndarray:
+        """``force`` at ``point`` scaled down so that its torque on ``joint`` and on each joint above it holds that
+        joint at most ``max_bend`` radians from its target (its stiffness × the bend); 0: as given."""
+        if max_bend <= 0.0:
+            return force
+        scale, at, body = 1.0, joint, self.body
+        while at >= 0:
+            if body.jointed[at]:
+                torque = float(np.linalg.norm(np.cross(point - self.data.xpos[self.bodies[at]], force)))
+                if torque > 0.0:
+                    scale = min(scale, float(body.kp[at]) * max_bend / torque)
+            at = int(body.parents[at])
+        return force * scale
 
     def frames(self) -> tuple[np.ndarray, np.ndarray]:
         """Each joint's position (size × 3) and rotation (size × 4, x y z w) in the model's frame, after the last step."""
@@ -398,6 +430,8 @@ class ArticulationSystem(SystemNode):
                       "default_value": 4},
         "max_turn": {"description": "Most radians per second a joint's target turns toward the one written (0: at once)",
                      "data_type": "f64", "default_value": 4.0},
+        "max_bend": {"description": "Most radians a force holds a joint from its target: a force on a light body is "
+                                    "scaled down to it (0: as given)", "data_type": "f64", "default_value": 0.5},
     }
 
     def __init__(self, name: str):
@@ -405,6 +439,7 @@ class ArticulationSystem(SystemNode):
         self.hz = 60.0
         self.max_steps = 4
         self.max_turn = 4.0
+        self.max_bend = 0.5
         self._solvers: dict[tuple[int, int, int], tuple[int, Solver]] = {}  # (world, epoch, id) -> (model, solver)
         self._bodies: dict[tuple[int, int], Body | None] = {}  # (world, model) -> its body; None: it cannot be read
         self._read_at: tuple[int, int, int] = (0, 0, -1)  # the world, epoch and resources_rev the bodies were read at
@@ -413,12 +448,13 @@ class ArticulationSystem(SystemNode):
         hz = float(properties.get("hz", self.hz))  # type: ignore[arg-type]  # a property of data_type f64
         max_steps = int(properties.get("max_steps", self.max_steps))  # type: ignore[arg-type]  # data_type i32
         max_turn = float(properties.get("max_turn", self.max_turn))  # type: ignore[arg-type]  # data_type f64
-        if not (hz > 0 and max_steps >= 1 and max_turn >= 0):
-            raise ValueError("hz must be above 0, max_steps 1 or more and max_turn 0 or more")
+        max_bend = float(properties.get("max_bend", self.max_bend))  # type: ignore[arg-type]  # data_type f64
+        if not (hz > 0 and max_steps >= 1 and max_turn >= 0 and max_bend >= 0):
+            raise ValueError("hz must be above 0, max_steps 1 or more, max_turn and max_bend 0 or more")
         self.properties.update(properties)
         if hz != self.hz:
             self._solvers.clear()  # their step length changes
-        self.hz, self.max_steps, self.max_turn = hz, max_steps, max_turn
+        self.hz, self.max_steps, self.max_turn, self.max_bend = hz, max_steps, max_turn, max_bend
         if self.parent_graph is not None:
             self.parent_graph.notify_properties_changed(self)
 
@@ -489,17 +525,22 @@ class ArticulationSystem(SystemNode):
                 for slot, joint in enumerate(force_joint[row].tolist()):
                     if not 0 <= joint < n:
                         continue
-                    value = force_value[row, slot].astype(np.float64)
+                    at_point = bool(force_at[row, slot])
+                    point = force_point[row, slot].astype(np.float64) if at_point else solver.center(joint)
+                    value = solver.bounded(joint, point, force_value[row, slot].astype(np.float64), self.max_bend)
                     forces[joint] += value
-                    if force_at[row, slot]:
-                        point = force_point[row, slot].astype(np.float64)
+                    if at_point:
                         torques = np.zeros((n, 3)) if torques is None else torques
                         torques[joint] += solver.torque_at(joint, point, value)
                         presses.append((slot, joint, point, float(np.linalg.norm(value))))
             goal = targets[row, :n]
             if turned is not None and turned[row]:  # a turn on top of the target (gaze.GazeSystem)
                 goal = quat_mul(unit_rotations(goal), unit_rotations(world.col("JointTurns", "rot")[row, :n]))
+            resets = solver.resets
             steps = solver.advance(ctx.dt, goal, forces, self.max_steps, torques, self.max_turn)
+            if solver.resets != resets and solver.resets & (solver.resets - 1) == 0:  # 1, 2, 4, 8, ...
+                self._warn_once(f"resets {key} {solver.resets}", "the body of entity %d went unstable and was put "
+                                "back at rest (%d times)", entity, solver.resets)
             pose[row, :n] = solver.pose()
             pose[row, n:] = 0.0
             count[row] = n

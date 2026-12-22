@@ -10,7 +10,7 @@ import math
 
 import numpy as np
 import pytest
-from test_articulation import HEAD, SPINE, angle, glb, model_doc
+from test_articulation import HAIR, HEAD, SPINE, angle, glb, model_doc
 
 from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.articulation import ArticulationSystem
@@ -192,3 +192,38 @@ def test_a_force_at_a_point_off_the_center_turns_the_body_more(world_of):
         turned.append(angle(world.col("JointPose", "rot")[row, SPINE]))
         assert node.errors == 0
     assert turned[1] > turned[0] + 0.2
+
+
+@pytest.mark.parametrize("max_bend", [0.5, 0.0])
+def test_a_press_on_a_light_strand_of_hair_bends_it_without_an_unstable_step(world_of, tmp_path, monkeypatch, caplog,
+                                                                             max_bend):
+    monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT where it runs when it goes unstable
+    world_id, entry = world_of(touch=["Hair"])
+    chain = Chain(world_id, entry)
+    chain.body.set_properties({"max_bend": max_bend})
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    press = viewer_row(1, (0, 1.56, 1), touch=True, origin=(0, 1.56, 1), direction=(0, 0, -1))
+    n = int(world.col("JointPose", "count")[row])
+    turned, last, hair = [], world.col("JointPose", "rot")[row, :n].astype(np.float64), []
+    with caplog.at_level(logging.WARNING):
+        for k in range(120):
+            chain.tick(row=press if k < 60 else viewer_row(1, (0, 1.56, 1)))
+            if k == 0:
+                assert world.col("Contacts", "joint")[row, 0] == HAIR
+            now = world.col("JointPose", "rot")[row, :n].astype(np.float64)
+            dots = np.abs(np.sum(now * last, axis=1)).clip(0.0, 1.0)
+            turned.append(float(np.degrees(2.0 * np.arccos(dots)).max()))
+            hair.append(angle(now[HAIR]))
+            last = now
+    resets = next(iter(chain.body._solvers.values()))[1].resets
+    said = [r for r in caplog.records if "put back at rest" in r.getMessage()]
+    if max_bend == 0.0:  # 12 N as given on 22 g of hair: what the bend keeps from happening
+        assert resets > 0 and said
+    else:
+        assert resets == 0 and not said
+        assert 10.0 < max(hair) < 60.0  # it bends, within about twice max_bend
+        assert max(turned) < 30.0  # no jump
+        assert hair[-1] < 10.0  # and comes back when let go
