@@ -24,6 +24,8 @@ from nonoha_game_engine.articulation import (
     CONTACT_CORE,
     DEFAULT_CLEARANCE,
     MAX_JOINTS,
+    SKEW_PARTS,
+    SKEW_SIGNS,
     ArticulationSystem,
     Body,
     BodyValues,
@@ -34,6 +36,8 @@ from nonoha_game_engine.articulation import (
     model_to_rest,
     quat_mul,
     quat_rotate,
+    rotation_of,
+    turned_by,
     unit_rotations,
 )
 from nonoha_game_engine.ecs import World
@@ -856,6 +860,21 @@ def test_clearance_push_grows_smoothly_from_the_band_to_the_whole_depth():
     step = np.diff(push)
     assert np.abs(step).max() <= (apart[1] - apart[0]) * 1.0001  # no jump; the slope at most 1
     assert np.abs(np.diff(step)).max() < 1e-6  # nor a kink
+
+
+def test_turned_by_is_the_product_with_the_rotation_of_each_vector():
+    rng = np.random.default_rng(7)
+    q = unit_rotations(rng.normal(size=(6, 4)))
+    v = rng.normal(size=(6, 3)) * [[0.0], [1e-9], [0.05], [1.0], [3.0], [6.0]]  # none, tiny, a tick's turn, large
+    turned = turned_by(q, v)
+    assert np.allclose(turned, unit_rotations(quat_mul(q, rotation_of(v))), atol=1e-14)
+    assert np.allclose(turned[0], q[0]) and np.allclose(np.linalg.norm(turned, axis=1), 1.0)
+
+
+def test_a_row_times_the_skew_matrix_of_a_vector_is_their_cross_product():
+    rng = np.random.default_rng(3)
+    a, d = rng.normal(size=(5, 4, 3)), rng.normal(size=(5, 3))
+    assert np.allclose(a @ (d[:, SKEW_PARTS] * SKEW_SIGNS), np.cross(a, d[:, None, :]))
 
 
 def test_clearance_is_read_as_metres_or_null():

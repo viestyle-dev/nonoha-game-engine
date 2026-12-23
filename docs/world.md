@@ -262,7 +262,8 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   deeper than half the bodies' radii: a push, not each touch of a hand on a thigh. The upper arm (its contacts at its
   own pivot) is not held: what its own target puts into the chest is held back only by that core. With the motions
   of a model whose captured arms lie in its trunk, no body went more than 1 cm in, and the arms' and fingers' angular
-  acceleration came back to that without contacts (within 3%); the step took about 8.5% more than without contacts.
+  acceleration came back to that without contacts (within 3%); the step took about 4.4% more than without contacts
+  (3.6% with contacts alone).
 - End joints: a joint with no child joint that no vertex of the model follows (the `_end` bones at the ends of a VRM's
   chains: `JointTable.undrawn`, read from the skinned meshes' `JOINTS_n` and `WEIGHTS_n`) has no joint in the solver.
   Its body is fixed to its parent's and its rotation stays the rest (or its constraint's): its turn would not be seen,

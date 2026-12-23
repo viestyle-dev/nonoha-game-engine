@@ -275,15 +275,33 @@ def rotation_of(v: np.ndarray) -> np.ndarray:
     return np.concatenate([v * scale, np.cos(0.5 * angle)], axis=1)
 
 
+# a ⊗ b as a matrix of a's parts acting on b (x y z w): (a[:, PRODUCT_PARTS] * PRODUCT_SIGNS) @ b
+PRODUCT_PARTS = np.array([[3, 2, 1, 0], [2, 3, 0, 1], [1, 0, 3, 2], [0, 1, 2, 3]])
+PRODUCT_SIGNS = np.array([[1.0, -1.0, 1.0, 1.0], [1.0, 1.0, -1.0, 1.0], [-1.0, 1.0, 1.0, 1.0], [-1.0, -1.0, -1.0, 1.0]])
+
+
+def turned_by(q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """The unit rotations ``q`` (n × 4) each turned by a rotation vector of ``v`` (n × 3, radians, in its own frame):
+    q ⊗ rotation_of(v), in a few numpy steps (for the few joints of ``Clearance``, called every tick)."""
+    angle = np.sqrt(np.einsum("ni,ni->n", v, v))
+    turn = np.empty((len(v), 4))
+    turn[:, :3] = v * (0.5 * np.sinc(angle / (2.0 * np.pi)))[:, None]  # sin(angle / 2) / angle, 1/2 at 0
+    turn[:, 3] = np.cos(0.5 * angle)
+    return ((q[:, PRODUCT_PARTS] * PRODUCT_SIGNS) @ turn[:, :, None])[:, :, 0]
+
+
+# [d]× of each row d (n × 3) as d[:, SKEW_PARTS] * SKEW_SIGNS: a row a @ [d]× is a × d
+SKEW_PARTS = np.array([[0, 2, 1], [2, 0, 0], [1, 0, 0]])
+SKEW_SIGNS = np.array([[0.0, -1.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 1.0, 0.0]])
+
+
 def clearance_push(apart: np.ndarray, clearance: float, band: float) -> np.ndarray:
     """How far (metres) to move bodies ``apart`` metres apart (below 0: one in the other) away from each other: 0 from
     ``clearance`` + ``band`` on, growing as a parabola to the whole way to ``clearance`` at ``clearance`` − ``band``
     and below; continuous with its slope, so a target moving into a body is held on without a jump."""
-    out = np.maximum(clearance - apart, 0.0)
-    within = np.abs(apart - clearance) < band
-    out[within] = (clearance + band - apart[within]) ** 2 / (4.0 * band)
-    out[apart >= clearance + band] = 0.0
-    return out
+    into = clearance + band - apart  # how far within the band's outer edge
+    within = np.minimum(np.maximum(into, 0.0), 2.0 * band)
+    return within * within / (4.0 * band) + np.maximum(into - 2.0 * band, 0.0)
 
 
 def _contacts(value) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] | None:
@@ -568,7 +586,8 @@ class Body:
 class Clearance:
     """A target pose's first groups' bodies turned out of the bodies they are paired with (see the module): the pose's
     frames from a copy of the body's model (its kinematics only, not stepped), the distances from points along each held
-    body's line to the other body's line."""
+    body's line to the other body's line. Every tick, so in few numpy steps: the frames of only the bodies it reads, the
+    lines turned once per body, the Jacobian of the turned joints for all of them at once."""
 
     def __init__(self, body: Body, hz: float, bodies: np.ndarray, qpos: np.ndarray):
         # the extra "physics" (see Solver)
@@ -579,74 +598,79 @@ class Clearance:
         self.clearance = float(body.clearance or 0.0)
         self.model = MjModel.from_xml_string(body.mjcf(1.0 / hz))
         self.data = MjData(self.model)
-        self.qpos = qpos
-        self.bodies = bodies
         held = body.held_bodies
         pairs = [(a, b) if a in held else (b, a) for a, b in body.contact_pairs if a in held or b in held]
-        self.chains = {joint: body.contact_chains[joint] for joint in held}
-        along = np.linspace(0.0, 1.0, CLEARANCE_POINTS)
-        self.moved = np.repeat([a for a, _ in pairs], CLEARANCE_POINTS).astype(np.int64)  # per point: its body
-        self.other = np.repeat([b for _, b in pairs], CLEARANCE_POINTS).astype(np.int64)  # and the body it is held from
-        self.along = np.tile(along, len(pairs))[:, None] * body.contact_tip[self.moved]  # in the moved joint's frame
-        self.apart = body.contact_radius[self.moved] + body.contact_radius[self.other]  # lines this far apart touch
-        self.turned = np.array(sorted({j for chain in self.chains.values() for j in chain}), dtype=np.int64)
+        chains = {joint: body.contact_chains[joint] for joint in held}
+        moved = sorted({a for a, _ in pairs})
+        other = sorted({b for _, b in pairs})
+        self.turned = np.array(sorted({j for chain in chains.values() for j in chain}), dtype=np.int64)
+        # MuJoCo's bodies of the moved, other and turned joints, and where q's rows go in its qpos
+        self._moved_at, self._other_at = bodies[moved], bodies[other]
+        self._turned_at = bodies[self.turned]
+        self._qpos = qpos.ravel()
+        self._q = (np.asarray(body.moving, dtype=np.int64)[:, None] * 4 + XYZW_TO_WXYZ).ravel()
+        self._moved_tip = body.contact_tip[moved][:, :, None]
+        self._other_tip = body.contact_tip[other][:, :, None]
+        # per point (CLEARANCE_POINTS along each pair's held body): its body, the body it is held from, how far along
+        count = CLEARANCE_POINTS
+        self._moved_of = np.repeat([moved.index(a) for a, _ in pairs], count).astype(np.int64)
+        self._other_of = np.repeat([other.index(b) for _, b in pairs], count).astype(np.int64)
+        self._along = np.tile(np.linspace(0.0, 1.0, count), len(pairs))[:, None]
+        apart_of = [float(body.contact_radius[a] + body.contact_radius[b]) for a, b in pairs]
+        self.apart = np.repeat(apart_of, count)  # lines this far apart touch
+        tips = body.contact_tip[[b for _, b in pairs]]
+        self._line_scale = np.repeat(1.0 / np.maximum(np.einsum("ni,ni->n", tips, tips), 1e-12), count)
         slot = {int(j): c for c, j in enumerate(self.turned)}
-        width = max((len(chain) for chain in self.chains.values()), default=1)
-        # per point: the joints turning it (padded with its own) and their columns (-1: a pad, not written)
-        self.chain_of = np.array([[*self.chains[int(k)], *[int(k)] * (width - len(self.chains[int(k)]))]
-                                  for k in self.moved], dtype=np.int64).reshape(-1, width)
-        self.column_of = np.array([[slot[j] for j in self.chains[int(k)]] + [-1] * (width - len(self.chains[int(k)]))
-                                   for k in self.moved], dtype=np.int64).reshape(-1, width)
+        self._turns = np.zeros((len(self._along), len(self.turned)))  # 1 where a turned joint moves a point
+        for k, (a, _) in enumerate(pairs):
+            self._turns[k * count:(k + 1) * count, [slot[j] for j in chains[a]]] = 1.0
+        self._damping = CLEARANCE_DAMPING**2 * np.eye(3 * len(self.turned))
         self.offset = np.zeros((len(self.turned), 3))  # each turned joint's turn on top of its target (rotation vector)
         self.rounds = 0  # the ticks that found a point within the band (since made)
 
     def hold(self, targets: np.ndarray, pose: np.ndarray, dt: float) -> np.ndarray:
         """``targets`` (size × 4, unit) with the joints of the chains turned so their bodies are held out (a constrained
         joint is put where ``pose`` has it), the turns carried from the tick before over ``dt`` seconds."""
-        body = self.body
+        constrained = self.body.constrained
         dt = max(float(dt), 0.0)
         self.offset *= max(0.0, 1.0 - dt / CLEARANCE_RELAX)  # a turn no longer needed goes back to 0
         out = targets.copy()
-        out[self.turned] = unit_rotations(quat_mul(targets[self.turned], rotation_of(self.offset)))
+        out[self.turned] = turned_by(targets[self.turned], self.offset)
         q = out.copy()
-        q[body.constrained] = pose[body.constrained]
-        self.data.qpos[self.qpos] = q[body.moving][:, XYZW_TO_WXYZ]
-        self._kinematics(self.model, self.data)
-        xpos = self.data.xpos[self.bodies]
-        xmat = self.data.xmat[self.bodies].reshape(-1, 3, 3)
-        point = xpos[self.moved] + np.einsum("nij,nj->ni", xmat[self.moved], self.along)
-        start = xpos[self.other]
-        line = np.einsum("nij,nj->ni", xmat[self.other], self.body.contact_tip[self.other])
-        size = np.maximum(np.einsum("ni,ni->n", line, line), 1e-12)
-        t = np.clip(np.einsum("ni,ni->n", point - start, line) / size, 0.0, 1.0)
-        away = point - (start + t[:, None] * line)
-        distance = np.linalg.norm(away, axis=1)
+        q[constrained] = pose[constrained]
+        data = self.data
+        data.qpos[self._qpos] = q.ravel()[self._q]
+        self._kinematics(self.model, data)
+        xpos, xmat = data.xpos, data.xmat
+        moved_tip = (xmat[self._moved_at].reshape(-1, 3, 3) @ self._moved_tip)[:, :, 0]
+        other_tip = (xmat[self._other_at].reshape(-1, 3, 3) @ self._other_tip)[:, :, 0]
+        point = xpos[self._moved_at][self._moved_of] + self._along * moved_tip[self._moved_of]
+        from_start = point - xpos[self._other_at][self._other_of]
+        line = other_tip[self._other_of]
+        t = np.minimum(np.maximum(np.einsum("ni,ni->n", from_start, line) * self._line_scale, 0.0), 1.0)
+        away = from_start - t[:, None] * line
+        distance = np.sqrt(np.einsum("ni,ni->n", away, away))
         push = clearance_push(distance - self.apart, self.clearance, CLEARANCE_BAND)
         rows = np.flatnonzero((push > 0.0) & (distance > 1e-9))
         if not len(rows):
             return out
         self.rounds += 1
         direction = away[rows] / distance[rows, None]
-        chain, column = self.chain_of[rows], self.column_of[rows]  # rows × width
-        # a ball joint turns about its body's axes: moving the point (R e) × (p - x) along the direction
-        lever = np.cross(point[rows][:, None, :] - xpos[chain], direction[:, None, :])
-        part = np.einsum("rwji,rwj->rwi", xmat[chain], lever)  # Rᵀ (lever)
-        jac = np.zeros((len(rows), len(self.turned), 3))
-        r, w = np.nonzero(column >= 0)
-        jac[r, column[r, w]] = part[r, w]
-        jac = jac.reshape(len(rows), -1)
+        # a ball joint turns about its body's axes e: the point moves (R e) × (p - x), along the direction by
+        # e · Rᵀ((p - x) × d); as rows: ((p - x) @ [d]×) @ R
+        lever = (point[rows][:, None, :] - xpos[self._turned_at]) @ (direction[:, SKEW_PARTS] * SKEW_SIGNS)
+        part = (lever[:, :, None, :] @ xmat[self._turned_at].reshape(-1, 3, 3))[:, :, 0, :]
+        jac = (part * self._turns[rows][:, :, None]).reshape(len(rows), -1)
         # weighted least squares: a point's weight grows from 0 with its push, so a point coming into the band
         # does not hold the others where they are at once
         need = push[rows]
-        weight = need / (need + CLEARANCE_WEIGHT)
-        weighted = jac.T * weight
-        turn = np.linalg.solve(weighted @ jac + CLEARANCE_DAMPING**2 * np.eye(jac.shape[1]), weighted @ need)
-        turn = turn.reshape(-1, 3)
-        size = np.linalg.norm(turn, axis=1, keepdims=True)
+        weighted = jac.T * (need / (need + CLEARANCE_WEIGHT))
+        turn = np.linalg.solve(weighted @ jac + self._damping, weighted @ need).reshape(-1, 3)
+        size = np.sqrt(np.einsum("ni,ni->n", turn, turn))
         most = CLEARANCE_SPEED * dt  # radians a joint's turn may change in this tick
-        turn = np.where(size > most, turn * most / np.maximum(size, 1e-12), turn)
+        turn *= np.minimum(most / np.maximum(size, 1e-12), 1.0)[:, None]
         self.offset += turn
-        out[self.turned] = unit_rotations(quat_mul(out[self.turned], rotation_of(turn)))
+        out[self.turned] = turned_by(out[self.turned], turn)
         return out
 
 
