@@ -188,8 +188,9 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   clip plays on any model with those joints. The other joints keep their targets.
 - A clip may play a motion file instead of holding tracks (`{"format": 1, "motion": {"file": ..., "animation": ...,
   "joints": ...}}`, see [`motion_files.py`](../nonoha_game_engine/motion_files.py)): an animation of a glTF, glb or VRM
-  animation (`.vrma`) whose rest is a T-pose. Each humanoid bone's turn from its rest becomes a joint track; a `.vrma`
-  names its bones, another file is given a joint map. `file` may list a file a user puts before the shipped one.
+  animation (`.vrma`), or a BVH motion capture (`.bvh`, read as a glTF by [`bvh.py`](../nonoha_game_engine/bvh.py)),
+  whose rest is a T-pose. Each humanoid bone's turn from its rest becomes a joint track; a `.vrma` names its bones,
+  another file is given a joint map. `file` may list a file a user puts before the shipped one.
 - Constraints: a model's joints with a VRM node constraint (`VRMC_node_constraint` 1.0: `roll`, `aim`, `rotation`; a
   twist bone, a sleeve or a shoulder that follows the arm) are given their rotation by it, from the solved pose, in the
   `JointPose` the node writes; their targets are not read. A constrained joint's body is driven toward that rotation,

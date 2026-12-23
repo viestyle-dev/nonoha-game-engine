@@ -1,5 +1,5 @@
-"""Clips made from motion files: an animation of a glTF (``.gltf``, ``.glb``, ``.vrm``) or a VRM animation (``.vrma``),
-turned into the joint tracks of ``anim`` (the VRM animation form).
+"""Clips made from motion files: an animation of a glTF (``.gltf``, ``.glb``, ``.vrm``), a VRM animation (``.vrma``) or a
+BVH motion capture (``.bvh``, read as a glTF by ``bvh.gltf_of_bvh``), turned into the joint tracks of ``anim`` (the VRM animation form).
 
 A clip file (``anims/<name>.anim.json``) may name a motion file instead of holding tracks::
 
@@ -12,7 +12,8 @@ A clip file (``anims/<name>.anim.json``) may name a motion file instead of holdi
   ``.vrma`` has one) plays it, whatever the name, so a user's file put first in ``file`` replaces the shipped one.
 - ``joints``: which node is which VRM humanoid bone (``{"hips": "pelvis", "leftUpperArm": "upperarm_l", ...}``), or
   the path of a JSON file in the data folder that holds that object, for a file with no humanoid of its own. A
-  ``.vrma`` (``VRMC_vrm_animation``) and a VRM carry theirs, which is taken before ``joints``.
+  ``.vrma`` (``VRMC_vrm_animation``) and a VRM carry theirs, which is taken before ``joints``; a ``.bvh`` needs
+  ``joints`` (its joint names are the node names).
 
 ``clip_of_gltf(doc, buffers, animation, joints)`` makes the clip: for each humanoid bone, the turn of its node from
 its rest rotation in the file's frame, Gd(t) = G(t) G_rest⁻¹ (G: the node's rotation in the file's frame), taken
@@ -37,9 +38,10 @@ import numpy as np
 from . import datafiles
 from .anim import Clip, ClipError, Track
 from .articulation import CONJUGATE, quat_mul, quat_rotate, unit_rotations
+from .bvh import gltf_of_bvh
 from .skeleton import accessor, humanoid_nodes, read_buffers, read_chunks
 
-MOTION_SUFFIXES = (".glb", ".gltf", ".vrma", ".vrm")
+MOTION_SUFFIXES = (".glb", ".gltf", ".vrma", ".vrm", ".bvh")
 JOINT_MAP_SUFFIXES = (".json",)
 T_POSE_DEG = 25.0  # how far the rest of an upper arm may lie from the T-pose's
 HALF_TURN_Y = np.array([0.0, 1.0, 0.0, 0.0])
@@ -61,8 +63,14 @@ def motion_clip(data_dir: Path | None, motion) -> Clip:
         raise ClipError("'animation' is the name of an animation of the file")
     joints = _joint_map(data_dir, motion.get("joints"))
     try:
-        doc, binary = read_chunks(datafiles.resolve(data_dir, path, MOTION_SUFFIXES))
-        buffers = read_buffers(datafiles.resolve(data_dir, path, MOTION_SUFFIXES), doc, binary)
+        file = datafiles.resolve(data_dir, path, MOTION_SUFFIXES)
+        if file.suffix.lower() == ".bvh":
+            doc, buffers = gltf_of_bvh(file.read_text(encoding="utf-8"), file.stem)
+        else:
+            doc, binary = read_chunks(file)
+            buffers = read_buffers(file, doc, binary)
+    except ClipError as e:
+        raise ClipError(f"{path!r}: {e}") from e
     except (OSError, ValueError) as e:
         raise ClipError(f"cannot read the motion file {path!r}: {e.__class__.__name__}") from e
     try:
@@ -109,7 +117,7 @@ def clip_of_gltf(doc: dict, buffers: list[bytes], animation: str | None = None,
     rest_world, rest_at = _rest(nodes, parent, rest_local)
 
     turn = _turn(rest_at, bones)
-    _check_t_pose(rest_at, bones, turn)
+    _refuse_unless_t_pose(rest_at, bones, turn)
 
     def chain(i: int) -> list[int]:
         up = [i]
@@ -221,7 +229,7 @@ def _turn(rest_at: np.ndarray, bones: dict[str, int]) -> np.ndarray:
     raise ClipError("the humanoid has no left and right upper legs or arms")
 
 
-def _check_t_pose(rest_at: np.ndarray, bones: dict[str, int], turn: np.ndarray) -> None:
+def _refuse_unless_t_pose(rest_at: np.ndarray, bones: dict[str, int], turn: np.ndarray) -> None:
     for side, out in (("left", 1.0), ("right", -1.0)):
         arm, elbow = bones.get(f"{side}UpperArm"), bones.get(f"{side}LowerArm")
         if arm is None or elbow is None:
