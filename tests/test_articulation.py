@@ -37,6 +37,7 @@ from nonoha_game_engine.skeleton import (
     model_table,
     read_gltf,
     read_joint_table,
+    skin_points,
 )
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
 
@@ -242,6 +243,10 @@ def test_a_vrm_0_model_is_turned_half_round_to_face_plus_z():
     ({"bone_gains": ["head"]}, "'bone_gains'"),
     ({"bone_gains": {"": [1, 1]}}, "'bone_gains'"),
     ({"bone_gains": {"head": [12]}}, "bone_gains.head"),
+    ({"contacts": "arms"}, "'contacts'"),
+    ({"contacts": [[["Hand"]]]}, "'contacts'"),
+    ({"contacts": [[["Hand"], []]]}, "'contacts'"),
+    ({"fit": 1.5}, "fit"),
 ])
 def test_body_values_refuse(entry, message):
     with pytest.raises(ValueError, match=message):
@@ -683,3 +688,148 @@ def test_a_changed_clip_fades_into_the_targets_over_fade_seconds_without_a_jump(
     assert (steps >= -1e-6).all() and steps.max() < 1.1  # never back, and at most 1.5 × 40° / 60 a tick
     at_once = spine_after_a_change(world_of, 0.0)
     assert at_once[0] == pytest.approx(40.0, abs=1e-3)  # 0: the jump as before
+
+
+# -- contacts --
+
+def arm_doc() -> dict:
+    """A glTF of a trunk (hips > spine > chest > neck and shoulders) with a left arm out to the side in the T pose
+    (upper arm 25 cm, lower arm 22 cm, hand 6 cm, a finger 4 cm), with VRM 1.0 humanoid names."""
+    nodes = [
+        {"name": "Hips", "translation": [0, 1, 0], "children": [1]},
+        {"name": "Spine", "translation": [0, 0.15, 0], "children": [2]},
+        {"name": "Chest", "translation": [0, 0.15, 0], "children": [3, 8, 9]},
+        {"name": "Shoulder.L", "translation": [0.05, 0.15, 0], "children": [4]},
+        {"name": "UpperArm.L", "translation": [0.1, 0, 0], "children": [5]},
+        {"name": "LowerArm.L", "translation": [0.25, 0, 0], "children": [6]},
+        {"name": "Hand.L", "translation": [0.22, 0, 0], "children": [7]},
+        {"name": "Index.L", "translation": [0.06, 0, 0], "children": [10]},
+        {"name": "Neck", "translation": [0, 0.2, 0]},
+        {"name": "Shoulder.R", "translation": [-0.05, 0.15, 0]},
+        {"name": "IndexTip.L", "translation": [0.04, 0, 0]},
+    ]
+    bones = {"hips": 0, "spine": 1, "chest": 2, "leftShoulder": 3, "leftUpperArm": 4, "leftLowerArm": 5,
+             "leftHand": 6, "leftIndexProximal": 7, "neck": 8, "rightShoulder": 9}
+    return {"asset": {"version": "2.0"}, "nodes": nodes, "skins": [{"joints": list(range(11))}],
+            "extensions": {"VRMC_vrm": {"humanoid": {"humanBones": {b: {"node": n} for b, n in bones.items()}}}}}
+
+
+ARM_AT = {4: (0.15, 1.45, 0.0), 6: (0.62, 1.45, 0.0), 7: (0.68, 1.45, 0.0)}  # rest positions of nodes of arm_doc
+
+
+def ring(center_x: tuple[float, float], radius: float, count: int = 16) -> np.ndarray:
+    """``count`` points (model frame) around the line y 1.45, z 0, spread along x from ``center_x[0]`` to
+    ``center_x[1]``, at ``radius`` from it."""
+    k = np.arange(count)
+    turn = 2.0 * np.pi * k / count
+    return np.stack([np.linspace(*center_x, count), 1.45 + radius * np.cos(turn), radius * np.sin(turn)], axis=1)
+
+
+def with_skin(doc: dict, points: dict[int, np.ndarray]) -> tuple[dict, bytes]:
+    """``doc`` with a skinned mesh whose vertices ``points[node]`` (model frame) follow that joint node alone, and the
+    skin's inverse bind matrices (each joint's rest position, its rotation the identity); and its bytes."""
+    nodes = list(points)
+    positions = np.concatenate([points[n] for n in nodes]).astype("<f4")
+    joints = np.concatenate([np.tile([n, 0, 0, 0], (len(points[n]), 1)) for n in nodes]).astype("<u1")
+    weights = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype="<f4"), (len(positions), 1))
+    binds = np.tile(np.eye(4, dtype="<f4"), (len(doc["nodes"]), 1, 1))
+    for n, at in ARM_AT.items():
+        binds[n][:3, 3] = -np.asarray(at)  # column-major: the translation is the last column
+    blobs = [positions.tobytes(), joints.tobytes(), weights.tobytes(), binds.transpose(0, 2, 1).tobytes()]
+    views, offset = [], 0
+    for blob in blobs:
+        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(blob)})
+        offset += len(blob)
+    count = len(positions)
+    accessors = [{"bufferView": 0, "componentType": 5126, "count": count, "type": "VEC3"},
+                 {"bufferView": 1, "componentType": 5121, "count": count, "type": "VEC4"},
+                 {"bufferView": 2, "componentType": 5126, "count": count, "type": "VEC4"},
+                 {"bufferView": 3, "componentType": 5126, "count": len(binds), "type": "MAT4"}]
+    skins = [{**doc["skins"][0], "inverseBindMatrices": 3}]
+    return {**doc, "nodes": [*doc["nodes"], {"name": "Body", "mesh": 0, "skin": 0}], "skins": skins,
+            "buffers": [{"byteLength": offset}], "bufferViews": views, "accessors": accessors,
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}]}]}, \
+        b"".join(blobs)
+
+
+def test_a_body_without_contacts_has_no_contact_bodies():
+    body = Body(joint_table(arm_doc()), BodyValues.read({}))
+    assert body.contact_pairs == ()
+    assert "<geom" not in body.mjcf(1.0 / HZ) and "<contact>" not in body.mjcf(1.0 / HZ)
+
+
+def test_contacts_pair_the_arm_with_the_trunk_but_not_a_joint_with_its_parent_nor_bodies_touching_at_rest():
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    body = Body(table, BodyValues.read({"contacts": True}))
+    assert (joint["hips"], joint["leftLowerArm"]) in body.contact_pairs
+    assert (joint["chest"], joint["leftHand"]) in body.contact_pairs
+    assert (joint["chest"], joint["leftUpperArm"]) in body.contact_pairs
+    assert all(joint["neck"] not in pair and joint["leftShoulder"] not in pair for pair in body.contact_pairs)
+    assert Body(table, BodyValues.read({"contacts": [[["UpperArm"], ["LowerArm"]]]})).contact_pairs == ()  # parent
+    assert f'<pair geom1="g{joint["hips"]}" geom2="g{joint["leftLowerArm"]}"' in body.mjcf(1.0 / HZ)
+    fat = Body(table, BodyValues.read({"contacts": True, "radii": {"humanoid": 0.12}}))
+    assert (joint["spine"], joint["leftUpperArm"]) not in fat.contact_pairs  # 21 cm apart at rest: touching
+    assert (joint["spine"], joint["leftLowerArm"]) in fat.contact_pairs
+
+
+def turn_arm_into_trunk(values: dict, degrees: float) -> float:
+    """How deep (metres) the left arm is in the trunk the most over the last second of 2 s of its upper arm's target
+    turned ``degrees`` about Y (the arm swung back through the chest)."""
+    table = joint_table(arm_doc())
+    solver = Solver(Body(table, BodyValues.read(values)), HZ)
+    measured = Body(table, BodyValues.read({"contacts": True}))
+    targets = np.zeros((solver.body.size, 4))
+    half = math.radians(degrees) / 2
+    targets[table.humanoid["leftUpperArm"]] = (0.0, math.sin(half), 0.0, math.cos(half))
+    deepest = 0.0
+    for k in range(round(2.0 * HZ)):
+        solver.advance(1.0 / HZ, targets, np.zeros((solver.body.size, 3)), 4)
+        if k >= HZ:
+            deepest = max(deepest, measured.deepest_contact(*solver.frames())[0])
+    return deepest
+
+
+def test_contacts_push_an_arm_turned_into_the_trunk_out_toward_its_surface():
+    # the target holds the upper arm 3.1 cm and 4.4 cm into the chest; MuJoCo's contacts are soft against the drive
+    assert turn_arm_into_trunk({}, 165.0) > 0.03 and turn_arm_into_trunk({}, 170.0) > 0.04
+    assert turn_arm_into_trunk({"contacts": True}, 165.0) < 0.025
+    assert turn_arm_into_trunk({"contacts": True}, 170.0) < 0.033
+
+
+def test_frames_of_a_pose_carry_the_joints_below_a_turned_one():
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    body = Body(table, BodyValues.read({}))
+    pose = np.tile([0.0, 0.0, 0.0, 1.0], (body.size, 1))
+    pose[joint["leftUpperArm"]] = about_z(-90.0)  # the arm hangs down
+    positions, rotations = body.frames(pose)
+    rest, _ = body.frames()
+    assert positions[joint["leftHand"]] == pytest.approx([0.15, 1.45 - 0.47, 0.0])
+    assert angle(rotations[joint["leftHand"]]) == pytest.approx(90.0)
+    assert positions[joint["chest"]] == pytest.approx(rest[joint["chest"]])
+
+
+def test_skin_points_are_the_vertices_a_joint_follows_most_in_its_frame_at_rest():
+    doc, binary = with_skin(arm_doc(), {4: ring((0.17, 0.38), 0.04)})
+    found = skin_points(doc, [binary])
+    assert set(found) == {4}
+    assert np.abs(found[4] - (ring((0.17, 0.38), 0.04) - ARM_AT[4])).max() < 1e-6
+
+
+def test_contact_bodies_are_fitted_to_the_skin_and_a_hand_covers_its_fingers(tmp_path):
+    doc, binary = with_skin(arm_doc(), {4: ring((0.17, 0.38), 0.04), 6: ring((0.62, 0.67), 0.02),
+                                        7: ring((0.68, 0.72), 0.01)})
+    path = tmp_path / "arm.glb"
+    path.write_bytes(glb(doc, binary))
+    table = read_joint_table(path)
+    joint = table.humanoid
+    body = Body(table, BodyValues.read({"contacts": True}))
+    assert body.contact_radius[joint["leftUpperArm"]] == pytest.approx(0.04, abs=1e-4)
+    hand = joint["leftHand"]
+    assert body.contact_radius[hand] < 0.02  # the finger's thinner skin is half of its points
+    assert np.linalg.norm(body.contact_tip[hand]) == pytest.approx(0.098, abs=0.003)  # on to the finger's end
+    assert np.linalg.norm(body.tip[hand]) == pytest.approx(0.06)  # its mass stays the hand's own
+    assert all(joint["leftIndexProximal"] not in pair for pair in body.contact_pairs)  # covered by the hand
+    assert body.contact_radius[joint["leftLowerArm"]] == pytest.approx(0.035)  # no skin: its kind's radius
+

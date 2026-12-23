@@ -36,7 +36,7 @@ An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs
 {kind: [hz, damping ratio]}, "bone_gains": {part of a VRM humanoid bone name: [hz, damping ratio]}, "radii": {kind:
 metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
 "dent": {"radius", "per_newton", "most", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
-null}}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
+null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
 may be touched (a part of the joint's node name or of its VRM humanoid bone name); without it every joint may be.
 ``dent`` gives the dents (``DEFAULT_DENT``). ``limits`` gives the humanoid joints a person's range (below).
 ``bone_gains`` gives a humanoid joint whose VRM humanoid bone name has a part of it (the first part written that it has)
@@ -49,6 +49,19 @@ at rest: its target is put into the box before it is driven toward it, and after
 force or its own swing took out of its box is put back on its edge and stops turning further out (the part of its
 angular velocity outward, about the axes it was held on, is set to 0), so the pose the node writes has no joint outside
 its box. ``Solver.held`` counts the joints put back.
+
+Contacts: with ``contacts``, a body of one group of joints is pushed out of a body of the other group in the same steps
+as the springs (MuJoCo's contacts, frictionless), so a target pose or a force that would put an arm into the trunk
+leaves it on the trunk's surface. ``contacts`` is true (``HUMAN_CONTACTS``: the arms, hands and fingers against the
+hips, spine, chest and thighs) or a list of pairs of groups, each a list of parts of VRM humanoid bone names. A body of
+the contacts is a capsule along the joint's body, fitted to the model's skin at rest (``JointTable.skin``: the vertices
+that follow a joint most): its radius is the ``fit`` quantile of their distance from its line (the kind's radius when
+fewer than ``MIN_SKIN`` follow it). A part ending with ``*`` (``Hand*``) makes its joint's body also take the skin of
+the joints below it that no group names, its line drawn on along its own direction as far as that skin reaches (the
+``REACH`` quantile): the fingers are held out by their hand's body, as light bodies of their own tap the thigh at each
+touch. A pair of bodies that touch already at rest, or a joint and its parent, is not paired. The masses and springs
+stay those of ``radii``. A contact pushes as a spring of 0.02 s overdamped (``CONTACT_DAMPING``): critically damped,
+an arm a clip holds into the thigh is pushed out and pulled back at its own frequency, tapping it four times a second.
 
 Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
 ``JointForces`` presses dent ``k``: while the force acts, the dent's depth is driven toward ``|force| × per_newton``
@@ -117,6 +130,13 @@ KINDS = ("humanoid", "spring", "other")
 DEFAULT_GAINS = {"humanoid": (4.0, 1.0), "spring": (1.5, 0.3), "other": (3.0, 0.7)}  # hz, damping ratio
 DEFAULT_RADII = {"humanoid": 0.035, "spring": 0.008, "other": 0.01}  # metres
 ARMATURE = {"humanoid": 0.0, "spring": 1.0, "other": 0.0}  # a joint's armature, as a share of the inertia it carries
+LIMBS = ("UpperArm", "LowerArm", "Hand*")  # parts of humanoid bone names; * takes the joints below (the fingers)
+TRUNK = ("hips", "spine", "chest", "upperChest", "UpperLeg")
+HUMAN_CONTACTS = ((LIMBS, TRUNK),)
+DEFAULT_FIT = 0.5  # the quantile of the skin's distance from a contact body's line taken as its radius
+MIN_SKIN = 12  # the vertices a joint must follow most for its contact body to be fitted to them
+REACH = 0.95  # the quantile of a covering contact body's skin along its line taken as its end
+CONTACT_DAMPING = 2.0  # the damping ratio of a contact's push (MuJoCo's solref): at 1 a hand held on a thigh taps it
 DENSITY = 1000.0  # kg/m³
 CONJUGATE = np.array([-1.0, -1.0, -1.0, 1.0])  # times a unit rotation (x, y, z, w): its inverse
 GRAVITY = (0.0, -9.81, 0.0)
@@ -208,6 +228,35 @@ def _part(value, what: str) -> float:
     return float(value)
 
 
+def segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The distance of each point of ``p`` (count × 3) from the segment ``a``–``b``."""
+    along = b - a
+    size = float(along @ along)
+    t = np.zeros(len(p)) if size < 1e-12 else np.clip((p - a) @ along / size, 0.0, 1.0)
+    return np.linalg.norm(p - (a + t[:, None] * along), axis=1)
+
+
+def capsules_apart(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray) -> float:
+    """The distance between the segments ``a0``–``a1`` and ``b0``–``b1`` (each sampled at 17 points, so within a
+    sixteenth of the longer)."""
+    t = np.linspace(0.0, 1.0, 17)[:, None]
+    return float(min(segment_distance(a0 + t * (a1 - a0), b0, b1).min(),
+                     segment_distance(b0 + t * (b1 - b0), a0, a1).min()))
+
+
+def _contacts(value) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] | None:
+    if value is None or value is False:
+        return None
+    if value is True:
+        return HUMAN_CONTACTS
+    if isinstance(value, list) and all(
+            isinstance(pair, list) and len(pair) == 2
+            and all(isinstance(group, list) and group and all(isinstance(s, str) and s for s in group)
+                    for group in pair) for pair in value):
+        return tuple((tuple(a), tuple(b)) for a, b in value)
+    raise ValueError("'contacts' must be true, false or a list of pairs of lists of parts of humanoid bone names")
+
+
 def _positive(value, what: str) -> float:
     if not (isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
         raise ValueError(f"{what} must be a number above 0")
@@ -227,6 +276,8 @@ class BodyValues:
     dent: tuple[tuple[str, float], ...] = tuple(DEFAULT_DENT.items())
     limits: tuple[tuple[str, Box], ...] | None = None  # the humanoid bones' boxes (joint_limits); None: no limits
     bone_gains: tuple[tuple[str, tuple[float, float]], ...] = ()  # parts of humanoid bone names -> [hz, damping ratio]
+    contacts: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] | None = None  # pairs of groups; None: no contacts
+    fit: float = DEFAULT_FIT
 
     @classmethod
     def read(cls, entry: dict) -> BodyValues:
@@ -251,7 +302,9 @@ class BodyValues:
                    None if touch is None else tuple(touch),
                    tuple((k, _positive(dent[k], f"dent.{k}") if k in dent else v) for k, v in DEFAULT_DENT.items()),
                    None if (limits := read_limits(entry.get("limits"))) is None else tuple(limits.items()),
-                   tuple((part, _pair(gain, f"bone_gains.{part}")) for part, gain in bone_gains.items()))
+                   tuple((part, _pair(gain, f"bone_gains.{part}")) for part, gain in bone_gains.items()),
+                   _contacts(entry.get("contacts")),
+                   _part(entry["fit"], "fit") if "fit" in entry else DEFAULT_FIT)
 
 
 class Body:
@@ -301,7 +354,7 @@ class Body:
         self.inertia = self.mass * (length**2 / 12.0 + radius**2 / 4.0)  # about the body's own center
 
         # the inertia each joint carries: its subtree's bodies about the joint, at rest
-        positions, rotations = self._rest_frames()
+        positions, rotations = self.frames()
         self.rest_world = rotations  # each joint's rest rotation in the model's frame
         self.humanoid = dict(table.humanoid)
         self.limits = None if values.limits is None else self.limits_of(dict(values.limits))
@@ -323,6 +376,55 @@ class Body:
         ratio = gains[:, 1]
         self.kp = driven * omega**2
         self.kd = 2.0 * ratio * driven * omega
+        self.contact_radius = radius.copy()  # each joint's contact body: its capsule's radius, fitted to the skin
+        self.contact_tip = tip.copy()  # and its end (the joint's frame)
+        self.contact_pairs: tuple[tuple[int, int], ...] = ()  # the pairs of joints whose bodies push each other out
+        if values.contacts is not None:
+            self._pair_contacts(table, values.contacts, values.fit, positions, rotations)
+
+    def _pair_contacts(self, table: JointTable, contacts, fit: float, positions: np.ndarray,
+                       rotations: np.ndarray) -> None:
+        """Fit the contact bodies of the joints ``contacts`` names and pair those that do not touch at rest."""
+        def group(parts: tuple[str, ...]) -> list[int]:
+            return sorted(joint for bone, joint in table.humanoid.items()
+                          if any(part.rstrip("*") in bone for part in parts))
+
+        covering = {joint for first, second in contacts for part in (*first, *second) if part.endswith("*")
+                    for joint in group((part,))}
+        pairs = {(min(a, b), max(a, b)) for first, second in contacts for a in group(first) for b in group(second)
+                 if a != b and self.parents[a] != b and self.parents[b] != a}
+        named = {joint for first, second in contacts for joint in group(first) + group(second)}
+        for i in sorted({j for pair in pairs for j in pair}):
+            skin = [table.skin[i]] if i < len(table.skin) else []
+            if i in covering:
+                for below in self._below(i, named):
+                    if below < len(table.skin) and len(table.skin[below]):
+                        at = positions[below] + quat_rotate(rotations[below], table.skin[below])
+                        skin.append(quat_rotate(rotations[i] * CONJUGATE, at - positions[i]))
+            points = np.concatenate(skin) if skin else np.zeros((0, 3))
+            if len(points) < MIN_SKIN:
+                continue
+            size = float(np.linalg.norm(self.tip[i]))
+            if i in covering and size > 1e-6:
+                reach = float(np.quantile(points @ (self.tip[i] / size), REACH))
+                self.contact_tip[i] = self.tip[i] / size * max(size, reach)
+            distance = segment_distance(points, np.zeros(3), self.contact_tip[i])
+            self.contact_radius[i] = max(float(np.quantile(distance, fit)), 1e-3)
+        ends = positions + quat_rotate(rotations, self.contact_tip)
+        self.contact_pairs = tuple(
+            (a, b) for a, b in sorted(pairs)
+            if capsules_apart(positions[a], ends[a], positions[b], ends[b])
+            > self.contact_radius[a] + self.contact_radius[b])
+
+    def _below(self, joint: int, named: set[int]) -> list[int]:
+        """The joints below ``joint`` reached through joints not in ``named``."""
+        out, todo = [], [joint]
+        while todo:
+            for child in np.flatnonzero(self.parents == todo.pop()).tolist():
+                if child not in named:
+                    out.append(child)
+                    todo.append(child)
+        return out
 
     def limits_of(self, boxes: dict[str, Box]) -> JointLimits:
         """The limits of ``boxes`` (VRM 1.0 humanoid bone -> box) on the joints the solver turns (not a constrained
@@ -331,18 +433,32 @@ class Body:
         eligible[self.constrained] = False
         return JointLimits.of(self.humanoid, self.rest_world, boxes, eligible)
 
-    def _rest_frames(self) -> tuple[np.ndarray, np.ndarray]:
-        """Positions and rotations of the joints in the model's frame, at rest."""
+    def frames(self, pose: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Positions and rotations of the joints in the model's frame in ``pose`` (size × 4, relative to rest, as
+        ``Solver.pose`` gives it; None: at rest)."""
+        local = self.rest if pose is None else quat_mul(self.rest, pose)
         positions = np.zeros((self.size, 3))
         rotations = np.zeros((self.size, 4))
         for i in range(self.size):  # parents come first
             up = self.parents[i]
             if up < 0:
-                positions[i], rotations[i] = self.offsets[i], self.rest[i]
+                positions[i], rotations[i] = self.offsets[i], local[i]
             else:
                 positions[i] = positions[up] + quat_rotate(rotations[up], self.offsets[i])
-                rotations[i] = quat_mul(rotations[up], self.rest[i])
+                rotations[i] = quat_mul(rotations[up], local[i])
         return positions, rotations
+
+    def deepest_contact(self, positions: np.ndarray, rotations: np.ndarray) -> tuple[float, tuple[int, int] | None]:
+        """How deep (metres) the body of a pair of ``contact_pairs`` is in the other's the most, with the joints in
+        ``positions`` and ``rotations`` (``frames``), and that pair (0 and None: all apart)."""
+        ends = positions + quat_rotate(rotations, self.contact_tip)
+        most, deepest = 0.0, None
+        for a, b in self.contact_pairs:
+            depth = float(self.contact_radius[a] + self.contact_radius[b]) \
+                - capsules_apart(positions[a], ends[a], positions[b], ends[b])
+            if depth > most:
+                most, deepest = depth, (a, b)
+        return most, deepest
 
     def mjcf(self, timestep: float) -> str:
         """The body as an MJCF document, the step ``timestep`` seconds."""
@@ -350,6 +466,7 @@ class Body:
             return " ".join(f"{float(v):.9g}" for v in np.ravel(values))
 
         lines: list[str] = []
+        paired = {j for pair in self.contact_pairs for j in pair}
 
         def write(i: int, indent: str) -> None:
             inertia = max(float(self.inertia[i]), 1e-9)
@@ -360,15 +477,25 @@ class Body:
             if self.jointed[i]:
                 lines.append(f'{indent}  <joint name="j{i}" type="ball" stiffness="{float(self.kp[i]):.9g}" '
                              f'damping="{float(self.kd[i]):.9g}" armature="{float(self.armature[i]):.9g}"/>')
+            if i in paired:  # a contact body: only its pairs below touch (contype and conaffinity 0)
+                size = f"{float(self.contact_radius[i]):.9g}"
+                if float(np.linalg.norm(self.contact_tip[i])) < 1e-4:
+                    lines.append(f'{indent}  <geom name="g{i}" type="sphere" size="{size}" contype="0" conaffinity="0"/>')
+                else:
+                    lines.append(f'{indent}  <geom name="g{i}" type="capsule" fromto="0 0 0 {numbers(self.contact_tip[i])}" '
+                                 f'size="{size}" contype="0" conaffinity="0"/>')
             for child in np.flatnonzero(self.parents == i):
                 write(int(child), indent + "  ")
             lines.append(f"{indent}</body>")
 
         for root in self.roots:
             write(int(root), "    ")
-        return "\n".join(['<mujoco model="articulation">',
+        contact = ["  <contact>", *(f'    <pair geom1="g{a}" geom2="g{b}" condim="1" solref="0.02 {CONTACT_DAMPING:.9g}"/>'
+                                    for a, b in self.contact_pairs),
+                   "  </contact>"] if self.contact_pairs else []
+        return "\n".join(['<mujoco model="articulation">', '  <compiler inertiafromgeom="false"/>',
                           f'  <option timestep="{timestep:.9g}" integrator="implicitfast" gravity="{numbers(GRAVITY)}"/>',
-                          "  <worldbody>", *lines, "  </worldbody>", "</mujoco>"])
+                          "  <worldbody>", *lines, "  </worldbody>", *contact, "</mujoco>"])
 
 
 class Solver:

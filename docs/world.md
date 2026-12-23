@@ -160,6 +160,8 @@ The model is an entry of the resource table's list `models`:
 | `bone_gains` | By a part of a VRM humanoid bone name: the frequency and damping ratio of that bone's spring instead of its kind's (the first part written that the name has). A finger carries little, so at the body's frequency its hand's swing flings it about; `{"Thumb": [12, 1], "Index": [12, 1], "Middle": [12, 1], "Ring": [12, 1], "Little": [12, 1]}` holds the fingers to their hand |
 | `radii` | By kind: the radius (metres) of the capsule from a joint to its children (density 1000 kg/m³) |
 | `gravity` | By kind: the part of gravity (0 to 1) the bodies feel. Not written: 0, and a joint holds its target |
+| `contacts` | `true` (the arms, hands and fingers against the hips, spine, chest and thighs) or a list of pairs of groups, each a list of parts of VRM humanoid bone names: a body of one group is pushed out of a body of the other (below). Not written: no contacts |
+| `fit` | The quantile (0 to 1, 0.5) of the skin's distance from a contact body's line taken as its radius |
 
 The kinds not written take the values above (`radii`, `gains`) and no gravity. The catalog carries `models` (the
 names) and `model_defs` (the rest of each entry, with the one `file` taken), so a page loads the same file. The table is
@@ -235,6 +237,19 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   each step a joint a force or its own swing took out is put back on the edge, without the part of its angular velocity
   that turns it further out, so the pose has no joint outside its box. `"limits": {bone: [[lo, hi], [lo, hi], [lo, hi]]
   or null}` changes the boxes of some bones (null: no limit) and keeps the others' ([`joint_limits.py`](../nonoha_game_engine/joint_limits.py)).
+- Contacts: with `contacts`, a body of one group is pushed out of a body of the other in the same steps as the
+  springs (MuJoCo's contacts, frictionless), so a clip that holds an arm into the trunk (a motion captured from a
+  slimmer person) or a push leaves it near the trunk's surface. A contact body is a capsule along the joint's body,
+  fitted to the model's skin at rest: the vertices that follow the joint most (`JointTable.skin`, through the skin's
+  inverse bind matrices), its radius their `fit` quantile of distance from its line (the kind's radius when fewer than
+  12 follow it). A part ending with `*` (`Hand*`) makes its joint's body also take the skin of the joints below it that
+  no group names, drawn on along its line to the 95th percentile of that skin: the fingers are held out by their hand's
+  body, as light bodies of their own struck the thigh at each touch. A joint and its parent, and two bodies that touch
+  already at rest, are not paired. The masses and springs stay those of `radii`. A contact pushes as a spring of
+  0.02 s, damping ratio 2 (critically damped, a hand a clip holds on a thigh tapped it four times a second); a stiffer
+  contact (MuJoCo's impedance 0.99) halved the ticks inside but doubled the arms' angular acceleration. In steps of
+  1/60 s the contact is soft against a strong drive: an upper arm whose target lies 4.4 cm through the chest stays
+  3 cm in it. Contacts add about 4% to the step.
 - End joints: a joint with no child joint that no vertex of the model follows (the `_end` bones at the ends of a VRM's
   chains: `JointTable.undrawn`, read from the skinned meshes' `JOINTS_n` and `WEIGHTS_n`) has no joint in the solver.
   Its body is fixed to its parent's and its rotation stays the rest (or its constraint's): its turn would not be seen,
