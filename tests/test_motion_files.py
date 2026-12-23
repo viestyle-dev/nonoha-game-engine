@@ -176,7 +176,7 @@ class ClipTableTest(unittest.TestCase):
             table = requests.anim_table(ctx)
             self.assertTrue(close(track(table.get("idle"), "leftLowerArm")[1], BEND))
             self.assertIsNone(table.get("bad"))
-            self.assertIn("'motion': ...} only", table.problem("bad") or "")
+            self.assertIn("'tracks': ...} only", table.problem("bad") or "")
 
             mine = gltf(rig(), {3: [[0, 0, 0, 1], [0, 0, 0, 1]]}, times=(0.0, 3.0))  # one animation, any name
             (data / "motions" / "mine.gltf").write_text(json.dumps(mine), encoding="utf-8")
@@ -185,6 +185,78 @@ class ClipTableTest(unittest.TestCase):
     def test_a_motion_file_outside_the_data_folder_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(ClipError, "'..'"):
             motion_clip(Path(folder), {"file": "../x.glb"})
+
+
+HALF_BEND = [math.sin(math.radians(22.5)), 0.0, 0.0, math.cos(math.radians(22.5))]  # 45° about X
+
+
+class MotionShapeTest(unittest.TestCase):
+    """``from``, ``to``, ``front`` and ``loop`` of a motion, and the ``tracks`` beside it."""
+
+    def clip(self, motion: dict, turns: dict, times=(0.0, 1.0, 2.0), tracks=None):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            (data / "take.gltf").write_text(json.dumps(gltf(rig(), turns, times)), encoding="utf-8")
+            return motion_clip(data, {"file": "take.gltf", "joints": JOINTS, **motion}, tracks)
+
+    def test_from_and_to_take_a_part_of_the_animation_from_0(self) -> None:
+        clip = self.clip({"from": 0.5, "to": 1.5}, {3: [[0, 0, 0, 1], BEND, [0, 0, 0, 1]]})
+        self.assertEqual(clip.duration, 1.0)
+        elbow = next(t for t in clip.tracks if t.joint == "leftLowerArm")
+        self.assertEqual(elbow.times.tolist(), [0.0, 0.5, 1.0])
+        self.assertTrue(close(elbow.values[0], HALF_BEND))
+        self.assertTrue(close(elbow.values[1], BEND))
+        self.assertTrue(close(elbow.values[2], HALF_BEND))
+
+    def test_a_part_past_the_animation_or_a_wrong_value_is_refused(self) -> None:
+        turns = {3: [[0, 0, 0, 1], BEND, [0, 0, 0, 1]]}
+        for motion, words in (({"from": 1.5, "to": 3.0}, "a part of"), ({"from": 1.0, "to": 1.0}, "a part of"),
+                              ({"loop": -1}, "seconds of 0 or more"), ({"loop": 3.0}, "within the clip"),
+                              ({"front": "yes"}, "true or false"), ({"to": True}, "seconds of 0 or more")):
+            with self.subTest(motion=motion), self.assertRaisesRegex(ClipError, words):
+                self.clip(motion, turns)
+
+    def test_front_turns_the_hips_about_the_vertical_to_face_plus_z(self) -> None:
+        clip = self.clip({"front": True}, {0: [about_y(60), about_y(70), about_y(50)],
+                                            3: [[0, 0, 0, 1], BEND, [0, 0, 0, 1]]})
+        hips = track(clip, "hips")
+        self.assertTrue(close(hips[0], about_y(0)))
+        self.assertTrue(close(hips[1], about_y(10)))
+        self.assertTrue(close(hips[2], about_y(-10)))
+        self.assertTrue(close(track(clip, "leftLowerArm")[1], BEND))  # the bones below keep their turns
+
+    def test_loop_bends_the_end_onto_the_first_turn(self) -> None:
+        clip = self.clip({"loop": 1.0}, {3: [[0, 0, 0, 1], HALF_BEND, BEND]})
+        elbow = track(clip, "leftLowerArm")
+        self.assertTrue(close(elbow[0], [0, 0, 0, 1]))
+        self.assertTrue(close(elbow[1], HALF_BEND))  # where the bend begins, the take's own turn
+        self.assertTrue(close(elbow[2], [0, 0, 0, 1]))  # the end is the start
+
+    def test_tracks_fill_the_joints_the_file_does_not_turn_and_may_run_past_its_end(self) -> None:
+        curl = {"joint": "leftIndexProximal", "interp": "nlerp", "times": [0.0, 5.0],
+                "values": [HALF_BEND, BEND]}
+        straight = {"joint": "leftLowerArm", "interp": "nlerp", "times": [0.0], "values": [[0, 0, 0, 1]]}
+        clip = self.clip({}, {3: [[0, 0, 0, 1], BEND, [0, 0, 0, 1]]}, tracks=[curl, straight])
+        self.assertEqual(clip.duration, 2.0)
+        self.assertTrue(close(track(clip, "leftIndexProximal")[1], BEND))
+        self.assertTrue(close(track(clip, "leftLowerArm")[1], BEND))  # the file's own, not the doc's
+        with self.assertRaisesRegex(ClipError, "joint tracks"):
+            self.clip({}, {3: [[0, 0, 0, 1], BEND, [0, 0, 0, 1]]},
+                      tracks=[{"path": "", "type": "T", "field": "x", "interp": "linear", "times": [0.0],
+                               "values": [[1.0]]}])
+
+    def test_a_clip_doc_with_tracks_beside_its_motion_is_read_by_the_clip_table(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            (data / "anims").mkdir()
+            (data / "take.gltf").write_text(json.dumps(gltf(rig(), {3: [[0, 0, 0, 1], BEND]})), encoding="utf-8")
+            hand = {"joint": "leftIndexProximal", "interp": "nlerp", "times": [0.0], "values": [HALF_BEND]}
+            doc = {"format": 1, "motion": {"file": "take.gltf", "joints": JOINTS, "loop": 0.5}, "tracks": [hand]}
+            (data / "anims" / "idle.anim.json").write_text(json.dumps(doc), encoding="utf-8")
+            clip = requests.anim_table(Context(data_dir=data)).get("idle")
+            self.assertIsNotNone(clip)
+            self.assertTrue(close(track(clip, "leftIndexProximal")[0], HALF_BEND))
+            self.assertTrue(close(track(clip, "leftLowerArm")[-1], [0, 0, 0, 1]))
 
 
 class GlbTest(unittest.TestCase):

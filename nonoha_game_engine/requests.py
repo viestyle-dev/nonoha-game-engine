@@ -680,9 +680,10 @@ def _clip_maker(ctx: Context) -> Callable[[str, dict], Any]:
         if isinstance(doc, dict) and "motion" in doc:
             # here: motion_files -> articulation, read only when a clip names a motion file
             from . import motion_files
-            if doc.get("format") != anim.FORMAT or set(doc) != {"format", "motion"}:
-                raise anim.ClipError(f"a clip of a motion file is {{'format': {anim.FORMAT}, 'motion': ...}} only")
-            return motion_files.motion_clip(ctx.data_dir, doc["motion"])
+            if doc.get("format") != anim.FORMAT or not set(doc) <= {"format", "motion", "tracks"}:
+                raise anim.ClipError(
+                    f"a clip of a motion file is {{'format': {anim.FORMAT}, 'motion': ..., 'tracks': ...}} only")
+            return motion_files.motion_clip(ctx.data_dir, doc["motion"], doc.get("tracks"))
         return anim.read_clip(doc)
     return make
 

@@ -18,6 +18,7 @@ A clip is the file ``anims/<name>.anim.json`` of the data folder, read through t
   written in the clip, not chosen by the type's name. ``times``: seconds, rising, from 0 to ``duration``. ``values``: one
   row per time, every row as long as the field holds numbers (``world.types[type].form``), finite.
 - ``read_clip(doc)``: the ``Clip`` of a doc; ``ClipError`` when its form is wrong (another format too).
+- ``read_tracks(tracks, duration)``: the tracks of a doc's list, checked the same way.
 - ``fit(clip, world)``: ``ClipError`` when a track names a type the world does not have, a field the type does not have,
   or a field whose numbers are not as many as a row (or an integer field under ``linear``/``nlerp``).
 - ``sample(track, t)``: the values of a track at the times ``t`` (seconds of the clip, an array of n): (n, k) float32.
@@ -47,8 +48,10 @@ warning (per clip, per clip and track) in the node's life.
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
+from typing import TypeGuard
 
 import numpy as np
 
@@ -80,7 +83,7 @@ class Clip:
     tracks: tuple[Track, ...]
 
 
-def _number(v) -> bool:
+def _number(v) -> TypeGuard[int | float]:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
@@ -93,10 +96,14 @@ def read_clip(doc) -> Clip:
     duration = doc.get("duration")
     if not _number(duration) or duration <= 0:
         raise ClipError(f"'duration' is seconds above 0, got {duration!r}")
-    tracks = doc.get("tracks")
+    return Clip(float(duration), read_tracks(doc.get("tracks"), float(duration)))
+
+
+def read_tracks(tracks, duration: float = math.inf) -> tuple[Track, ...]:
+    """The tracks of a clip doc's list ``tracks``, their times from 0 up to ``duration``; ``ClipError`` otherwise."""
     if not isinstance(tracks, list) or not tracks:
         raise ClipError("'tracks' is a list of one track or more")
-    return Clip(float(duration), tuple(_track(t, i, float(duration)) for i, t in enumerate(tracks)))
+    return tuple(_track(t, i, duration) for i, t in enumerate(tracks))
 
 
 def _track(t, i: int, duration: float) -> Track:
@@ -128,8 +135,9 @@ def _rows(t: dict, where: str, duration: float) -> tuple[np.ndarray, np.ndarray]
     times, values = t.get("times"), t.get("values")
     if not isinstance(times, list) or not times or not all(_number(x) for x in times):
         raise ClipError(f"{where}: 'times' is a list of seconds")
-    if any(b <= a for a, b in zip(times, times[1:])) or times[0] < 0 or times[-1] > duration:
-        raise ClipError(f"{where}: 'times' rise, from 0 to the duration {duration}")
+    if any(b <= a for a, b in itertools.pairwise(times)) or times[0] < 0 or times[-1] > duration:
+        upto = "" if math.isinf(duration) else f" to the duration {duration}"
+        raise ClipError(f"{where}: 'times' rise from 0{upto}")
     if not isinstance(values, list) or len(values) != len(times):
         raise ClipError(f"{where}: 'values' has a row for each time ({len(times)})")
     if not all(isinstance(r, list) and r and all(_number(x) for x in r) for r in values):

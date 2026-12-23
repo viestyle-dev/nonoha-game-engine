@@ -26,6 +26,19 @@ frame of the joint at rest, the form ``anim`` reads, so the clip plays on any mo
 - Only rotations are read: the nodes' translations (root motion, the hips' height) and scales are not. Samplers
   ``LINEAR`` and ``STEP`` are sampled as written; a ``CUBICSPLINE`` one by its values, without its tangents.
 - The clip's times are every key of the rotations of the bones and the nodes above them, from the first (made 0).
+
+A motion may also say how its clip is made of the file's animation, in this order:
+
+- ``from``, ``to``: the part played, in seconds of the animation (from its first key); the turns at the ends are
+  sampled, so a part of a long take (a motion capture) is a clip of its own.
+- ``front``: ``true`` turns the clip about the vertical (Y) so the hips face +Z on the mean of their keys (a take
+  whose actor faced elsewhere).
+- ``loop``: seconds at the end over which each joint is bent onto its first turn (eased), so the clip ends where it
+  starts and loops without a jump.
+
+A clip doc that names a motion may hold ``tracks`` too: joint tracks (the form of ``anim``) of the joints the motion
+file does not turn, such as the fingers of a file without them. A joint the file turns keeps the file's track, so a
+user's file that has fingers plays its own. Their keys may run past the motion's end, where they are not reached.
 """
 
 from __future__ import annotations
@@ -36,7 +49,7 @@ from pathlib import Path
 import numpy as np
 
 from . import datafiles
-from .anim import Clip, ClipError, Track
+from .anim import Clip, ClipError, Track, read_tracks, sample
 from .articulation import CONJUGATE, quat_mul, quat_rotate, unit_rotations
 from .bvh import gltf_of_bvh
 from .skeleton import accessor, humanoid_nodes, read_buffers, read_chunks
@@ -48,15 +61,44 @@ HALF_TURN_Y = np.array([0.0, 1.0, 0.0, 0.0])
 IDENTITY = np.array([0.0, 0.0, 0.0, 1.0])
 
 
-def motion_clip(data_dir: Path | None, motion) -> Clip:
-    """The clip of the ``motion`` of a clip doc (see above); ``ClipError`` with what is wrong otherwise."""
+def motion_clip(data_dir: Path | None, motion, tracks=None) -> Clip:
+    """The clip of the ``motion`` of a clip doc and its ``tracks`` (see above); ``ClipError`` with what is wrong
+    otherwise."""
     if data_dir is None:
         raise ClipError("a motion file is read from the data folder, and there is none")
     if not isinstance(motion, dict):
         raise ClipError("'motion' is a JSON object with 'file'")
-    unknown = set(motion) - {"file", "animation", "joints"}
+    unknown = set(motion) - {"file", "animation", "joints", "from", "to", "front", "loop"}
     if unknown:
         raise ClipError(f"'motion' has no {sorted(unknown)}")
+    start, stop, loop = (_seconds(motion, key) for key in ("from", "to", "loop"))
+    front = motion.get("front", False)
+    if not isinstance(front, bool):
+        raise ClipError(f"'front' is true or false, got {front!r}")
+    fill = () if tracks is None else read_tracks(tracks)
+    if any(not t.joint for t in fill):
+        raise ClipError("the 'tracks' beside a motion are joint tracks")
+    clip = _read_motion(data_dir, motion)
+    if start is not None or stop is not None:
+        clip = part_of(clip, start or 0.0, clip.duration if stop is None else stop)
+    if front:
+        clip = facing_front(clip)
+    if loop is not None:
+        clip = closed_loop(clip, loop)
+    turned = {t.joint for t in clip.tracks}
+    return Clip(clip.duration, clip.tracks + tuple(t for t in fill if t.joint not in turned))
+
+
+def _seconds(motion: dict, key: str) -> float | None:
+    value = motion.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ClipError(f"{key!r} is seconds of 0 or more, got {value!r}")
+    return float(value)
+
+
+def _read_motion(data_dir: Path, motion: dict) -> Clip:
     path = _pick(data_dir, motion.get("file"))
     animation = motion.get("animation")
     if animation is not None and not isinstance(animation, str):
@@ -157,11 +199,61 @@ def clip_of_gltf(doc: dict, buffers: list[bytes], animation: str | None = None,
     for name, node in bones.items():
         above = next((n for n in chain(node)[-2::-1] if n in node_bone), None)
         q = delta(node) if above is None else quat_mul(delta(above) * CONJUGATE, delta(node))
-        q = unit_rotations(q)
-        flip = np.einsum("ij,ij->i", q[1:], q[:-1]) < 0.0  # keep each key on the side of the one before (nlerp)
-        sign = np.cumprod(np.concatenate([[1.0], np.where(flip, -1.0, 1.0)]))
-        tracks.append(Track("", "", "", "nlerp", times.astype(np.float64), q * sign[:, None], name))
+        tracks.append(Track("", "", "", "nlerp", times.astype(np.float64), _one_side(q), name))
     return Clip(duration, tuple(tracks))
+
+
+def part_of(clip: Clip, start: float, stop: float) -> Clip:
+    """The part of ``clip`` from ``start`` to ``stop`` seconds, its times from 0: each track's keys between and its
+    turns at the two ends."""
+    if not 0.0 <= start < stop <= clip.duration:
+        raise ClipError(f"'from' and 'to' are a part of the animation's {clip.duration:.3f} s, got {start} to {stop}")
+    tracks = []
+    for track in clip.tracks:
+        inner = track.times[(track.times > start) & (track.times < stop)]
+        times = np.concatenate([[start], inner, [stop]])
+        values = _one_side(sample(track, times).astype(np.float64))
+        tracks.append(Track("", "", "", "nlerp", times - start, values, track.joint))
+    return Clip(stop - start, tuple(tracks))
+
+
+def facing_front(clip: Clip) -> Clip:
+    """``clip`` turned about Y so the hips face +Z on the mean of their keys."""
+    hips = next((track for track in clip.tracks if track.joint == "hips"), None)
+    if hips is None:
+        raise ClipError("'front' turns the hips, and the clip has none")
+    forward = quat_rotate(hips.values, np.array([0.0, 0.0, 1.0])).mean(axis=0)
+    half = -0.5 * math.atan2(forward[0], forward[2])
+    yaw = np.array([0.0, math.sin(half), 0.0, math.cos(half)])
+    turned = Track("", "", "", "nlerp", hips.times, _one_side(quat_mul(yaw, hips.values)), "hips")
+    return Clip(clip.duration, tuple(turned if track is hips else track for track in clip.tracks))
+
+
+def closed_loop(clip: Clip, seconds: float) -> Clip:
+    """``clip`` whose last ``seconds`` are bent onto its first turns: each joint is turned by an eased, growing part of
+    the turn from its last key to its first, so the clip ends where it starts."""
+    if not 0.0 < seconds <= clip.duration:
+        raise ClipError(f"'loop' is seconds within the clip's {clip.duration:.3f} s, got {seconds}")
+    tracks = []
+    for track in clip.tracks:
+        u = np.clip((track.times - (clip.duration - seconds)) / seconds, 0.0, 1.0)
+        ease = u * u * (3.0 - 2.0 * u)
+        gap = unit_rotations(quat_mul(track.values[0], track.values[-1] * CONJUGATE))
+        gap = gap if gap[3] >= 0.0 else -gap  # the short way round
+        half = np.arccos(np.clip(gap[3], -1.0, 1.0))
+        axis = gap[:3] / max(math.sin(half), 1e-12)
+        part = np.concatenate([axis * np.sin(ease * half)[:, None], np.cos(ease * half)[:, None]], axis=1)
+        values = _one_side(quat_mul(part, track.values))
+        tracks.append(Track("", "", "", "nlerp", track.times, values, track.joint))
+    return Clip(clip.duration, tuple(tracks))
+
+
+def _one_side(q: np.ndarray) -> np.ndarray:
+    """Unit rotations ``q`` (n, 4), each on the side of the one before, so nlerp between them takes the short way."""
+    q = unit_rotations(q)
+    flip = np.einsum("ij,ij->i", q[1:], q[:-1]) < 0.0
+    sign = np.cumprod(np.concatenate([[1.0], np.where(flip, -1.0, 1.0)]))
+    return q * sign[:, None]
 
 
 def _bones(doc: dict, joints: dict[str, str] | None) -> dict[str, int]:

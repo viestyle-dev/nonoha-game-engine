@@ -190,7 +190,9 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   "joints": ...}}`, see [`motion_files.py`](../nonoha_game_engine/motion_files.py)): an animation of a glTF, glb or VRM
   animation (`.vrma`), or a BVH motion capture (`.bvh`, read as a glTF by [`bvh.py`](../nonoha_game_engine/bvh.py)),
   whose rest is a T-pose. Each humanoid bone's turn from its rest becomes a joint track; a `.vrma` names its bones,
-  another file is given a joint map. `file` may list a file a user puts before the shipped one.
+  another file is given a joint map. `file` may list a file a user puts before the shipped one. `from` and `to` play a
+  part of a long take, `front` turns it so the hips face +Z, and `loop` bends its end onto its start; joint `tracks`
+  beside the motion fill the joints the file does not turn (the fingers of a capture without them).
 - Constraints: a model's joints with a VRM node constraint (`VRMC_node_constraint` 1.0: `roll`, `aim`, `rotation`; a
   twist bone, a sleeve or a shoulder that follows the arm) are given their rotation by it, from the solved pose, in the
   `JointPose` the node writes; their targets are not read. A constrained joint's body is driven toward that rotation,
