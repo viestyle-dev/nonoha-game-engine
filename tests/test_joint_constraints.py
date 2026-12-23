@@ -90,8 +90,11 @@ def solve(table, turns: dict[int, list[float]]) -> np.ndarray:
 
 
 def degrees_between(a, b) -> float:
-    dot = abs(float(np.dot(unit_rotations(np.array(a)), unit_rotations(np.array(b)))))
-    return math.degrees(2.0 * math.acos(min(1.0, dot)))
+    """The angle of the turn from ``a`` to ``b``, in degrees, read from the axis part of that turn with atan2. The acos
+    of the two rotations' dot loses half the digits near 0: one rounding of the dot reads as about 1e-6 degrees."""
+    turn = quat_mul(unit_rotations(np.array(a, dtype=float)) * np.array([-1.0, -1.0, -1.0, 1.0]),
+                    unit_rotations(np.array(b, dtype=float)))
+    return math.degrees(2.0 * math.atan2(float(np.linalg.norm(turn[:3])), abs(float(turn[3]))))
 
 
 # -- reading --
