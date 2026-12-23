@@ -76,10 +76,10 @@ class JointTable:
 
 def read_gltf(path: Path) -> dict:
     """The JSON of a glTF file: the whole ``.gltf``, or the JSON chunk of a glb (``.glb``, ``.vrm``)."""
-    return _read_chunks(Path(path))[0]
+    return read_chunks(Path(path))[0]
 
 
-def _read_chunks(path: Path) -> tuple[dict, bytes | None]:
+def read_chunks(path: Path) -> tuple[dict, bytes | None]:
     """The JSON of a glTF file and a glb's binary chunk (None for a ``.gltf``)."""
     data = path.read_bytes()
     if data[:4] != GLB_MAGIC:
@@ -115,17 +115,17 @@ def read_buffers(path: Path, doc: dict, binary: bytes | None) -> list[bytes]:
     return out
 
 
-def _accessor(doc: dict, buffers: list[bytes], index: int) -> np.ndarray:
+def accessor(doc: dict, buffers: list[bytes], index: int) -> np.ndarray:
     """The values of accessor ``index`` (count × components); zeros for one with no buffer view (sparse is not read)."""
-    accessor = doc["accessors"][index]
-    dtype = np.dtype(COMPONENTS[accessor["componentType"]])
-    size = TYPE_SIZES[accessor["type"]]
-    if "bufferView" not in accessor:
-        return np.zeros((accessor["count"], size), dtype=dtype)
-    view = doc["bufferViews"][accessor["bufferView"]]
+    spec = doc["accessors"][index]
+    dtype = np.dtype(COMPONENTS[spec["componentType"]])
+    size = TYPE_SIZES[spec["type"]]
+    if "bufferView" not in spec:
+        return np.zeros((spec["count"], size), dtype=dtype)
+    view = doc["bufferViews"][spec["bufferView"]]
     stride = view.get("byteStride") or dtype.itemsize * size
-    return np.ndarray((accessor["count"], size), dtype=dtype, buffer=buffers[view["buffer"]],
-                      offset=view.get("byteOffset", 0) + accessor.get("byteOffset", 0),
+    return np.ndarray((spec["count"], size), dtype=dtype, buffer=buffers[view["buffer"]],
+                      offset=view.get("byteOffset", 0) + spec.get("byteOffset", 0),
                       strides=(stride, dtype.itemsize))
 
 
@@ -141,8 +141,8 @@ def weighted_nodes(doc: dict, buffers: list[bytes]) -> set[int] | None:
             n = 0
             while f"JOINTS_{n}" in attributes and f"WEIGHTS_{n}" in attributes:
                 out = set() if out is None else out
-                used = np.unique(_accessor(doc, buffers, attributes[f"JOINTS_{n}"])[
-                    _accessor(doc, buffers, attributes[f"WEIGHTS_{n}"]) > 0])
+                used = np.unique(accessor(doc, buffers, attributes[f"JOINTS_{n}"])[
+                    accessor(doc, buffers, attributes[f"WEIGHTS_{n}"]) > 0])
                 out.update(int(joints[i]) for i in used.tolist() if i < len(joints))
                 n += 1
     return out
@@ -170,7 +170,7 @@ def faces_back(doc: dict) -> bool:
     return "VRM" in extensions and "VRMC_vrm" not in extensions
 
 
-def _humanoid_nodes(doc: dict) -> dict[str, int]:
+def humanoid_nodes(doc: dict) -> dict[str, int]:
     extensions = doc.get("extensions", {})
     if "VRMC_vrm" in extensions:
         return {name: int(bone["node"]) for name, bone in extensions["VRMC_vrm"]["humanoid"]["humanBones"].items()}
@@ -288,7 +288,7 @@ def joint_table(doc: dict, spring_names: tuple[str, ...] = (), weighted: set[int
         parents=tuple(parents),
         offsets=tuple(found[n][1][0] for n in ordered),
         rotations=tuple(found[n][1][1] for n in ordered),
-        humanoid={name: index_of[node] for name, node in _humanoid_nodes(doc).items() if node in index_of},
+        humanoid={name: index_of[node] for name, node in humanoid_nodes(doc).items() if node in index_of},
         springs=springs,
         constraints=_constraints(nodes, index_of, parents),
         undrawn=() if weighted is None else tuple(i for i, node in enumerate(ordered) if node not in weighted),
@@ -296,7 +296,7 @@ def joint_table(doc: dict, spring_names: tuple[str, ...] = (), weighted: set[int
 
 
 def read_joint_table(path: Path, spring_names: tuple[str, ...] = ()) -> JointTable:
-    doc, binary = _read_chunks(Path(path))
+    doc, binary = read_chunks(Path(path))
     return joint_table(doc, spring_names, weighted_nodes(doc, read_buffers(Path(path), doc, binary)))
 
 

@@ -674,8 +674,17 @@ def _make_prefab(name: str, doc: dict) -> dict:
     return doc
 
 
-def _make_clip(name: str, doc: dict):
-    return anim.read_clip(doc)
+def _clip_maker(ctx: Context) -> Callable[[str, dict], Any]:
+    """What ``ctx.anims`` makes of a clip doc: its tracks, or the clip of the motion file it names (``motion_files``)."""
+    def make(name: str, doc: dict):
+        if isinstance(doc, dict) and "motion" in doc:
+            # here: motion_files -> articulation, read only when a clip names a motion file
+            from . import motion_files
+            if doc.get("format") != anim.FORMAT or set(doc) != {"format", "motion"}:
+                raise anim.ClipError(f"a clip of a motion file is {{'format': {anim.FORMAT}, 'motion': ...}} only")
+            return motion_files.motion_clip(ctx.data_dir, doc["motion"])
+        return anim.read_clip(doc)
+    return make
 
 
 def prefab_table(ctx: Context) -> NamedFiles:
@@ -688,7 +697,7 @@ def prefab_table(ctx: Context) -> NamedFiles:
 def anim_table(ctx: Context) -> NamedFiles:
     """``ctx.anims``, made (empty) the first time it is asked for in a world."""
     if ctx.anims is None:
-        ctx.anims = NamedFiles(ctx, "anim", ANIM_FOLDER, ANIM_SUFFIXES[0], _make_clip)
+        ctx.anims = NamedFiles(ctx, "anim", ANIM_FOLDER, ANIM_SUFFIXES[0], _clip_maker(ctx))
     return ctx.anims
 
 

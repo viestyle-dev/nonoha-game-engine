@@ -1,0 +1,261 @@
+"""Clips made from motion files: an animation of a glTF (``.gltf``, ``.glb``, ``.vrm``) or a VRM animation (``.vrma``),
+turned into the joint tracks of ``anim`` (the VRM animation form).
+
+A clip file (``anims/<name>.anim.json``) may name a motion file instead of holding tracks::
+
+    {"format": 1, "motion": {"file": ["motions/mine.vrma", "motions/pack.glb"], "animation": "Idle_Loop",
+                             "joints": "motions/pack.joints.json"}}
+
+- ``file``: a path in the data folder, or a list of paths of which the first that is there is taken (else the last: a
+  file a user may put, then the one shipped; the rule of the resource table's ``models``).
+- ``animation``: the name of the animation to take from a file that has several. A file with one animation (a
+  ``.vrma`` has one) plays it, whatever the name, so a user's file put first in ``file`` replaces the shipped one.
+- ``joints``: which node is which VRM humanoid bone (``{"hips": "pelvis", "leftUpperArm": "upperarm_l", ...}``), or
+  the path of a JSON file in the data folder that holds that object, for a file with no humanoid of its own. A
+  ``.vrma`` (``VRMC_vrm_animation``) and a VRM carry theirs, which is taken before ``joints``.
+
+``clip_of_gltf(doc, buffers, animation, joints)`` makes the clip: for each humanoid bone, the turn of its node from
+its rest rotation in the file's frame, Gd(t) = G(t) G_rest⁻¹ (G: the node's rotation in the file's frame), taken
+relative to the nearest bone above it that is in the clip: Gd(above)⁻¹ Gd(bone). That is a rotation in the model's
+frame of the joint at rest, the form ``anim`` reads, so the clip plays on any model whose rest is a T-pose (a VRM).
+
+- The file's rest pose is a T-pose (the rule of a VRM animation): the upper arms lie within ``T_POSE_DEG`` of the
+  model's left and right, else ``ClipError``. A file whose model faces -Z (its left bones at -X) is turned half round
+  about Y, so the clip faces +Z with its left at +X.
+- Only rotations are read: the nodes' translations (root motion, the hips' height) and scales are not. Samplers
+  ``LINEAR`` and ``STEP`` are sampled as written; a ``CUBICSPLINE`` one by its values, without its tangents.
+- The clip's times are every key of the rotations of the bones and the nodes above them, from the first (made 0).
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+
+from . import datafiles
+from .anim import Clip, ClipError, Track
+from .articulation import CONJUGATE, quat_mul, quat_rotate, unit_rotations
+from .skeleton import accessor, humanoid_nodes, read_buffers, read_chunks
+
+MOTION_SUFFIXES = (".glb", ".gltf", ".vrma", ".vrm")
+JOINT_MAP_SUFFIXES = (".json",)
+T_POSE_DEG = 25.0  # how far the rest of an upper arm may lie from the T-pose's
+HALF_TURN_Y = np.array([0.0, 1.0, 0.0, 0.0])
+IDENTITY = np.array([0.0, 0.0, 0.0, 1.0])
+
+
+def motion_clip(data_dir: Path | None, motion) -> Clip:
+    """The clip of the ``motion`` of a clip doc (see above); ``ClipError`` with what is wrong otherwise."""
+    if data_dir is None:
+        raise ClipError("a motion file is read from the data folder, and there is none")
+    if not isinstance(motion, dict):
+        raise ClipError("'motion' is a JSON object with 'file'")
+    unknown = set(motion) - {"file", "animation", "joints"}
+    if unknown:
+        raise ClipError(f"'motion' has no {sorted(unknown)}")
+    path = _pick(data_dir, motion.get("file"))
+    animation = motion.get("animation")
+    if animation is not None and not isinstance(animation, str):
+        raise ClipError("'animation' is the name of an animation of the file")
+    joints = _joint_map(data_dir, motion.get("joints"))
+    try:
+        doc, binary = read_chunks(datafiles.resolve(data_dir, path, MOTION_SUFFIXES))
+        buffers = read_buffers(datafiles.resolve(data_dir, path, MOTION_SUFFIXES), doc, binary)
+    except (OSError, ValueError) as e:
+        raise ClipError(f"cannot read the motion file {path!r}: {e.__class__.__name__}") from e
+    try:
+        return clip_of_gltf(doc, buffers, animation, joints)
+    except ClipError as e:
+        raise ClipError(f"{path!r}: {e}") from e
+
+
+def _pick(data_dir: Path, file) -> str:
+    """The path of ``file`` taken (the first that is there, else the last); ``ClipError`` for a wrong form."""
+    paths = [file] if isinstance(file, str) else file
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        raise ClipError("'file' is a path in the data folder, or a list of them")
+    for p in paths:
+        try:
+            if datafiles.resolve(data_dir, p, MOTION_SUFFIXES).is_file():
+                return p
+        except ValueError as e:
+            raise ClipError(f"'file' {p!r}: {e}") from e
+    return paths[-1]
+
+
+def _joint_map(data_dir: Path, joints) -> dict[str, str] | None:
+    if joints is None:
+        return None
+    if isinstance(joints, str):
+        try:
+            joints = datafiles.read_json(datafiles.resolve(data_dir, joints, JOINT_MAP_SUFFIXES))
+        except (OSError, ValueError) as e:
+            raise ClipError(f"cannot read the joint map {joints!r}: {e.__class__.__name__}") from e
+    if not isinstance(joints, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in joints.items()):
+        raise ClipError("'joints' is an object of VRM humanoid bone -> node name, or the path of a file of one")
+    return joints
+
+
+def clip_of_gltf(doc: dict, buffers: list[bytes], animation: str | None = None,
+                 joints: dict[str, str] | None = None) -> Clip:
+    """The clip of one animation of a glTF ``doc`` (see above)."""
+    nodes = doc.get("nodes", [])
+    bones = _bones(doc, joints)
+    chosen = _animation(doc, animation)
+    parent = {c: i for i, node in enumerate(nodes) for c in node.get("children", [])}
+    rest_local = unit_rotations(np.array([node.get("rotation", IDENTITY) for node in nodes], dtype=np.float64))
+    rest_world, rest_at = _rest(nodes, parent, rest_local)
+
+    turn = _turn(rest_at, bones)
+    _check_t_pose(rest_at, bones, turn)
+
+    def chain(i: int) -> list[int]:
+        up = [i]
+        while up[-1] in parent:
+            up.append(parent[up[-1]])
+        return up[::-1]
+
+    used = sorted({n for node in bones.values() for n in chain(node)})
+    channels = {}
+    for channel in chosen.get("channels", []):
+        target = channel.get("target", {})
+        if target.get("path") == "rotation" and target.get("node") in used:
+            channels[target["node"]] = chosen["samplers"][channel["sampler"]]
+    if not channels:
+        raise ClipError("the animation turns none of the humanoid bones")
+    keys = {n: _keys(doc, buffers, sampler) for n, sampler in channels.items()}
+    times = np.unique(np.concatenate([t for t, _, _ in keys.values()]))
+    times = times - times[0]
+    duration = float(times[-1])
+    if duration <= 0.0:
+        raise ClipError("the animation has one time only")
+
+    local = {n: np.broadcast_to(rest_local[n], (len(times), 4)) for n in used}
+    first = min(float(t[0]) for t, _, _ in keys.values())
+    for n, (t, values, interp) in keys.items():
+        local[n] = _sample(t - first, values, interp, times)
+    world: dict[int, np.ndarray] = {}
+    for n in sorted(used, key=lambda k: len(chain(k))):  # a parent before its children
+        world[n] = local[n] if n not in parent else quat_mul(world[parent[n]], local[n])
+
+    def delta(node: int) -> np.ndarray:  # the node's turn from rest, in the clip's frame
+        d = quat_mul(world[node], rest_world[node] * CONJUGATE)
+        return quat_mul(quat_mul(turn, d), turn * CONJUGATE)
+
+    node_bone = {node: name for name, node in bones.items()}
+    tracks = []
+    for name, node in bones.items():
+        above = next((n for n in chain(node)[-2::-1] if n in node_bone), None)
+        q = delta(node) if above is None else quat_mul(delta(above) * CONJUGATE, delta(node))
+        q = unit_rotations(q)
+        flip = np.einsum("ij,ij->i", q[1:], q[:-1]) < 0.0  # keep each key on the side of the one before (nlerp)
+        sign = np.cumprod(np.concatenate([[1.0], np.where(flip, -1.0, 1.0)]))
+        tracks.append(Track("", "", "", "nlerp", times.astype(np.float64), q * sign[:, None], name))
+    return Clip(duration, tuple(tracks))
+
+
+def _bones(doc: dict, joints: dict[str, str] | None) -> dict[str, int]:
+    """VRM humanoid bone -> node of ``doc``."""
+    extension = doc.get("extensions", {}).get("VRMC_vrm_animation")
+    if extension is not None:
+        bones = extension.get("humanoid", {}).get("humanBones", {})
+        return {name: int(bone["node"]) for name, bone in bones.items()}
+    own = humanoid_nodes(doc)
+    if own:
+        return own
+    if joints is not None:
+        index = {}
+        for i, node in enumerate(doc.get("nodes", [])):
+            index.setdefault(node.get("name"), i)
+        missing = sorted(v for v in joints.values() if v not in index)
+        if missing:
+            raise ClipError(f"the joint map names nodes the file does not have: {missing[:5]}")
+        return {bone: index[node] for bone, node in joints.items()}
+    raise ClipError("the file has no humanoid (VRMC_vrm_animation or a VRM): give 'joints'")
+
+
+def _animation(doc: dict, name: str | None) -> dict:
+    animations = doc.get("animations", [])
+    if len(animations) == 1:
+        return animations[0]
+    if name is None:
+        raise ClipError(f"the file has {len(animations)} animations: name one with 'animation'")
+    for a in animations:
+        if a.get("name") == name:
+            return a
+    names = [a.get("name") for a in animations]
+    raise ClipError(f"no animation {name!r} (the file has {names[:8]}{' ...' if len(names) > 8 else ''})")
+
+
+def _rest(nodes: list, parent: dict[int, int], rest_local: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each node's rest rotation and position in the file's frame (scales are not read)."""
+    rotation = np.tile(IDENTITY, (len(nodes), 1))
+    position = np.zeros((len(nodes), 3))
+    done: set[int] = set()
+
+    def visit(i: int):
+        if i in done:
+            return
+        t = np.array(nodes[i].get("translation", (0.0, 0.0, 0.0)), dtype=np.float64)
+        if i in parent:
+            visit(parent[i])
+            p = parent[i]
+            rotation[i] = quat_mul(rotation[p], rest_local[i])
+            position[i] = position[p] + quat_rotate(rotation[p], t)
+        else:
+            rotation[i], position[i] = rest_local[i], t
+        done.add(i)
+
+    for i in range(len(nodes)):
+        visit(i)
+    return rotation, position
+
+
+def _turn(rest_at: np.ndarray, bones: dict[str, int]) -> np.ndarray:
+    """The turn from the file's frame to the clip's: a half turn about Y when the file's left bones are at -X."""
+    for left, right in (("leftUpperLeg", "rightUpperLeg"), ("leftUpperArm", "rightUpperArm")):
+        if left in bones and right in bones:
+            return HALF_TURN_Y if rest_at[bones[left], 0] < rest_at[bones[right], 0] else IDENTITY
+    raise ClipError("the humanoid has no left and right upper legs or arms")
+
+
+def _check_t_pose(rest_at: np.ndarray, bones: dict[str, int], turn: np.ndarray) -> None:
+    for side, out in (("left", 1.0), ("right", -1.0)):
+        arm, elbow = bones.get(f"{side}UpperArm"), bones.get(f"{side}LowerArm")
+        if arm is None or elbow is None:
+            continue
+        d = quat_rotate(turn, rest_at[elbow] - rest_at[arm])
+        size = float(np.linalg.norm(d))
+        if size < 1e-9:
+            raise ClipError(f"the {side} upper arm has no length at rest")
+        angle = math.degrees(math.acos(max(-1.0, min(1.0, out * float(d[0]) / size))))
+        if angle > T_POSE_DEG:
+            raise ClipError(f"the rest is not a T-pose: the {side} upper arm lies {angle:.0f}° from it "
+                            f"(at most {T_POSE_DEG:.0f}°)")
+
+
+def _keys(doc: dict, buffers: list[bytes], sampler: dict) -> tuple[np.ndarray, np.ndarray, str]:
+    times = accessor(doc, buffers, sampler["input"]).reshape(-1).astype(np.float64)
+    values = accessor(doc, buffers, sampler["output"]).astype(np.float64)
+    interp = sampler.get("interpolation", "LINEAR")
+    if interp == "CUBICSPLINE":
+        values = values.reshape(len(times), 3, 4)[:, 1]  # in-tangent, value, out-tangent
+    values = values.reshape(len(times), 4)
+    if len(times) == 0 or np.any(np.diff(times) <= 0.0):
+        raise ClipError("an animation's keys do not rise")
+    return times, unit_rotations(values), interp
+
+
+def _sample(t: np.ndarray, values: np.ndarray, interp: str, at: np.ndarray) -> np.ndarray:
+    """The rotations of keys ``(t, values)`` at the times ``at``: nlerp between keys (``STEP``: the key before)."""
+    i = np.clip(np.searchsorted(t, at, side="right") - 1, 0, len(t) - 1)
+    if interp == "STEP" or len(t) == 1:
+        return values[i]
+    j = np.minimum(i + 1, len(t) - 1)
+    span = np.where(j > i, t[j] - t[i], 1.0)
+    w = np.clip((at - t[i]) / span, 0.0, 1.0)[:, None]
+    a, b = values[i], values[j]
+    b = np.where(np.einsum("ij,ij->i", a, b)[:, None] < 0.0, -b, b)
+    return unit_rotations(a * (1.0 - w) + b * w)
