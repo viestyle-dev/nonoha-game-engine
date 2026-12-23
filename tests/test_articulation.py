@@ -294,6 +294,17 @@ def test_rest_pose_holds_and_springs_hang_by_the_part_of_gravity_given(solver):
     assert max(angle(last[j]) for j in (SPINE, HEAD)) < 3.0  # the head holds against the ribbon's weight
 
 
+def test_the_root_turns_to_its_target_and_carries_the_joints_above_it(solver):
+    targets = np.zeros((solver.body.size, 4))
+    targets[:, 3] = 1.0
+    targets[0] = about_z(20)  # the hips, the root
+    last = run(solver, 1.0, targets)[-1]
+    assert angle(last[0]) == pytest.approx(20.0, abs=0.01)  # the pose gives the root's turn
+    assert angle(last[SPINE]) < 1.0  # the spine keeps its target relative to the hips
+    _, rotations = solver.frames()
+    assert angle(rotations[SPINE]) == pytest.approx(20.0, abs=1.0)  # and turns with them in the model's frame
+
+
 def test_joint_follows_its_target(solver):
     targets = np.zeros((solver.body.size, 4))
     targets[SPINE] = about_z(30)

@@ -183,7 +183,8 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
   read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
-  before children, then by node number (`skeleton.joint_table`). A root joint is fixed to the entity.
+  before children, then by node number (`skeleton.joint_table`). A root joint (a humanoid's hips) is fixed to the entity at its place and turned to its target
+  rotation (a kinematic body), so a motion's tilt and sway of the hips turn the body; `JointPose` gives it as its turn.
 - Write `JointTargets` and `JointForces` between a `Query` and a `Write` (or from a clip), before `Articulation` in the
   update chain.
 - A clip's joint tracks (`{"joint": "leftUpperArm", "interp": "nlerp", ...}`, see [`anim.py`](../nonoha_game_engine/anim.py))

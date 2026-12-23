@@ -3,7 +3,8 @@ pushed by forces, integrated together in one solver.
 
 The body (``Body``) is built from a joint table (``skeleton.JointTable``): one rigid body per joint, a capsule from the
 joint toward its children, of density 1000 kg/m³. Every joint that has a parent joint is a ball joint with a spring
-toward its target rotation and a damper; a root joint is fixed to the entity. A joint with no child joint that no vertex
+toward its target rotation and a damper; a root joint is fixed to the entity at its place and turned to its target
+rotation (a kinematic body, MuJoCo's mocap), so a motion's turn of the hips turns the body above and below it. A joint with no child joint that no vertex
 of the model follows (``JointTable.undrawn``: the end bones of a VRM's chains) has no ball joint: its body is fixed to
 its parent's and it keeps its rest rotation (or its constraint's), as its turn is not seen and a light body at the end
 of a chain swings far and makes the solver unstable. A joint's spring is given as the natural
@@ -555,7 +556,8 @@ class Body:
 
         def write(i: int, indent: str) -> None:
             inertia = max(float(self.inertia[i]), 1e-9)
-            lines.append(f'{indent}<body name="b{i}" pos="{numbers(self.offsets[i])}" '
+            mocap = ' mocap="true"' if self.parents[i] < 0 else ""  # a root: turned to its target (Solver.advance)
+            lines.append(f'{indent}<body name="b{i}"{mocap} pos="{numbers(self.offsets[i])}" '
                          f'quat="{numbers(self.rest[i][XYZW_TO_WXYZ])}" gravcomp="{1.0 - float(self.gravity[i]):.9g}">')
             lines.append(f'{indent}  <inertial pos="{numbers(self.com[i])}" mass="{float(self.mass[i]):.9g}" '
                          f'diaginertia="{inertia:.9g} {inertia:.9g} {inertia:.9g}"/>')
@@ -695,6 +697,7 @@ class Solver:
         # where each joint's position (x y z) and rotation (x y z w) are in MuJoCo's flat arrays xpos and xquat
         self._xpos_at = (self.bodies[:, None] * 3 + np.arange(3)).ravel()
         self._xquat_at = (self.bodies[:, None] * 4 + np.array(WXYZ_TO_XYZW)).ravel()
+        self._mocap = np.array([self.model.body_mocapid[self.bodies[r]] for r in body.roots], dtype=np.int64)
         self.carry = 0.0  # seconds of the world not solved yet
         self.driven = np.zeros((body.size, 4))
         self.driven[:, 3] = 1.0  # the targets the joints are driven toward, turned toward the written ones (max_turn)
@@ -729,6 +732,8 @@ class Solver:
         self.driven = targets.copy()
         targets[self.body.constrained] = self._pose[self.body.constrained]
         self.model.qpos_spring[self.qpos] = targets[self.body.moving][:, XYZW_TO_WXYZ]
+        roots = self.body.roots
+        self.data.mocap_quat[self._mocap] = quat_mul(self.body.rest[roots], targets[roots])[:, XYZW_TO_WXYZ]
         self.data.xfrc_applied[self.bodies, :3] = forces
         if torques is not None or self._torqued:  # the torques of the tick before are taken off
             self.data.xfrc_applied[self.bodies, 3:] = 0.0 if torques is None else torques
@@ -788,13 +793,14 @@ class Solver:
 
     def pose(self) -> np.ndarray:
         """The rotation of each joint relative to its rest rotation (size × 4, x y z w), its constraint's for a
-        constrained joint; the identity for a root."""
+        constrained joint; its target for a root (turned toward it as ``max_turn`` lets)."""
         return self._pose.copy()
 
     def _solved(self) -> np.ndarray:
         out = np.zeros((self.body.size, 4))
         out[:, 3] = 1.0
         out[self.body.moving] = self.data.qpos[self.qpos][:, WXYZ_TO_XYZW]
+        out[self.body.roots] = self.driven[self.body.roots]
         if len(self.body.constraints):
             given = self.body.constraints.apply(out.tolist())
             out[self.body.constrained] = [given[j] for j in self.body.constraints.joints]
