@@ -8,7 +8,12 @@ of the model follows (``JointTable.undrawn``: the end bones of a VRM's chains) h
 its parent's and it keeps its rest rotation (or its constraint's), as its turn is not seen and a light body at the end
 of a chain swings far and makes the solver unstable. A joint's spring is given as the natural
 frequency and damping ratio of the subtree it carries (``gains``), by its kind: ``humanoid`` (a VRM humanoid bone),
-``spring`` (a joint of the model's secondary motion), ``other``. Gravity pulls along the model's -Y (glTF is Y up); a
+``spring`` (a joint of the model's secondary motion), ``other``. A spring joint also has an armature (MuJoCo's inertia
+of the joint itself, not moved by its parent) of the inertia it carries (``ARMATURE``), and its spring is sized for the
+two, so its frequency and ratio stay those given: a chain of light bodies (a strand of hair, 20 g a link) hung from a
+head that turns fast swings into motions far faster than its own, which steps of 1/60 s cannot follow (they grow
+tenfold a step and MuJoCo puts the body back at rest); the armature holds the chain to its own frequency. The chain
+then swings half as far for the motion of what carries it. Gravity pulls along the model's -Y (glTF is Y up); a
 body feels the part ``gravity`` of it by its kind (MuJoCo's ``gravcomp`` takes the rest away). The default is 0 for
 every kind: a spring frequency fit for a joint's inertia lets a small body sag far under its weight, so a body holds
 its target pose unless the model's entry asks for its weight.
@@ -75,8 +80,9 @@ few tens of degrees when a clip changes.
 
 Forces on light bodies: a force (``JointForces``) is scaled down so that the torque it gives the joint it pushes, and
 each joint above it, holds that joint at most ``max_bend`` radians from its target (the joint's stiffness × the bend).
-A touch of 12 N on a strand of hair (10 to 20 g) is otherwise thousands of times its weight: MuJoCo's acceleration goes
-bad and it puts the body back at rest. A joint that carries the head or an arm takes the same push as given.
+A touch of 12 N on a strand of hair (10 to 20 g) is otherwise thousands of times its weight: it flings the strand
+round, and a harder one makes MuJoCo's acceleration go bad and put the body back at rest. A joint that carries the head
+or an arm takes the same push as given.
 
 Unstable steps: when MuJoCo finds a bad acceleration it puts the body back at rest (its time goes back to 0). The
 solver counts these (``Solver.resets``) and the node says so each time the count reaches 1, 2, 4, 8, ... (MuJoCo's own
@@ -110,6 +116,7 @@ DEFAULT_DENT = {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "hz": 4.0, 
 KINDS = ("humanoid", "spring", "other")
 DEFAULT_GAINS = {"humanoid": (4.0, 1.0), "spring": (1.5, 0.3), "other": (3.0, 0.7)}  # hz, damping ratio
 DEFAULT_RADII = {"humanoid": 0.035, "spring": 0.008, "other": 0.01}  # metres
+ARMATURE = {"humanoid": 0.0, "spring": 1.0, "other": 0.0}  # a joint's armature, as a share of the inertia it carries
 DENSITY = 1000.0  # kg/m³
 CONJUGATE = np.array([-1.0, -1.0, -1.0, 1.0])  # times a unit rotation (x, y, z, w): its inverse
 GRAVITY = (0.0, -9.81, 0.0)
@@ -310,10 +317,12 @@ class Body:
             gain = next((g for part, g in values.bone_gains if part in bone), None)
             if gain is not None:
                 gains[joint] = gain
+        self.armature = np.array([ARMATURE[KINDS[k]] for k in kind]) * carried  # kg·m², MuJoCo's joint armature
+        driven = carried + self.armature  # the inertia the spring moves, for which its frequency and ratio are given
         omega = 2.0 * np.pi * gains[:, 0]
         ratio = gains[:, 1]
-        self.kp = carried * omega**2
-        self.kd = 2.0 * ratio * carried * omega
+        self.kp = driven * omega**2
+        self.kd = 2.0 * ratio * driven * omega
 
     def limits_of(self, boxes: dict[str, Box]) -> JointLimits:
         """The limits of ``boxes`` (VRM 1.0 humanoid bone -> box) on the joints the solver turns (not a constrained
@@ -350,7 +359,7 @@ class Body:
                          f'diaginertia="{inertia:.9g} {inertia:.9g} {inertia:.9g}"/>')
             if self.jointed[i]:
                 lines.append(f'{indent}  <joint name="j{i}" type="ball" stiffness="{float(self.kp[i]):.9g}" '
-                             f'damping="{float(self.kd[i]):.9g}"/>')
+                             f'damping="{float(self.kd[i]):.9g}" armature="{float(self.armature[i]):.9g}"/>')
             for child in np.flatnonzero(self.parents == i):
                 write(int(child), indent + "  ")
             lines.append(f"{indent}</body>")

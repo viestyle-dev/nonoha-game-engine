@@ -18,6 +18,7 @@ import pytest
 from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.anim import FLAG_LOOP, AnimationSystem
 from nonoha_game_engine.articulation import (
+    ARMATURE,
     MAX_JOINTS,
     ArticulationSystem,
     Body,
@@ -360,10 +361,61 @@ def press_hair(max_bend: float, newtons: float = 12.0) -> tuple[int, float]:
 
 def test_a_force_on_a_light_body_is_scaled_down_to_max_bend_and_the_solver_stays_stable(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT where it runs when it goes unstable
-    assert press_hair(0.0)[0] > 0  # as given, 12 N on 22 g of hair: MuJoCo puts the body back at rest
+    assert press_hair(0.0)[1] > 150.0  # as given, 12 N on 22 g of hair flings it round
+    assert press_hair(0.0, 200.0)[0] > 0  # and 200 N makes MuJoCo put the body back at rest
     for newtons in (12.0, 50.0):
         resets, most = press_hair(0.5, newtons)
         assert resets == 0 and 10.0 < most < 60.0  # it bends, within about twice max_bend (the spring overshoots)
+
+
+def strand_doc(links: int) -> dict:
+    """``model_doc`` with its hair a strand of ``links`` spring joints of 9 cm hung from the head (and a tip no vertex
+    follows)."""
+    doc = model_doc()
+    nodes = doc["nodes"]
+    first = len(nodes)
+    nodes[4]["children"] = [first]
+    nodes.extend({"name": f"Strand{k}", "translation": [0.0, -0.09, -0.01] if k else [0.0, 0.1, -0.05],
+                  "children": [first + k + 1]} for k in range(links))
+    nodes.append({"name": "StrandTip", "translation": [0.0, -0.09, 0.0]})
+    doc["skins"][0]["joints"] = list(range(1, len(nodes)))
+    doc["extensions"]["VRMC_springBone"] = {
+        "springs": [{"joints": [{"node": 4}, *({"node": first + k} for k in range(links + 1))]}]}
+    return doc
+
+
+def test_a_spring_joint_has_an_armature_of_the_inertia_it_carries_and_keeps_its_frequency_and_ratio():
+    body = Body(joint_table(model_doc()), BodyValues.read({}))
+    carried = body.armature[HAIR]
+    assert carried > 0.0 and body.armature[HEAD] == 0.0 and body.armature[SPINE] == 0.0
+    omega = 2.0 * math.pi * 1.5  # the spring kind's 1.5 Hz, ratio 0.3
+    assert body.kp[HAIR] == pytest.approx(2.0 * carried * omega**2)  # sized for what it carries and the armature
+    assert body.kd[HAIR] == pytest.approx(2.0 * 0.3 * 2.0 * carried * omega)
+    assert f'<joint name="j{HAIR}" type="ball"' in body.mjcf(1.0 / HZ)
+    assert f'armature="{carried:.9g}"' in body.mjcf(1.0 / HZ)
+
+
+def shake_head(armature: float, monkeypatch) -> int:
+    """The resets of 10 s of ticks of 1/60 s of a model with a strand of 5 links of hair and a person's range, its head
+    turned to ±80° (held at its edge) every 0.25 s and pushed back at 12 N every 0.75 s, the spring kind's armature
+    ``armature``."""
+    monkeypatch.setitem(ARMATURE, "spring", armature)
+    solver = Solver(Body(joint_table(strand_doc(5)), BodyValues.read({"limits": True})), HZ)
+    n = solver.body.size
+    for k in range(round(10.0 * HZ)):
+        targets, forces = np.zeros((n, 4)), np.zeros((n, 3))
+        targets[HEAD] = about_z(80.0 if (k // 15) % 2 else -80.0)
+        if (k // 45) % 2:
+            forces[HEAD] = (0.0, 0.0, -12.0)
+        solver.advance(1.0 / HZ, targets, forces, 4)
+    return solver.resets
+
+
+def test_a_strand_of_hair_on_a_head_shaken_to_its_edge_stays_stable_with_its_armature(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT where it runs when it goes unstable
+    share = ARMATURE["spring"]
+    assert shake_head(0.0, monkeypatch) > 0  # without: the strand swings ever faster and the body is put back at rest
+    assert shake_head(share, monkeypatch) == 0
 
 
 def test_a_force_is_scaled_so_no_joint_from_it_up_is_held_more_than_max_bend(solver):
