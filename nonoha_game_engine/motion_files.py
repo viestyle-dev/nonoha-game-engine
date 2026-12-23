@@ -1,19 +1,26 @@
-"""Clips made from motion files: an animation of a glTF (``.gltf``, ``.glb``, ``.vrm``), a VRM animation (``.vrma``) or a
-BVH motion capture (``.bvh``, read as a glTF by ``bvh.gltf_of_bvh``), turned into the joint tracks of ``anim`` (the VRM animation form).
+"""Clips made from motion files: an animation of a glTF (``.gltf``, ``.glb``, ``.vrm``), a VRM animation (``.vrma``), a
+BVH motion capture (``.bvh``, read as a glTF by ``bvh.gltf_of_bvh``) or an MMD motion (``.vmd``, read as a glTF by
+``vmd.gltf_of_vmd``), turned into the joint tracks of ``anim`` (the VRM animation form).
 
 A clip file (``anims/<name>.anim.json``) may name a motion file instead of holding tracks::
 
-    {"format": 1, "motion": {"file": ["motions/mine.vrma", "motions/pack.glb"], "animation": "Idle_Loop",
-                             "joints": "motions/pack.joints.json"}}
+    {"format": 1, "motion": [{"file": "motions/mine.vrma"},
+                             {"file": "motions/pack.glb", "animation": "Idle_Loop", "joints": "motions/pack.joints.json"}]}
 
-- ``file``: a path in the data folder, or a list of paths of which the first that is there is taken (else the last: a
-  file a user may put, then the one shipped; the rule of the resource table's ``models``).
+``motion`` is one motion or a list of them, of which the first whose file is there is played (else the last: a file a
+user may put, then the one shipped; the rule of the resource table's ``models``). Each motion's keys are of its own
+file, so the part, the turn and the joint map of a shipped take are not put on a user's file.
+
+- ``file``: the path of the motion file in the data folder.
 - ``animation``: the name of the animation to take from a file that has several. A file with one animation (a
-  ``.vrma`` has one) plays it, whatever the name, so a user's file put first in ``file`` replaces the shipped one.
+  ``.vrma`` has one) plays it, whatever the name.
 - ``joints``: which node is which VRM humanoid bone (``{"hips": "pelvis", "leftUpperArm": "upperarm_l", ...}``), or
   the path of a JSON file in the data folder that holds that object, for a file with no humanoid of its own. A
   ``.vrma`` (``VRMC_vrm_animation``) and a VRM carry theirs, which is taken before ``joints``; a ``.bvh`` needs
-  ``joints`` (its joint names are the node names).
+  ``joints`` (its joint names are the node names). A ``.vmd`` is laid on MMD's standard bones and carries their
+  humanoid, taken before ``joints``.
+- ``arms``: for a ``.vmd``, the degrees the arms of the model it was made for lie below the horizontal at rest
+  (``vmd.ARMS_DEG`` if not given); a file of another kind does not read it.
 
 ``clip_of_gltf(doc, buffers, animation, joints)`` makes the clip: for each humanoid bone, the turn of its node from
 its rest rotation in the file's frame, Gd(t) = G(t) G_rest⁻¹ (G: the node's rotation in the file's frame), taken
@@ -43,7 +50,8 @@ A motion may also say how its clip is made of the file's animation, in this orde
 
 A clip doc that names a motion may hold ``tracks`` too: joint tracks (the form of ``anim``) of the joints the motion
 file does not turn, such as the fingers of a file without them. A joint the file turns keeps the file's track, so a
-user's file that has fingers plays its own. Their keys may run past the motion's end, where they are not reached.
+user's file that has fingers plays its own; a joint whose track in the file stays within ``STILL_DEG`` of its rest
+all the time (a VMD's unkeyed fingers) is not turned, and a track beside the motion takes its place. Their keys may run past the motion's end, where they are not reached.
 """
 
 from __future__ import annotations
@@ -58,8 +66,9 @@ from .anim import Clip, ClipError, Track, read_tracks, sample
 from .articulation import CONJUGATE, quat_mul, quat_rotate, unit_rotations
 from .bvh import gltf_of_bvh
 from .skeleton import accessor, humanoid_nodes, read_buffers, read_chunks
+from .vmd import ARMS_DEG, gltf_of_vmd
 
-MOTION_SUFFIXES = (".glb", ".gltf", ".vrma", ".vrm", ".bvh")
+MOTION_SUFFIXES = (".glb", ".gltf", ".vrma", ".vrm", ".bvh", ".vmd")
 JOINT_MAP_SUFFIXES = (".json",)
 T_POSE_DEG = 25.0  # how far the rest of an upper arm may lie from the T-pose's
 HALF_TURN_Y = np.array([0.0, 1.0, 0.0, 0.0])
@@ -71,6 +80,7 @@ HINGES = tuple((f"{side}Upper{limb}", f"{side}Lower{limb}", along, toward)
                for along in [((1.0 if side == "left" else -1.0), 0.0, 0.0) if limb == "Arm" else (0.0, -1.0, 0.0)])
 HINGE_FROM_DEG = 5.0  # an elbow (knee) bent less is left as it is
 HINGE_FULL_DEG = 20.0  # an elbow (knee) bent this much or more is put on its hinge whole
+STILL_DEG = 0.01  # a joint of a motion file that never turns farther from its rest is not turned by the file
 
 
 def motion_clip(data_dir: Path | None, motion, tracks=None) -> Clip:
@@ -78,11 +88,14 @@ def motion_clip(data_dir: Path | None, motion, tracks=None) -> Clip:
     otherwise."""
     if data_dir is None:
         raise ClipError("a motion file is read from the data folder, and there is none")
-    if not isinstance(motion, dict):
-        raise ClipError("'motion' is a JSON object with 'file'")
-    unknown = set(motion) - {"file", "animation", "joints", "from", "to", "front", "loop"}
-    if unknown:
-        raise ClipError(f"'motion' has no {sorted(unknown)}")
+    motions = motion if isinstance(motion, list) else [motion]
+    if not motions or not all(isinstance(m, dict) for m in motions):
+        raise ClipError("'motion' is a JSON object with 'file', or a list of them")
+    for m in motions:
+        unknown = set(m) - {"file", "animation", "joints", "arms", "from", "to", "front", "loop"}
+        if unknown:
+            raise ClipError(f"'motion' has no {sorted(unknown)}")
+    motion = _pick(data_dir, motions)
     start, stop, loop = (_seconds(motion, key) for key in ("from", "to", "loop"))
     front = motion.get("front", False)
     if not isinstance(front, bool):
@@ -97,8 +110,11 @@ def motion_clip(data_dir: Path | None, motion, tracks=None) -> Clip:
         clip = facing_front(clip)
     if loop is not None:
         clip = closed_loop(clip, loop)
-    turned = {t.joint for t in clip.tracks}
-    return Clip(clip.duration, clip.tracks + tuple(t for t in fill if t.joint not in turned))
+    still = math.cos(math.radians(STILL_DEG) / 2.0)
+    turned = {t.joint for t in clip.tracks if np.any(np.abs(t.values[:, 3]) < still)}
+    filled = tuple(t for t in fill if t.joint not in turned)
+    held = {t.joint for t in filled}
+    return Clip(clip.duration, tuple(t for t in clip.tracks if t.joint not in held) + filled)
 
 
 def _seconds(motion: dict, key: str) -> float | None:
@@ -111,15 +127,20 @@ def _seconds(motion: dict, key: str) -> float | None:
 
 
 def _read_motion(data_dir: Path, motion: dict) -> Clip:
-    path = _pick(data_dir, motion.get("file"))
+    path = motion["file"]
     animation = motion.get("animation")
     if animation is not None and not isinstance(animation, str):
         raise ClipError("'animation' is the name of an animation of the file")
     joints = _joint_map(data_dir, motion.get("joints"))
+    arms = motion.get("arms", ARMS_DEG)
+    if isinstance(arms, bool) or not isinstance(arms, (int, float)):
+        raise ClipError(f"'arms' is degrees, got {arms!r}")
     try:
         file = datafiles.resolve(data_dir, path, MOTION_SUFFIXES)
         if file.suffix.lower() == ".bvh":
             doc, buffers = gltf_of_bvh(file.read_text(encoding="utf-8"), file.stem)
+        elif file.suffix.lower() == ".vmd":
+            doc, buffers = gltf_of_vmd(file.read_bytes(), file.stem, float(arms))
         else:
             doc, binary = read_chunks(file)
             buffers = read_buffers(file, doc, binary)
@@ -133,18 +154,18 @@ def _read_motion(data_dir: Path, motion: dict) -> Clip:
         raise ClipError(f"{path!r}: {e}") from e
 
 
-def _pick(data_dir: Path, file) -> str:
-    """The path of ``file`` taken (the first that is there, else the last); ``ClipError`` for a wrong form."""
-    paths = [file] if isinstance(file, str) else file
-    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
-        raise ClipError("'file' is a path in the data folder, or a list of them")
-    for p in paths:
+def _pick(data_dir: Path, motions: list[dict]) -> dict:
+    """The motion played: the first whose file is there, else the last; ``ClipError`` for a wrong ``file``."""
+    for m in motions:
+        p = m.get("file")
+        if not isinstance(p, str) or not p:
+            raise ClipError("'file' is the path of a motion file in the data folder")
         try:
             if datafiles.resolve(data_dir, p, MOTION_SUFFIXES).is_file():
-                return p
+                return m
         except ValueError as e:
             raise ClipError(f"'file' {p!r}: {e}") from e
-    return paths[-1]
+    return motions[-1]
 
 
 def _joint_map(data_dir: Path, joints) -> dict[str, str] | None:

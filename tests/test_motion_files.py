@@ -173,8 +173,9 @@ class ClipTableTest(unittest.TestCase):
             doc = gltf(rig(), {3: [[0, 0, 0, 1], BEND]}, animations=2)
             (data / "motions" / "pack.gltf").write_text(json.dumps(doc), encoding="utf-8")
             (data / "motions" / "pack.joints.json").write_text(json.dumps(JOINTS), encoding="utf-8")
-            motion = {"file": ["motions/mine.gltf", "motions/pack.gltf"], "animation": "move0",
-                      "joints": "motions/pack.joints.json"}
+            motion = [{"file": "motions/mine.gltf", "joints": "motions/pack.joints.json"},
+                      {"file": "motions/pack.gltf", "animation": "move0", "joints": "motions/pack.joints.json",
+                       "to": 1.0}]
             (data / "anims" / "idle.anim.json").write_text(json.dumps({"format": 1, "motion": motion}),
                                                           encoding="utf-8")
             (data / "anims" / "bad.anim.json").write_text(
@@ -188,6 +189,14 @@ class ClipTableTest(unittest.TestCase):
             mine = gltf(rig(), {3: [[0, 0, 0, 1], [0, 0, 0, 1]]}, times=(0.0, 3.0))  # one animation, any name
             (data / "motions" / "mine.gltf").write_text(json.dumps(mine), encoding="utf-8")
             self.assertEqual(motion_clip(data, motion).duration, 3.0)
+
+    def test_a_wrong_list_of_motions_says_what_is_wrong(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            for motion, words in (([], "or a list of them"), ([{"file": "a.glb"}, "b.glb"], "or a list of them"),
+                                  ([{"file": ["a.glb"]}], "'file' is the path"),
+                                  ([{"file": "a.glb"}, {"file": "b.glb", "speed": 2}], "no \\['speed'\\]")):
+                with self.subTest(motion=motion), self.assertRaisesRegex(ClipError, words):
+                    motion_clip(Path(folder), motion)
 
     def test_a_motion_file_outside_the_data_folder_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(ClipError, "'..'"):

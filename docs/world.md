@@ -188,9 +188,12 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   clip plays on any model with those joints. The other joints keep their targets.
 - A clip may play a motion file instead of holding tracks (`{"format": 1, "motion": {"file": ..., "animation": ...,
   "joints": ...}}`, see [`motion_files.py`](../nonoha_game_engine/motion_files.py)): an animation of a glTF, glb or VRM
-  animation (`.vrma`), or a BVH motion capture (`.bvh`, read as a glTF by [`bvh.py`](../nonoha_game_engine/bvh.py)),
-  whose rest is a T-pose. Each humanoid bone's turn from its rest becomes a joint track; a `.vrma` names its bones,
-  another file is given a joint map. `file` may list a file a user puts before the shipped one. `from` and `to` play a
+  animation (`.vrma`), a BVH motion capture (`.bvh`, read as a glTF by [`bvh.py`](../nonoha_game_engine/bvh.py)),
+  whose rest is a T-pose, or an MMD motion (`.vmd`, read by [`vmd.py`](../nonoha_game_engine/vmd.py) onto MMD's
+  standard bones; `arms` is the A-pose of the model it was made for, the rotations only, not its IK). Each humanoid
+  bone's turn from its rest becomes a joint track; a `.vrma` names its bones, a `.vmd` is matched by MMD's bone names,
+  another file is given a joint map. `motion` may be a list of motions, of which the first whose file is there plays:
+  a file a user puts before the shipped one, each with its own keys. `from` and `to` play a
   part of a long take, `front` turns it so the hips face +Z, and `loop` bends its end onto its start; joint `tracks`
   beside the motion fill the joints the file does not turn (the fingers of a capture without them). The elbows and the
   knees are put on their hinges: where a file bends one out of its hinge's plane (a capture whose upper arm is twisted
