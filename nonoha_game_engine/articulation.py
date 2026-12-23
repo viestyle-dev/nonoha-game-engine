@@ -36,7 +36,7 @@ An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs
 {kind: [hz, damping ratio]}, "bone_gains": {part of a VRM humanoid bone name: [hz, damping ratio]}, "radii": {kind:
 metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
 "dent": {"radius", "per_newton", "most", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
-null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
+null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1, "clearance": metres or null}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
 may be touched (a part of the joint's node name or of its VRM humanoid bone name); without it every joint may be.
 ``dent`` gives the dents (``DEFAULT_DENT``). ``limits`` gives the humanoid joints a person's range (below).
 ``bone_gains`` gives a humanoid joint whose VRM humanoid bone name has a part of it (the first part written that it has)
@@ -62,6 +62,22 @@ the joints below it that no group names, its line drawn on along its own directi
 touch. A pair of bodies that touch already at rest, or a joint and its parent, is not paired. The masses and springs
 stay those of ``radii``. A contact pushes as a spring of 0.02 s overdamped (``CONTACT_DAMPING``): critically damped,
 an arm a clip holds into the thigh is pushed out and pulled back at its own frequency, tapping it four times a second.
+
+Clearance: with ``contacts``, the targets are also held out of the bodies before the joints are driven toward them, so
+an arm is not driven into the trunk and stopped there (each stop jerks it and flings the fingers). A body of a first
+group below the top of its chain (``Body.held_bodies``: an arm's lower arm and hand, not the upper arm, whose contacts
+are at its own pivot) is held: its chain is the joints of its group from it up (the hand, lower and upper arm). Each
+tick the target pose's frames are found in a copy of the model (MuJoCo's kinematics, not stepped), and the distance of
+``CLEARANCE_POINTS`` points along each held body's line from the line of each body it is paired with; a point less than
+``clearance`` + ``CLEARANCE_BAND`` from touching is pushed out (``clearance_push``: from 0 at the edge of the band,
+smoothly, to the whole way to ``clearance`` off), by turning its chain by weighted damped least squares (a point's weight
+grows from 0 with its push, ``CLEARANCE_WEIGHT``; ``CLEARANCE_DAMPING``). The turns are carried from tick to tick, change
+at most ``CLEARANCE_SPEED`` radians per second and go back to 0 in ``CLEARANCE_RELAX`` seconds when no longer needed, so
+the held targets have no jump: a target found deep in the trunk, where the way out is not clear, is never solved at
+once. MuJoCo's contacts then push out only what goes deeper than the core of the bodies (``CONTACT_CORE`` of their
+radius): a force or the drive's lag, not every touch of a hand on a thigh. ``clearance`` is metres (default
+``DEFAULT_CLEARANCE``); null: the targets are not held, and the contacts are the whole bodies. An upper arm whose own
+target is in the chest is held back only by the core.
 
 Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
 ``JointForces`` presses dent ``k``: while the force acts, the dent's depth is driven toward ``|force| × per_newton``
@@ -137,6 +153,14 @@ DEFAULT_FIT = 0.5  # the quantile of the skin's distance from a contact body's l
 MIN_SKIN = 12  # the vertices a joint must follow most for its contact body to be fitted to them
 REACH = 0.95  # the quantile of a covering contact body's skin along its line taken as its end
 CONTACT_DAMPING = 2.0  # the damping ratio of a contact's push (MuJoCo's solref): at 1 a hand held on a thigh taps it
+DEFAULT_CLEARANCE = 0.02  # metres a target pose's paired bodies are held apart (see the module)
+CONTACT_CORE = 0.5  # with held targets, the share of a contact body's radius that MuJoCo's contacts push out of
+CLEARANCE_BAND = 0.01  # metres either side of the clearance over which the push grows from 0 to the whole depth
+CLEARANCE_SPEED = 3.0  # radians per second a joint's turn out of a body may change
+CLEARANCE_RELAX = 0.5  # seconds in which a turn no longer needed goes back to 0
+CLEARANCE_POINTS = 5  # the points along a held body's line whose distances from the other body's line are held
+CLEARANCE_DAMPING = 0.05  # metres: the damping of the least squares turning them (no large turn near a singular arm)
+CLEARANCE_WEIGHT = 0.002  # metres of push at which a point's weight in the least squares is half
 DENSITY = 1000.0  # kg/m³
 CONJUGATE = np.array([-1.0, -1.0, -1.0, 1.0])  # times a unit rotation (x, y, z, w): its inverse
 GRAVITY = (0.0, -9.81, 0.0)
@@ -244,6 +268,24 @@ def capsules_apart(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarra
                      segment_distance(b0 + t * (b1 - b0), a0, a1).min()))
 
 
+def rotation_of(v: np.ndarray) -> np.ndarray:
+    """The unit rotations (n × 4, x y z w) of rotation vectors ``v`` (n × 3, radians about their direction)."""
+    angle = np.linalg.norm(v, axis=1, keepdims=True)
+    scale = np.where(angle > 1e-12, np.sin(0.5 * angle) / np.maximum(angle, 1e-12), 0.5)
+    return np.concatenate([v * scale, np.cos(0.5 * angle)], axis=1)
+
+
+def clearance_push(apart: np.ndarray, clearance: float, band: float) -> np.ndarray:
+    """How far (metres) to move bodies ``apart`` metres apart (below 0: one in the other) away from each other: 0 from
+    ``clearance`` + ``band`` on, growing as a parabola to the whole way to ``clearance`` at ``clearance`` − ``band``
+    and below; continuous with its slope, so a target moving into a body is held on without a jump."""
+    out = np.maximum(clearance - apart, 0.0)
+    within = np.abs(apart - clearance) < band
+    out[within] = (clearance + band - apart[within]) ** 2 / (4.0 * band)
+    out[apart >= clearance + band] = 0.0
+    return out
+
+
 def _contacts(value) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] | None:
     if value is None or value is False:
         return None
@@ -255,6 +297,17 @@ def _contacts(value) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] | No
                     for group in pair) for pair in value):
         return tuple((tuple(a), tuple(b)) for a, b in value)
     raise ValueError("'contacts' must be true, false or a list of pairs of lists of parts of humanoid bone names")
+
+
+def _clearance(entry: dict) -> float | None:
+    if "clearance" not in entry:
+        return DEFAULT_CLEARANCE
+    value = entry["clearance"]
+    if value is None:
+        return None
+    if not (isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
+        raise ValueError("'clearance' must be metres (0 or more) or null")
+    return float(value)
 
 
 def _positive(value, what: str) -> float:
@@ -278,6 +331,7 @@ class BodyValues:
     bone_gains: tuple[tuple[str, tuple[float, float]], ...] = ()  # parts of humanoid bone names -> [hz, damping ratio]
     contacts: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] | None = None  # pairs of groups; None: no contacts
     fit: float = DEFAULT_FIT
+    clearance: float | None = DEFAULT_CLEARANCE  # metres a target's paired bodies are held apart; None: not held
 
     @classmethod
     def read(cls, entry: dict) -> BodyValues:
@@ -304,7 +358,8 @@ class BodyValues:
                    None if (limits := read_limits(entry.get("limits"))) is None else tuple(limits.items()),
                    tuple((part, _pair(gain, f"bone_gains.{part}")) for part, gain in bone_gains.items()),
                    _contacts(entry.get("contacts")),
-                   _part(entry["fit"], "fit") if "fit" in entry else DEFAULT_FIT)
+                   _part(entry["fit"], "fit") if "fit" in entry else DEFAULT_FIT,
+                   _clearance(entry))
 
 
 class Body:
@@ -379,6 +434,9 @@ class Body:
         self.contact_radius = radius.copy()  # each joint's contact body: its capsule's radius, fitted to the skin
         self.contact_tip = tip.copy()  # and its end (the joint's frame)
         self.contact_pairs: tuple[tuple[int, int], ...] = ()  # the pairs of joints whose bodies push each other out
+        self.contact_chains: dict[int, tuple[int, ...]] = {}  # a body of a first group -> the joints turning it out
+        self.held_bodies: set[int] = set()  # the bodies whose targets are held out: below the top of their chain
+        self.clearance = values.clearance
         if values.contacts is not None:
             self._pair_contacts(table, values.contacts, values.fit, positions, rotations)
 
@@ -394,6 +452,14 @@ class Body:
         pairs = {(min(a, b), max(a, b)) for first, second in contacts for a in group(first) for b in group(second)
                  if a != b and self.parents[a] != b and self.parents[b] != a}
         named = {joint for first, second in contacts for joint in group(first) + group(second)}
+        movers = {joint for first, _ in contacts for joint in group(first)}
+        for joint in movers:  # the joint and those above it in the first groups: an arm's hand, lower and upper arm
+            chain, at = [joint], int(self.parents[joint])
+            while at in movers:
+                chain.append(at)
+                at = int(self.parents[at])
+            self.contact_chains[joint] = tuple(chain)
+        self.held_bodies = {joint for joint, chain in self.contact_chains.items() if len(chain) > 1}
         for i in sorted({j for pair in pairs for j in pair}):
             skin = [table.skin[i]] if i < len(table.skin) else []
             if i in covering:
@@ -467,6 +533,7 @@ class Body:
 
         lines: list[str] = []
         paired = {j for pair in self.contact_pairs for j in pair}
+        core = 1.0 if self.clearance is None else CONTACT_CORE  # held targets: push out only what goes deeper
 
         def write(i: int, indent: str) -> None:
             inertia = max(float(self.inertia[i]), 1e-9)
@@ -478,7 +545,7 @@ class Body:
                 lines.append(f'{indent}  <joint name="j{i}" type="ball" stiffness="{float(self.kp[i]):.9g}" '
                              f'damping="{float(self.kd[i]):.9g}" armature="{float(self.armature[i]):.9g}"/>')
             if i in paired:  # a contact body: only its pairs below touch (contype and conaffinity 0)
-                size = f"{float(self.contact_radius[i]):.9g}"
+                size = f"{float(self.contact_radius[i]) * core:.9g}"
                 if float(np.linalg.norm(self.contact_tip[i])) < 1e-4:
                     lines.append(f'{indent}  <geom name="g{i}" type="sphere" size="{size}" contype="0" conaffinity="0"/>')
                 else:
@@ -496,6 +563,91 @@ class Body:
         return "\n".join(['<mujoco model="articulation">', '  <compiler inertiafromgeom="false"/>',
                           f'  <option timestep="{timestep:.9g}" integrator="implicitfast" gravity="{numbers(GRAVITY)}"/>',
                           "  <worldbody>", *lines, "  </worldbody>", *contact, "</mujoco>"])
+
+
+class Clearance:
+    """A target pose's first groups' bodies turned out of the bodies they are paired with (see the module): the pose's
+    frames from a copy of the body's model (its kinematics only, not stepped), the distances from points along each held
+    body's line to the other body's line."""
+
+    def __init__(self, body: Body, hz: float, bodies: np.ndarray, qpos: np.ndarray):
+        # the extra "physics" (see Solver)
+        from mujoco import MjData, MjModel, mj_kinematics  # pyright: ignore[reportAttributeAccessIssue]
+
+        self._kinematics = mj_kinematics
+        self.body = body
+        self.clearance = float(body.clearance or 0.0)
+        self.model = MjModel.from_xml_string(body.mjcf(1.0 / hz))
+        self.data = MjData(self.model)
+        self.qpos = qpos
+        self.bodies = bodies
+        held = body.held_bodies
+        pairs = [(a, b) if a in held else (b, a) for a, b in body.contact_pairs if a in held or b in held]
+        self.chains = {joint: body.contact_chains[joint] for joint in held}
+        along = np.linspace(0.0, 1.0, CLEARANCE_POINTS)
+        self.moved = np.repeat([a for a, _ in pairs], CLEARANCE_POINTS).astype(np.int64)  # per point: its body
+        self.other = np.repeat([b for _, b in pairs], CLEARANCE_POINTS).astype(np.int64)  # and the body it is held from
+        self.along = np.tile(along, len(pairs))[:, None] * body.contact_tip[self.moved]  # in the moved joint's frame
+        self.apart = body.contact_radius[self.moved] + body.contact_radius[self.other]  # lines this far apart touch
+        self.turned = np.array(sorted({j for chain in self.chains.values() for j in chain}), dtype=np.int64)
+        slot = {int(j): c for c, j in enumerate(self.turned)}
+        width = max((len(chain) for chain in self.chains.values()), default=1)
+        # per point: the joints turning it (padded with its own) and their columns (-1: a pad, not written)
+        self.chain_of = np.array([[*self.chains[int(k)], *[int(k)] * (width - len(self.chains[int(k)]))]
+                                  for k in self.moved], dtype=np.int64).reshape(-1, width)
+        self.column_of = np.array([[slot[j] for j in self.chains[int(k)]] + [-1] * (width - len(self.chains[int(k)]))
+                                   for k in self.moved], dtype=np.int64).reshape(-1, width)
+        self.offset = np.zeros((len(self.turned), 3))  # each turned joint's turn on top of its target (rotation vector)
+        self.rounds = 0  # the ticks that found a point within the band (since made)
+
+    def hold(self, targets: np.ndarray, pose: np.ndarray, dt: float) -> np.ndarray:
+        """``targets`` (size × 4, unit) with the joints of the chains turned so their bodies are held out (a constrained
+        joint is put where ``pose`` has it), the turns carried from the tick before over ``dt`` seconds."""
+        body = self.body
+        dt = max(float(dt), 0.0)
+        self.offset *= max(0.0, 1.0 - dt / CLEARANCE_RELAX)  # a turn no longer needed goes back to 0
+        out = targets.copy()
+        out[self.turned] = unit_rotations(quat_mul(targets[self.turned], rotation_of(self.offset)))
+        q = out.copy()
+        q[body.constrained] = pose[body.constrained]
+        self.data.qpos[self.qpos] = q[body.moving][:, XYZW_TO_WXYZ]
+        self._kinematics(self.model, self.data)
+        xpos = self.data.xpos[self.bodies]
+        xmat = self.data.xmat[self.bodies].reshape(-1, 3, 3)
+        point = xpos[self.moved] + np.einsum("nij,nj->ni", xmat[self.moved], self.along)
+        start = xpos[self.other]
+        line = np.einsum("nij,nj->ni", xmat[self.other], self.body.contact_tip[self.other])
+        size = np.maximum(np.einsum("ni,ni->n", line, line), 1e-12)
+        t = np.clip(np.einsum("ni,ni->n", point - start, line) / size, 0.0, 1.0)
+        away = point - (start + t[:, None] * line)
+        distance = np.linalg.norm(away, axis=1)
+        push = clearance_push(distance - self.apart, self.clearance, CLEARANCE_BAND)
+        rows = np.flatnonzero((push > 0.0) & (distance > 1e-9))
+        if not len(rows):
+            return out
+        self.rounds += 1
+        direction = away[rows] / distance[rows, None]
+        chain, column = self.chain_of[rows], self.column_of[rows]  # rows × width
+        # a ball joint turns about its body's axes: moving the point (R e) × (p - x) along the direction
+        lever = np.cross(point[rows][:, None, :] - xpos[chain], direction[:, None, :])
+        part = np.einsum("rwji,rwj->rwi", xmat[chain], lever)  # Rᵀ (lever)
+        jac = np.zeros((len(rows), len(self.turned), 3))
+        r, w = np.nonzero(column >= 0)
+        jac[r, column[r, w]] = part[r, w]
+        jac = jac.reshape(len(rows), -1)
+        # weighted least squares: a point's weight grows from 0 with its push, so a point coming into the band
+        # does not hold the others where they are at once
+        need = push[rows]
+        weight = need / (need + CLEARANCE_WEIGHT)
+        weighted = jac.T * weight
+        turn = np.linalg.solve(weighted @ jac + CLEARANCE_DAMPING**2 * np.eye(jac.shape[1]), weighted @ need)
+        turn = turn.reshape(-1, 3)
+        size = np.linalg.norm(turn, axis=1, keepdims=True)
+        most = CLEARANCE_SPEED * dt  # radians a joint's turn may change in this tick
+        turn = np.where(size > most, turn * most / np.maximum(size, 1e-12), turn)
+        self.offset += turn
+        out[self.turned] = unit_rotations(quat_mul(out[self.turned], rotation_of(turn)))
+        return out
 
 
 class Solver:
@@ -530,6 +682,8 @@ class Solver:
                 + np.arange(4)
             self._limit_dof = np.array([self.model.jnt_dofadr[j] for j in limited], dtype=np.int64)[:, None] \
                 + np.arange(3)
+        self.clear = Clearance(body, hz, self.bodies, self.qpos) \
+            if body.contact_pairs and body.contact_chains and body.clearance is not None else None
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
         self._pose = self._solved()
@@ -539,8 +693,11 @@ class Solver:
         """Solve ``dt`` seconds (and the carry) toward ``targets`` (size × 4), pushed by ``forces`` and turned by
         ``torques`` (size × 3, about each body's center). Returns the steps taken. The joints are driven toward
         ``targets`` turned to at most ``max_turn`` radians per second (0: at once). A constrained joint's body is driven
-        toward its last constrained rotation instead."""
+        toward its last constrained rotation instead. With ``Clearance``, the targets are first held out of the bodies
+        they are paired with."""
         targets = unit_rotations(targets)
+        if self.clear is not None:
+            targets = self.clear.hold(targets, self._pose, dt)
         if max_turn > 0.0:
             targets = turn_toward(self.driven, targets, max_turn * max(float(dt), 0.0))
         if self.limits is not None:

@@ -19,12 +19,18 @@ from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.anim import FLAG_LOOP, AnimationSystem
 from nonoha_game_engine.articulation import (
     ARMATURE,
+    CLEARANCE_BAND,
+    CLEARANCE_SPEED,
+    CONTACT_CORE,
+    DEFAULT_CLEARANCE,
     MAX_JOINTS,
     ArticulationSystem,
     Body,
     BodyValues,
     Solver,
     blend_rotations,
+    capsules_apart,
+    clearance_push,
     model_to_rest,
     quat_mul,
     quat_rotate,
@@ -793,8 +799,115 @@ def turn_arm_into_trunk(values: dict, degrees: float) -> float:
 def test_contacts_push_an_arm_turned_into_the_trunk_out_toward_its_surface():
     # the target holds the upper arm 3.1 cm and 4.4 cm into the chest; MuJoCo's contacts are soft against the drive
     assert turn_arm_into_trunk({}, 165.0) > 0.03 and turn_arm_into_trunk({}, 170.0) > 0.04
-    assert turn_arm_into_trunk({"contacts": True}, 165.0) < 0.025
-    assert turn_arm_into_trunk({"contacts": True}, 170.0) < 0.033
+    assert turn_arm_into_trunk({"contacts": True, "clearance": None}, 165.0) < 0.025
+    assert turn_arm_into_trunk({"contacts": True, "clearance": None}, 170.0) < 0.033
+    # with held targets (the default) the upper arm, the top of its chain, is not held, and its contacts push only below
+    # their core: what its own target puts into the chest is held back less (the price of no jerk when a hand meets it)
+    assert 0.025 < turn_arm_into_trunk({"contacts": True}, 170.0) < turn_arm_into_trunk({}, 170.0)
+
+
+# -- clearance --
+
+def about_y(degrees: float) -> tuple[float, float, float, float]:
+    half = math.radians(degrees) / 2
+    return (0.0, math.sin(half), 0.0, math.cos(half))
+
+
+FOREARM_IN = (-80.0, -151.9)  # the upper arm forward, the forearm and hand pointed at the chest: the hand 3.7 cm in
+
+
+def bend_hand_into_trunk(values: dict, sweep: float = 0.0) -> tuple[float, float, list[np.ndarray]]:
+    """Over 2 s of the left upper arm's target turned forward and the lower arm's bent toward the chest (``FOREARM_IN``;
+    over the first ``sweep`` seconds from straight): how deep (metres) the lower arm and hand are in the trunk the most
+    over the last second, and the upper arm; and the targets the solver drove the joints toward, each tick."""
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    solver = Solver(Body(table, BodyValues.read(values)), HZ)
+    measured = Body(table, BodyValues.read({"contacts": True}))
+    held, upper, driven = 0.0, 0.0, []
+    for k in range(round(2.0 * HZ)):
+        share = min(1.0, k / (sweep * HZ)) if sweep > 0 else 1.0
+        targets = np.zeros((solver.body.size, 4))
+        targets[:, 3] = 1.0
+        targets[joint["leftUpperArm"]] = about_y(FOREARM_IN[0])
+        targets[joint["leftLowerArm"]] = about_y(FOREARM_IN[1] * share)
+        solver.advance(1.0 / HZ, targets, np.zeros((solver.body.size, 3)), 4)
+        driven.append(solver.driven.copy())
+        if k < HZ:
+            continue
+        positions, rotations = solver.frames()
+        ends = positions + quat_rotate(rotations, measured.contact_tip)
+        for a, b in measured.contact_pairs:
+            depth = float(measured.contact_radius[a] + measured.contact_radius[b]
+                          - capsules_apart(positions[a], ends[a], positions[b], ends[b]))
+            if joint["leftUpperArm"] in (a, b):
+                upper = max(upper, depth)
+            else:
+                held = max(held, depth)
+    return held, upper, driven
+
+
+def test_clearance_push_grows_smoothly_from_the_band_to_the_whole_depth():
+    apart = np.linspace(-0.05, 0.05, 2001)
+    push = clearance_push(apart, 0.02, 0.01)
+    assert (push[apart >= 0.03] == 0.0).all()
+    assert np.allclose(push[apart <= 0.01], 0.02 - apart[apart <= 0.01])  # the whole way to 2 cm apart
+    assert (apart + push >= 0.02 - 1e-12).all()  # never held nearer than the clearance
+    step = np.diff(push)
+    assert np.abs(step).max() <= (apart[1] - apart[0]) * 1.0001  # no jump; the slope at most 1
+    assert np.abs(np.diff(step)).max() < 1e-6  # nor a kink
+
+
+def test_clearance_is_read_as_metres_or_null():
+    assert BodyValues.read({}).clearance == DEFAULT_CLEARANCE
+    assert BodyValues.read({"clearance": 0.03}).clearance == 0.03
+    assert BodyValues.read({"clearance": None}).clearance is None
+    for wrong in (-0.01, True, "1 cm"):
+        with pytest.raises(ValueError, match="clearance"):
+            BodyValues.read({"clearance": wrong})
+
+
+def test_the_chains_turning_a_body_out_are_the_joints_of_its_group_above_it():
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    body = Body(table, BodyValues.read({"contacts": True}))
+    assert body.contact_chains[joint["leftHand"]] == (joint["leftHand"], joint["leftLowerArm"], joint["leftUpperArm"])
+    assert body.contact_chains[joint["leftUpperArm"]] == (joint["leftUpperArm"],)  # the shoulder is not in the group
+    assert joint["chest"] not in body.contact_chains  # the second group is not turned
+
+
+def test_with_held_targets_the_solver_contacts_are_the_core_of_the_contact_bodies():
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    held = Body(table, BodyValues.read({"contacts": True}))
+    only_contacts = Body(table, BodyValues.read({"contacts": True, "clearance": None}))
+    assert held.held_bodies == {joint["leftHand"], joint["leftLowerArm"]}  # the upper arm is the top of its chain
+    for bone in ("leftHand", "leftUpperArm", "chest"):
+        radius = float(held.contact_radius[joint[bone]])
+        assert f'name="g{joint[bone]}" type="capsule"' in held.mjcf(1.0 / HZ)
+        assert f'size="{radius * CONTACT_CORE:.9g}"' in held.mjcf(1.0 / HZ)
+        assert f'size="{radius:.9g}"' in only_contacts.mjcf(1.0 / HZ)
+
+
+def test_held_targets_keep_a_hand_bent_into_the_trunk_out_of_it():
+    # without contacts the hand is 3.7 cm in; MuJoCo's contacts push it out only part of the way, the target still in
+    assert bend_hand_into_trunk({})[0] > 0.03
+    assert bend_hand_into_trunk({"contacts": True, "clearance": None})[0] > 0.005
+    assert bend_hand_into_trunk({"contacts": True})[0] == 0.0  # held DEFAULT_CLEARANCE off: not touching
+
+
+def test_held_targets_turn_no_faster_than_the_targets_and_the_clearance_speed():
+    # the forearm swept into the chest over 1 s: the held targets move on smoothly, no jump when the hand reaches it
+    *_, given = bend_hand_into_trunk({"contacts": True, "clearance": None}, sweep=1.0)
+    *_, held = bend_hand_into_trunk({"contacts": True}, sweep=1.0)
+
+    def most_step(driven: list[np.ndarray]) -> float:
+        q = np.array(driven)
+        dot = np.abs(np.sum(q[1:] * q[:-1], axis=2)).clip(0.0, 1.0)
+        return float((2.0 * np.arccos(dot)).max())
+
+    assert most_step(held) <= most_step(given) + CLEARANCE_SPEED / HZ * 1.01
+    assert bend_hand_into_trunk({"contacts": True}, sweep=1.0)[0] < CLEARANCE_BAND
 
 
 def test_frames_of_a_pose_carry_the_joints_below_a_turned_one():

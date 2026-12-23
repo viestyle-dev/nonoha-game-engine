@@ -162,6 +162,7 @@ The model is an entry of the resource table's list `models`:
 | `gravity` | By kind: the part of gravity (0 to 1) the bodies feel. Not written: 0, and a joint holds its target |
 | `contacts` | `true` (the arms, hands and fingers against the hips, spine, chest and thighs) or a list of pairs of groups, each a list of parts of VRM humanoid bone names: a body of one group is pushed out of a body of the other (below). Not written: no contacts |
 | `fit` | The quantile (0 to 1, 0.5) of the skin's distance from a contact body's line taken as its radius |
+| `clearance` | Metres (0.02) a held body's target is kept from the bodies it is paired with (below); `null`: the targets are not held |
 
 The kinds not written take the values above (`radii`, `gains`) and no gravity. The catalog carries `models` (the
 names) and `model_defs` (the rest of each entry, with the one `file` taken), so a page loads the same file. The table is
@@ -250,6 +251,18 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   contact (MuJoCo's impedance 0.99) halved the ticks inside but doubled the arms' angular acceleration. In steps of
   1/60 s the contact is soft against a strong drive: an upper arm whose target lies 4.4 cm through the chest stays
   3 cm in it. Contacts add about 4% to the step.
+- Clearance: with `contacts`, the targets are held out of the trunk before the joints are driven toward them, so an
+  arm is not driven into the body and stopped there (each stop jerked the arm and flung the fingers: with contacts
+  alone the arms' angular acceleration rose by half and the fingers' nearly tripled). The lower arms and hands are
+  held, each by turning its hand, lower and upper arm: each tick, points along the body's line in the target pose
+  (MuJoCo's kinematics, not stepped) closer than `clearance` + 1 cm to touching are pushed out by weighted damped
+  least squares, from 0 at the edge of that band smoothly to the whole way to `clearance` off. The turns are carried
+  from tick to tick (at most 3 rad/s, back to 0 in 0.5 s when not needed), so a target found deep in the trunk is
+  not solved at once in a direction that flips from tick to tick. MuJoCo's contacts then push out only what goes
+  deeper than half the bodies' radii: a push, not each touch of a hand on a thigh. The upper arm (its contacts at its
+  own pivot) is not held: what its own target puts into the chest is held back only by that core. With the motions
+  of a model whose captured arms lie in its trunk, no body went more than 1 cm in, and the arms' and fingers' angular
+  acceleration came back to that without contacts (within 3%); the step took about 8.5% more than without contacts.
 - End joints: a joint with no child joint that no vertex of the model follows (the `_end` bones at the ends of a VRM's
   chains: `JointTable.undrawn`, read from the skinned meshes' `JOINTS_n` and `WEIGHTS_n`) has no joint in the solver.
   Its body is fixed to its parent's and its rotation stays the rest (or its constraint's): its turn would not be seen,
