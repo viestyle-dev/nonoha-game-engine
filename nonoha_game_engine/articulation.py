@@ -50,6 +50,12 @@ Clips: an entity with ``Animator`` (``anim``) whose clip has joint tracks gets t
 is solved: a joint named by a VRM humanoid bone or by its node name, a turn in the model's frame made relative to the
 joint's rest rotation (``model_to_rest``). Joints the clip does not name keep the targets written to them.
 
+Fading: when an entity's ``Animator`` changes its clip or its ``t0``, its targets fade from the clip played before
+(which goes on playing at its own time) to the new one over ``fade`` seconds: each joint's rotation is nlerp-ed by a
+smoothstep of the time gone, so the body is driven from one motion into the next and not toward a jump. A joint only
+the clip before names fades toward the target written to it. A change while fading fades from the clip that was coming
+in. 0: at once (only ``max_turn`` limits the jump).
+
 Turning speed: the targets a joint is driven toward turn toward the written ones (clip, turns) at most ``max_turn``
 radians per second, from the rest pose, so a clip that changes or a gaze that moves to another viewer does not jerk the
 body and fling what hangs on it. 4 rad/s keeps up with a clip's own motion (a wave) and holds the swing of hair to a
@@ -122,6 +128,13 @@ def quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
                      aw * by - ax * bz + ay * bw + az * bx,
                      aw * bz + ax * by - ay * bx + az * bw,
                      aw * bw - ax * bx - ay * by - az * bz], axis=-1)
+
+
+def blend_rotations(a: np.ndarray, b: np.ndarray, w: float) -> np.ndarray:
+    """The unit rotations (n × 4) a fraction ``w`` of the way from ``a`` to ``b`` (nlerp along the shorter arc)."""
+    b = np.where(np.sum(a * b, axis=-1, keepdims=True) < 0.0, -b, b)
+    q = a * (1.0 - w) + b * w
+    return q / np.linalg.norm(q, axis=-1, keepdims=True)
 
 
 def turn_toward(current: np.ndarray, goal: np.ndarray, most: float) -> np.ndarray:
@@ -415,6 +428,17 @@ class Solver:
         return out
 
 
+Played = tuple[str, float, float, int]  # a clip as an Animator plays it: its name, t0, speed and flags
+
+
+@dataclass
+class Playing:
+    """The clip an entity's Animator plays (as last seen), and the one its targets fade from since ``since``."""
+    now: Played
+    before: Played | None
+    since: float
+
+
 class ArticulationSystem(SystemNode):
     """Solve the joints of the Articulated entities as one body: targets, forces, gravity and springs (MuJoCo)"""
 
@@ -432,6 +456,8 @@ class ArticulationSystem(SystemNode):
                      "data_type": "f64", "default_value": 4.0},
         "max_bend": {"description": "Most radians a force holds a joint from its target: a force on a light body is "
                                     "scaled down to it (0: as given)", "data_type": "f64", "default_value": 0.5},
+        "fade": {"description": "Seconds the joint targets fade from the clip played before when an Animator changes "
+                                "its clip or t0 (0: at once)", "data_type": "f64", "default_value": 0.0},
     }
 
     def __init__(self, name: str):
@@ -440,7 +466,9 @@ class ArticulationSystem(SystemNode):
         self.max_steps = 4
         self.max_turn = 4.0
         self.max_bend = 0.5
+        self.fade = 0.0
         self._solvers: dict[tuple[int, int, int], tuple[int, Solver]] = {}  # (world, epoch, id) -> (model, solver)
+        self._playing: dict[tuple[int, int, int], Playing] = {}  # (world, epoch, id) -> the clip its Animator plays
         self._bodies: dict[tuple[int, int], Body | None] = {}  # (world, model) -> its body; None: it cannot be read
         self._read_at: tuple[int, int, int] = (0, 0, -1)  # the world, epoch and resources_rev the bodies were read at
 
@@ -449,12 +477,13 @@ class ArticulationSystem(SystemNode):
         max_steps = int(properties.get("max_steps", self.max_steps))  # type: ignore[arg-type]  # data_type i32
         max_turn = float(properties.get("max_turn", self.max_turn))  # type: ignore[arg-type]  # data_type f64
         max_bend = float(properties.get("max_bend", self.max_bend))  # type: ignore[arg-type]  # data_type f64
-        if not (hz > 0 and max_steps >= 1 and max_turn >= 0 and max_bend >= 0):
-            raise ValueError("hz must be above 0, max_steps 1 or more, max_turn and max_bend 0 or more")
+        fade = float(properties.get("fade", self.fade))  # type: ignore[arg-type]  # data_type f64
+        if not (hz > 0 and max_steps >= 1 and max_turn >= 0 and max_bend >= 0 and fade >= 0):
+            raise ValueError("hz must be above 0, max_steps 1 or more, max_turn, max_bend and fade 0 or more")
         self.properties.update(properties)
         if hz != self.hz:
             self._solvers.clear()  # their step length changes
-        self.hz, self.max_steps, self.max_turn, self.max_bend = hz, max_steps, max_turn, max_bend
+        self.hz, self.max_steps, self.max_turn, self.max_bend, self.fade = hz, max_steps, max_turn, max_bend, fade
         if self.parent_graph is not None:
             self.parent_graph.notify_properties_changed(self)
 
@@ -493,6 +522,7 @@ class ArticulationSystem(SystemNode):
             self._read_at = at
             self._bodies.clear()
             self._solvers.clear()
+            self._playing.clear()
         rows = world.view("Articulated", "JointTargets", "JointPose")
         ids = world.ids(rows)
         models = world.col("Articulated", "model")
@@ -517,7 +547,7 @@ class ArticulationSystem(SystemNode):
             solver = held[1]
             n = solver.body.size
             if animated is not None and animated[row]:
-                self._clip_targets(world, ctx, row, solver.body, targets)
+                self._clip_targets(world, ctx, key, row, solver.body, targets)
             forces, torques = np.zeros((n, 3)), None
             presses: list[tuple[int, int, np.ndarray, float]] = []  # (slot, joint, point in the model's frame, newtons)
             if forced[row]:
@@ -550,6 +580,8 @@ class ArticulationSystem(SystemNode):
             alive.add(key)
         for key in [k for k in self._solvers if k not in alive]:
             del self._solvers[key]
+        for key in [k for k in self._playing if k not in alive]:
+            del self._playing[key]
 
     @staticmethod
     def _capsule_shapes(world, row: int, body: Body) -> None:
@@ -595,30 +627,54 @@ class ArticulationSystem(SystemNode):
         rest = ~pressed & (np.abs(depth) < 1e-4) & (np.abs(speed) < 1e-3)
         joint[rest], depth[rest], speed[rest] = -1, 0.0, 0.0
 
-    def _clip_targets(self, world, ctx, row: int, body: Body, targets: np.ndarray) -> None:
-        """Write the joint tracks of the clip the entity's ``Animator`` plays to its targets (see ``anim``)."""
-        from . import requests  # here: requests -> anim
-        from .anim import clip_times, sample
+    def _clip_targets(self, world, ctx, key: tuple[int, int, int], row: int, body: Body, targets: np.ndarray) -> None:
+        """Write the joint tracks of the clip the entity's ``Animator`` plays to its targets (see ``anim``), faded from
+        the clip played before for ``fade`` seconds after the clip or its t0 changes (see the head of this module)."""
         if not ctx.running:
             return
         number = int(world.col("Animator", "clip")[row])
         names = ctx.resources.get("anims") or []
-        name = names[number] if 0 <= number < len(names) and isinstance(names[number], str) else None
-        clip = None if name is None else requests.anim_table(ctx).get(name)
-        if clip is None:  # the AnimationSystem says why
+        name = names[number] if 0 <= number < len(names) and isinstance(names[number], str) else ""
+        played: Played = (name, float(world.col("Animator", "t0")[row]), float(world.col("Animator", "speed")[row]),
+                          int(world.col("Animator", "flags")[row]))
+        held = self._playing.get(key)
+        if held is None or held.now != played:
+            before = held.now if held is not None and self.fade > 0.0 else None
+            held = self._playing[key] = Playing(played, before, ctx.now)
+        n = body.size
+        kept = targets[row, :n].astype(np.float64)
+        if not self._write_clip(ctx, played, body, targets[row, :n], only_while_written=True):
             return
+        if held.before is None:
+            return
+        w = (ctx.now - held.since) / self.fade if self.fade > 0.0 else 1.0
+        if w >= 1.0:
+            held.before = None
+            return
+        if self._write_clip(ctx, held.before, body, kept, only_while_written=False):
+            w = w * w * (3.0 - 2.0 * w)  # smoothstep: no jump in speed at either end
+            targets[row, :n] = blend_rotations(unit_rotations(kept), unit_rotations(targets[row, :n].astype(np.float64)), w)
+
+    def _write_clip(self, ctx, played: Played, body: Body, out: np.ndarray, only_while_written: bool) -> bool:
+        """Write the joint tracks of the clip ``played`` at ``ctx.now`` to ``out`` (a row of targets, n × 4); whether it
+        wrote. ``only_while_written``: not after a clip without FLAG_LOOP has ended (``anim.clip_times``)."""
+        from . import requests  # here: requests -> anim
+        from .anim import clip_times, sample
+        name, t0, speed, flags = played
+        clip = requests.anim_table(ctx).get(name) if name else None
+        if clip is None:  # the AnimationSystem says why
+            return False
         tracks = [tr for tr in clip.tracks if tr.joint]
         if not tracks:
-            return
-        at = slice(row, row + 1)
-        u, written = clip_times(ctx.now, ctx.dt, world.col("Animator", "t0")[at], world.col("Animator", "speed")[at],
-                                world.col("Animator", "flags")[at], clip.duration)
-        if not written[0]:
-            return
+            return False
+        u, written = clip_times(ctx.now, ctx.dt, np.array([t0]), np.array([speed]), np.array([flags]), clip.duration)
+        if only_while_written and not written[0]:
+            return False
         for tr in tracks:
             joint = body.joint_of.get(tr.joint)
             if joint is None:
                 self._warn_once(f"clip {name} joint {tr.joint}", "the clip %r names a joint %r the model does not have",
                                 name, tr.joint)
                 continue
-            targets[row, joint] = model_to_rest(body.rest_world[joint], sample(tr, u)[0].astype(np.float64))
+            out[joint] = model_to_rest(body.rest_world[joint], sample(tr, u)[0].astype(np.float64))
+        return True

@@ -23,6 +23,7 @@ from nonoha_game_engine.articulation import (
     Body,
     BodyValues,
     Solver,
+    blend_rotations,
     model_to_rest,
     quat_mul,
     quat_rotate,
@@ -392,7 +393,7 @@ def world_of(tmp_path):
         worlds.drop(world_id, entry)
 
 
-def tick(node: ArticulationSystem, world_id: int, entry, ticks: int = 1):
+def tick(node: AnimationSystem | ArticulationSystem, world_id: int, entry, ticks: int = 1):
     for _ in range(ticks):
         entry.ctx.tick += 1
         entry.ctx.dt = 1.0 / HZ
@@ -541,3 +542,69 @@ def test_node_plays_the_joint_tracks_of_the_animator_clip_and_warns_once_for_a_j
     assert angle(pose[SPINE]) == pytest.approx(30.0, abs=3.0)
     assert sum("'tail'" in r.getMessage() for r in caplog.records) == 1
     assert node.errors == 0
+
+
+def test_blend_rotations_goes_the_short_way_and_stays_unit():
+    a, b = np.array([about_z(0)]), -np.array([about_z(40)])  # the same turn as about_z(40), written the long way round
+    half = blend_rotations(a, b, 0.5)
+    assert angle(half[0]) == pytest.approx(20.0, abs=0.5)
+    assert np.linalg.norm(half[0]) == pytest.approx(1.0)
+
+
+def test_node_refuses_a_fade_below_0():
+    node = ArticulationSystem("articulation")
+    with pytest.raises(ValueError, match="fade"):
+        node.set_properties({"fade": -0.5})
+    node.set_properties({"fade": 0.8})
+    assert node.fade == 0.8
+
+
+def spine_after_a_change(world_of, fade: float) -> list[float]:
+    """The spine's target (degrees) each tick after the Animator changes from a clip holding it at 0° to one holding it
+    at 40°, with ``fade`` seconds of fading (the world's time goes on 1/60 s a tick)."""
+    world_id, entry = world_of()
+    data = entry.ctx.data_dir
+    (data / "anims").mkdir(exist_ok=True)  # the same data folder for each world of the test
+    for name, degrees in (("stand", 0), ("bow", 40)):
+        (data / "anims" / f"{name}.anim.json").write_text(json.dumps({"format": 1, "duration": 1.0, "tracks": [
+            {"joint": "spine", "interp": "nlerp", "times": [0], "values": [about_z(degrees)]}]}))
+    (data / "resources.json").write_text(json.dumps({"format": 1, "kinds": ["none"], "anims": ["stand", "bow"],
+                                                     "models": [{"name": "m", "file": "models/m.vrm"}]}))
+    requests.load_resources(entry.ctx)
+    node = ArticulationSystem("articulation")
+    node.set_properties({"fade": fade, "max_turn": 0.0})  # the fade alone
+    animation = AnimationSystem("animation")
+    clock = {"tick": 0}
+
+    def tick_on(system, ticks: int = 1) -> None:
+        for _ in range(ticks):
+            clock["tick"] += 1
+            entry.ctx.tick, entry.ctx.dt, entry.ctx.now = clock["tick"], 1.0 / HZ, clock["tick"] / HZ  # the World's
+            system.inputs["step"].dispatch(make_step(world_id, entry.epoch, clock["tick"], PHASE_UPDATE,
+                                                     clock["tick"] / HZ, 1.0 / HZ))
+
+    for system in (animation, node):  # the first steps register the types
+        tick_on(system)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    world.add(e, "Animator", clip=0, flags=FLAG_LOOP)
+    tick_on(node, 30)
+    row = int(world.indices(e)[0])
+    world.col("Animator", "clip")[row], world.col("Animator", "t0")[row] = 1, clock["tick"] / HZ  # it starts now
+    seen = []
+    for _ in range(90):
+        tick_on(node)
+        seen.append(angle(world.col("JointTargets", "rot")[row, SPINE]))
+    return seen
+
+
+def test_a_changed_clip_fades_into_the_targets_over_fade_seconds_without_a_jump(world_of):
+    faded = spine_after_a_change(world_of, 1.0)
+    steps = np.diff([0.0, *faded])
+    assert faded[0] < 1.0  # it starts from the clip before
+    assert faded[29] == pytest.approx(20.0, abs=1.5)  # half way at half the fade (smoothstep)
+    assert faded[-1] == pytest.approx(40.0, abs=1e-3)  # the clip's own target after the fade
+    assert (steps >= -1e-6).all() and steps.max() < 1.1  # never back, and at most 1.5 × 40° / 60 a tick
+    at_once = spine_after_a_change(world_of, 0.0)
+    assert at_once[0] == pytest.approx(40.0, abs=1e-3)  # 0: the jump as before

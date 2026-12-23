@@ -212,6 +212,11 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   or a gaze that moves to another viewer then does not jerk the body: with targets that jump, the hair of a VRM
   character swung 160° to 177° and the solver went unstable; with 4 rad/s it swings 40° to 50° and a clip's own motion
   (a wave) is followed as before.
+- Fading: when an entity's `Animator` changes its clip or its `t0`, its joint targets fade from the clip played
+  before (which goes on playing at its own time) to the new one over `fade` seconds (property `fade`, 0: at once).
+  Each joint's rotation is nlerp-ed by a smoothstep of the time gone, so the body is driven from one motion into the
+  next and not toward a jump that only `max_turn` slows. A joint only the clip before names fades toward the target
+  written to it; a change while fading fades from the clip that was coming in.
 - End joints: a joint with no child joint that no vertex of the model follows (the `_end` bones at the ends of a VRM's
   chains: `JointTable.undrawn`, read from the skinned meshes' `JOINTS_n` and `WEIGHTS_n`) has no joint in the solver.
   Its body is fixed to its parent's and its rotation stays the rest (or its constraint's): its turn would not be seen,
