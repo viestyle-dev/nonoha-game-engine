@@ -27,6 +27,7 @@ from nonoha_game_engine.pose_bundle import (
     FORMAT,
     HEAD,
     MAX_EXPRESSIONS,
+    ROOT,
     ROW,
     SURFACE,
     WETNESS,
@@ -45,13 +46,15 @@ HALF = math.sqrt(0.5)
 
 
 def fixture_bundle() -> bytes:
-    """Two rows: a turn of 90° about z beside the identity, with two expressions, a quarter wet and a dent (one that
-    bulges, one that sinks); then a -q and a row of zeros (both read as w >= 0), with no surface."""
+    """Two rows: a turn of 90° about z beside the identity, its root 12, -34 and 6 mm off its rest place, with two
+    expressions, a quarter wet and a dent (one that bulges, one that sinks); then a -q and a row of zeros (both read as
+    w >= 0), its root in place, with no surface."""
     return pose_bundle(7, 1.25, [3, (1 << 20) | 5], [0, 1],
                        [np.array([[0, 0, HALF, HALF], [0, 0, 0, 1]]),
                         np.array([[0, -HALF, 0, -HALF], [0, 0, 0, 0], [0.5, 0.5, 0.5, 0.5]])],
                        [Surface([1.0, 0.5], 0.25, [(1, [0.01, -0.02, 0.003], 0.04, 0.0015), (0, [0, 0, 0], 0.03, -0.0002)]),
-                        Surface()])
+                        Surface()],
+                       [[0.012, -0.034, 0.0056], [0.0, 0.0, 0.0]])
 
 
 def test_the_bundle_is_the_file_the_page_reads():
@@ -69,7 +72,8 @@ def test_the_bundle_has_a_head_and_a_row_per_entity_with_its_surface():
     bundle = fixture_bundle()
     assert HEAD.unpack_from(bundle) == (7, FORMAT, 2, 1.25)
     assert ROW.unpack_from(bundle, HEAD.size) == (3, 0, 2)
-    surface = HEAD.size + ROW.size + 2 * 8
+    assert ROOT.unpack_from(bundle, HEAD.size + ROW.size) == (12, -34, 6, 0)
+    surface = HEAD.size + ROW.size + ROOT.size + 2 * 8
     assert SURFACE.unpack_from(bundle, surface) == (2, 2, 16384)
     assert bundle[surface + SURFACE.size:surface + SURFACE.size + 2] == bytes([255, 128])
     dents = surface + SURFACE.size + 2
@@ -77,8 +81,9 @@ def test_the_bundle_has_a_head_and_a_row_per_entity_with_its_surface():
     assert DENT_ROW.unpack_from(bundle, dents + DENT_ROW.size) == (0, 0, 0, 0, 30, -2)
     second = surface + 32  # 4 + 2 + 2 × 12 = 30, padded to 32
     assert ROW.unpack_from(bundle, second) == ((1 << 20) | 5, 1, 3)
-    assert SURFACE.unpack_from(bundle, second + ROW.size + 3 * 8) == (0, 0, 0)
-    assert len(bundle) == second + ROW.size + 3 * 8 + 8
+    assert ROOT.unpack_from(bundle, second + ROW.size) == (0, 0, 0, 0)
+    assert SURFACE.unpack_from(bundle, second + ROW.size + ROOT.size + 3 * 8) == (0, 0, 0)
+    assert len(bundle) == second + ROW.size + ROOT.size + 3 * 8 + 8
     assert second % 8 == 0 and len(bundle) % 8 == 0
 
 
@@ -120,6 +125,7 @@ def test_node_sends_the_poses_then_the_step(world_entry):
     rows = world.indices(a)
     world.col("JointPose", "rot")[rows, :2] = [[0, 0, HALF, HALF], [0, 0, 0, 1]]
     world.col("JointPose", "count")[rows] = 2
+    world.col("JointPose", "root")[rows] = [0.25, -0.0104, 0.0]
     node = PoseBundleNode("pose")
     assert list(node.outputs) == ["bundle", "step"]
     sent = publish(node, world_id, entry, 12, 0.5)
@@ -130,14 +136,15 @@ def test_node_sends_the_poses_then_the_step(world_entry):
     at = HEAD.size
     for _ in range(2):
         entity, model, count = ROW.unpack_from(bundle, at)
-        at += ROW.size
-        by_id[entity] = (model, np.frombuffer(bundle, "<i2", count * 4, at).reshape(count, 4).tolist())
+        root = ROOT.unpack_from(bundle, at + ROW.size)
+        at += ROW.size + ROOT.size
+        by_id[entity] = (model, root, np.frombuffer(bundle, "<i2", count * 4, at).reshape(count, 4).tolist())
         at += count * 8
         assert SURFACE.unpack_from(bundle, at) == (0, 0, 0)  # the world has no Expressions, Wetness or Dents
         at += 8
     assert at == len(bundle)
-    assert by_id[int(a)] == (1, [[0, 0, 23170, 23170], [0, 0, 0, 32767]])
-    assert by_id[int(b)] == (0, [])  # no pose yet: no joints
+    assert by_id[int(a)] == (1, (250, -10, 0, 0), [[0, 0, 23170, 23170], [0, 0, 0, 32767]])
+    assert by_id[int(b)] == (0, (0, 0, 0, 0), [])  # no pose yet: no joints, the root in place
     assert world.col("JointPose", "rot").shape[1] == MAX_JOINTS
     assert node.errors == 0
 
@@ -177,7 +184,7 @@ def test_node_sends_the_expressions_wetness_and_dents_the_world_has(world_entry,
     world.add(a, "Dents", joint=[-1, 2, -1, -1], point=[[0, 0, 0], [0.001, 0.002, 0.003], [0, 0, 0], [0, 0, 0]],
               radius=[0, 0.04, 0, 0], depth=[0, 0.005, 0, 0])
     bundle = np.asarray(publish(PoseBundleNode("pose"), world_id, entry, 1, 0.0)[0][1][0]).tobytes()
-    at = HEAD.size + ROW.size  # no joints yet
+    at = HEAD.size + ROW.size + ROOT.size  # no joints yet
     assert SURFACE.unpack_from(bundle, at) == (MAX_EXPRESSIONS, 1, 32768)
     assert bundle[at + SURFACE.size:at + SURFACE.size + 2] == bytes([0, 255])
     assert DENT_ROW.unpack_from(bundle, at + SURFACE.size + MAX_EXPRESSIONS) == (2, 1, 2, 3, 40, 50)
@@ -193,5 +200,5 @@ def test_node_does_not_read_a_type_of_another_form_and_warns_once(world_entry, c
     node = PoseBundleNode("pose")
     for tick in (1, 2):
         bundle = np.asarray(publish(node, world_id, entry, tick, 0.0)[0][1][0]).tobytes()
-        assert SURFACE.unpack_from(bundle, HEAD.size + ROW.size) == (0, 0, 0)
+        assert SURFACE.unpack_from(bundle, HEAD.size + ROW.size + ROOT.size) == (0, 0, 0)
     assert sum("another form" in r.getMessage() for r in caplog.records) == 1

@@ -163,6 +163,8 @@ The model is an entry of the resource table's list `models`:
 | `contacts` | `true` (the arms, hands and fingers against the hips, spine, chest and thighs) or a list of pairs of groups, each a list of parts of VRM humanoid bone names: a body of one group is pushed out of a body of the other (below). Not written: no contacts |
 | `fit` | The quantile (0 to 1, 0.5) of the skin's distance from a contact body's line taken as its radius |
 | `clearance` | Metres (0.02) a held body's target is kept from the bodies it is paired with (below); `null`: the targets are not held |
+| `ground` | Parts of the names of the joints the model stands on (`["Foot", "Toes"]`): the root joints are placed each tick so they stand on the floor and a foot that bears does not slide (below). Not written: the roots are held at their rest places |
+| `balance` | A part of the name of a joint high in the body (`"head"`; with `ground`): the roots are tilted so it leans over the feet as it does at rest (below). Not written: not tilted |
 
 The kinds not written take the values above (`radii`, `gains`) and no gravity. The catalog carries `models` (the
 names) and `model_defs` (the rest of each entry, with the one `file` taken), so a page loads the same file. The table is
@@ -177,7 +179,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `Articulated` | persist | `model`: a number of `models`. Gives `JointTargets` and `JointPose` too |
 | `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
 | `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
-| `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `count`: the joints of the model |
+| `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the bodies after the tick in the model's frame: `a`, `b` f32[256, 3], `radius` f32[256], `touch` u8[256], `count` |
 | `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
 
@@ -185,6 +187,16 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
   before children, then by node number (`skeleton.joint_table`). A root joint (a humanoid's hips) is fixed to the entity at its place and turned to its target
   rotation (a kinematic body), so a motion's tilt and sway of the hips turn the body; `JointPose` gives it as its turn.
+- Ground: a motion file gives the joints' turns and not where the hips are, so with the roots held at their rest places a
+  model whose legs bend or sway hangs from its hips, and its feet float, sink and slide. With `ground`, each ground
+  joint's capsule gives two points (its ends lowered by its radius); a point's lift is its height above its height at
+  rest. Each tick the roots are put so the lowest lift is 0, and the points within 2 cm of it bear: the roots move
+  across the floor so the bearing points stay where they were (a foot that bears does not slide; a lifted one is set
+  down where it lands), and that offset goes back to 0 in 10 s, so the model does not wander off its entity's place.
+  With `balance`, the roots are also tilted about the model's X so that joint leans over the middle of the feet as it
+  does at rest (in 1 s, at most 10°): a motion's quick sway stays, its lasting lean (taken from a person of other
+  proportions) is taken back, and the feet are turned back by the tilt so the soles keep their turn to the floor. `JointPose.root`
+  carries the offset; a page puts the root joints that far off their rest places (`PoseRig.apply` of `nge-pose.js`).
 - Write `JointTargets` and `JointForces` between a `Query` and a `Write` (or from a clip), before `Articulation` in the
   update chain.
 - A clip's joint tracks (`{"joint": "leftUpperArm", "interp": "nlerp", ...}`, see [`anim.py`](../nonoha_game_engine/anim.py))

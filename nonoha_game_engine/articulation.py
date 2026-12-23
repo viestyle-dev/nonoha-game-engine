@@ -29,7 +29,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``Articulated`` | persist; requires the two below | ``model``: a number of the resource table's list ``models`` |
 | ``JointTargets`` | persist | ``rot`` f32[MAX_JOINTS, 4]: the target rotation of each joint |
 | ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
-| ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``count``: the joints of the model |
+| ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
 | ``JointCapsules`` | (given to every Articulated entity) | the bodies after the tick: ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched), ``count`` |
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
 
@@ -37,7 +37,8 @@ An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs
 {kind: [hz, damping ratio]}, "bone_gains": {part of a VRM humanoid bone name: [hz, damping ratio]}, "radii": {kind:
 metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
 "dent": {"radius", "per_newton", "most", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
-null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1, "clearance": metres or null}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
+null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1, "clearance": metres or null, "ground": [parts of joint
+names] or null, "balance": a part of a joint name or null}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
 may be touched (a part of the joint's node name or of its VRM humanoid bone name); without it every joint may be.
 ``dent`` gives the dents (``DEFAULT_DENT``). ``limits`` gives the humanoid joints a person's range (below).
 ``bone_gains`` gives a humanoid joint whose VRM humanoid bone name has a part of it (the first part written that it has)
@@ -118,6 +119,22 @@ Unstable steps: when MuJoCo finds a bad acceleration it puts the body back at re
 solver counts these (``Solver.resets``) and the node says so each time the count reaches 1, 2, 4, 8, ... (MuJoCo's own
 log says it once a run).
 
+Ground: with ``ground`` (the parts of the names of the joints a model stands on, ``["Foot", "Toes"]``), the root joints
+are placed each tick so the model stands on its floor: a motion file gives the turns of the joints and not where the
+hips are (``motion_files``: rotations only), so with the root held at its rest place a model whose legs bend or sway
+hangs from its hips, its feet float, sink and slide. Each ground joint's contact capsule gives two points, its ends
+lowered by its radius, and a point's lift is its height above its height at rest (a sole flat on the floor, as at rest,
+lifts 0 at every point). The root is put so the lowest lift is 0, and a point within ``GROUND_BAND`` of it bears (its
+weight grows from 0 at the band's edge to 1): the root moves across the floor so the bearing points stay where they were
+in the tick before (a foot that bears does not slide; one that is lifted is set down where it lands), and that offset
+goes back to 0 in ``GROUND_SETTLE`` seconds, so the model does not wander off its entity's place. With ``balance`` (a part
+of the name of a joint high in the body, ``"head"``) as well, the root is tilted about the model's X (forward is +Z) so
+that joint leans over the middle of the feet (the top ground joints) as it does at rest: a motion file's lean, taken
+from a person of other proportions, is not seen as the model's forward or backward lean. The tilt follows in ``BALANCE_SETTLE`` seconds, so a
+motion's quick sway stays and only its lasting lean is taken back, at most ``MAX_BALANCE`` radians, and the top ground
+joints (the feet) are turned back by it, so the soles keep their turn to the floor. ``JointPose.root`` carries the offset; a page puts the root joints that far off their
+rest places.
+
 Time: the world's ``ctx.dt`` is solved in steps of ``1 / hz`` seconds; what is left goes on to the next tick, and at
 most ``max_steps`` steps are taken in one tick (the time beyond is dropped, so a stalled world does not pile up steps).
 MuJoCo (the package ``mujoco-core``, the extra ``physics``) is imported when the node first runs; without it the node
@@ -162,6 +179,10 @@ CLEARANCE_RELAX = 0.5  # seconds in which a turn no longer needed goes back to 0
 CLEARANCE_POINTS = 5  # the points along a held body's line whose distances from the other body's line are held
 CLEARANCE_DAMPING = 0.05  # metres: the damping of the least squares turning them (no large turn near a singular arm)
 CLEARANCE_WEIGHT = 0.002  # metres of push at which a point's weight in the least squares is half
+GROUND_BAND = 0.02  # metres above the lowest ground point within which a point bears (see the module)
+GROUND_SETTLE = 10.0  # seconds in which the root's offset across the floor goes back to 0
+BALANCE_SETTLE = 1.0  # seconds in which the balance tilt follows the lean of the balanced joint
+MAX_BALANCE = np.radians(10.0)  # the most radians the balance tilts the root
 DENSITY = 1000.0  # kg/m³
 CONJUGATE = np.array([-1.0, -1.0, -1.0, 1.0])  # times a unit rotation (x, y, z, w): its inverse
 GRAVITY = (0.0, -9.81, 0.0)
@@ -183,7 +204,8 @@ JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "r
 DENTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
                     "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]}, "radius": {"dtype": "f32", "shape": [MAX_FORCES]},
                     "depth": {"dtype": "f32", "shape": [MAX_FORCES]}, "speed": {"dtype": "f32", "shape": [MAX_FORCES]}}}
-JOINT_POSE = {"public": True, "persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]}, "count": {"dtype": "u16"}}}
+JOINT_POSE = {"public": True, "persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
+                                                          "root": {"dtype": "f32", "shape": [3]}, "count": {"dtype": "u16"}}}
 
 
 def quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -351,6 +373,8 @@ class BodyValues:
     contacts: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] | None = None  # pairs of groups; None: no contacts
     fit: float = DEFAULT_FIT
     clearance: float | None = DEFAULT_CLEARANCE  # metres a target's paired bodies are held apart; None: not held
+    ground: tuple[str, ...] = ()  # parts of the names of the joints the model stands on; (): the root is held in place
+    balance: str | None = None  # a part of the name of the joint the root is tilted to keep over the feet; None: not
 
     @classmethod
     def read(cls, entry: dict) -> BodyValues:
@@ -366,6 +390,11 @@ class BodyValues:
         if not all(isinstance(d, dict) and not set(d) - set(KINDS) for d in (gains, radii, gravity)):
             raise ValueError(f"'gains', 'radii' and 'gravity' are dicts of the kinds {', '.join(KINDS)}")
         bone_gains = entry.get("bone_gains", {})
+        ground, balance = entry.get("ground") or [], entry.get("balance")
+        if not (isinstance(ground, list) and all(isinstance(s, str) and s for s in ground)):
+            raise ValueError("'ground' must be a list of names or null")
+        if not (balance is None or (isinstance(balance, str) and balance and ground)):
+            raise ValueError("'balance' is a part of a joint's name or null, and needs 'ground'")
         if not (isinstance(bone_gains, dict) and all(isinstance(part, str) and part for part in bone_gains)):
             raise ValueError("'bone_gains' is a dict of parts of humanoid bone names to [hz, damping ratio]")
         return cls(tuple(springs),
@@ -378,7 +407,7 @@ class BodyValues:
                    tuple((part, _pair(gain, f"bone_gains.{part}")) for part, gain in bone_gains.items()),
                    _contacts(entry.get("contacts")),
                    _part(entry["fit"], "fit") if "fit" in entry else DEFAULT_FIT,
-                   _clearance(entry))
+                   _clearance(entry), tuple(ground), balance)
 
 
 class Body:
@@ -400,6 +429,15 @@ class Body:
                                                            for part in values.touch) for i in range(n)])
         self.dent = dict(values.dent)
         self.roots = np.flatnonzero(self.parents < 0)
+        named = [any(part in table.names[i] or part in bone_of.get(i, "") for part in values.ground) for i in range(n)]
+        self.ground = np.flatnonzero(np.array(named, dtype=bool)) if values.ground else np.zeros(0, dtype=np.int64)
+        tops = [i for i in self.ground.tolist() if self.parents[i] >= 0 and self.parents[i] not in set(self.ground.tolist())]
+        self.ground_tops = np.array(tops, dtype=np.int64)  # the ground joints whose parent is not one (the feet)
+        balanced = [i for i in range(n) if values.balance is not None
+                    and (values.balance in table.names[i] or values.balance in bone_of.get(i, ""))]
+        if values.balance is not None and not balanced:
+            raise ValueError(f"'balance' names no joint of the model: {values.balance!r}")
+        self.balance = balanced[0] if balanced else -1  # the joint kept over the feet (Ground); -1: none
         parent_of_some = np.zeros(n, dtype=bool)
         parent_of_some[self.parents[self.parents >= 0]] = True
         undrawn = np.zeros(n, dtype=bool)
@@ -676,6 +714,119 @@ class Clearance:
         return out
 
 
+Quat = tuple[float, float, float, float]
+Vec = tuple[float, float, float]
+
+
+def _turned(q: Quat, v: Vec) -> Vec:
+    """``v`` turned by the unit rotation ``q`` (x, y, z, w), in floats: a few points a tick cost less than in numpy."""
+    qx, qy, qz, qw = q
+    x, y, z = v
+    tx, ty, tz = 2.0 * (qy * z - qz * y), 2.0 * (qz * x - qx * z), 2.0 * (qx * y - qy * x)
+    return x + qw * tx + qy * tz - qz * ty, y + qw * ty + qz * tx - qx * tz, z + qw * tz + qx * ty - qy * tx
+
+
+def _times(a: Quat, b: Quat) -> Quat:
+    """The rotation ``a`` × ``b`` (x, y, z, w), in floats (``quat_mul`` of one row)."""
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz)
+
+
+def _inverse(q: Quat) -> Quat:
+    return -q[0], -q[1], -q[2], q[3]
+
+
+def _quat(row: np.ndarray) -> Quat:
+    x, y, z, w = row.tolist()
+    return x, y, z, w
+
+
+class Ground:
+    """Where the root joints stand and how far they are tilted, from the ground joints that bear (see the module). A
+    tick handles a few points, a root and two feet, so it works in floats."""
+
+    def __init__(self, body: Body):
+        self.body = body
+        self._joints = body.ground.tolist()
+        self._tips: list[Vec] = [(x, y, z) for x, y, z in body.contact_tip[body.ground].tolist()]
+        self._radii: list[float] = body.contact_radius[body.ground].tolist()
+        self._roots = body.roots.tolist()
+        self._root_rest = [_quat(q) for q in body.rest[body.roots]]
+        self._tops = body.ground_tops.tolist()
+        self._top_rest = [_quat(q) for q in body.rest[body.ground_tops]]
+        self._top_parents = body.parents[body.ground_tops].tolist()
+        positions, rotations = body.frames()
+        rest = self._ends(positions, rotations)
+        self.rest = np.array(rest)  # the points at rest
+        self._rest_heights = [p[1] for p in rest]
+        self.lean = self._lean(positions) if body.balance >= 0 else 0.0  # the balanced joint's lean at rest
+        self.offset = np.zeros(3)  # metres the roots stand off their rest places
+        self.tilt = 0.0  # radians about the model's X the roots are tilted (balance)
+        self._placed: list[Vec] | None = None  # the points' places after the last tick (with the offset)
+
+    def _ends(self, positions: np.ndarray, rotations: np.ndarray) -> list[Vec]:
+        """The joint's end and the capsule's end of each ground joint, lowered by its radius: the joints' ends first."""
+        at, turn = positions[self._joints].tolist(), rotations[self._joints].tolist()
+        joints: list[Vec] = []
+        ends: list[Vec] = []
+        for (x, y, z), (qx, qy, qz, qw), tip, r in zip(at, turn, self._tips, self._radii):
+            ex, ey, ez = _turned((qx, qy, qz, qw), tip)
+            joints.append((x, y - r, z))
+            ends.append((x + ex, y + ey - r, z + ez))
+        return joints + ends
+
+    def _lean(self, positions: np.ndarray) -> float:
+        """Radians the balanced joint leans forward (+Z) over the middle of the feet."""
+        middle = positions[self._tops].mean(axis=0) if self._tops else positions[self._joints].mean(axis=0)
+        top = positions[self.body.balance]
+        return float(np.arctan2(top[2] - middle[2], max(float(top[1] - middle[1]), 0.1)))
+
+    def points(self, positions: np.ndarray, rotations: np.ndarray) -> np.ndarray:
+        """The ends of each ground joint's contact capsule lowered by its radius (2 × ground joints, × 3)."""
+        return np.array(self._ends(positions, rotations))
+
+    def step(self, positions: np.ndarray, rotations: np.ndarray, dt: float) -> None:
+        """Place and tilt the roots for the next steps from the frames after the last ones (``positions`` and
+        ``rotations``, with the offset)."""
+        placed = self._ends(positions, rotations)
+        ox, oy, oz = self.offset.tolist()
+        here = [(x - ox, y - oy, z - oz) for x, y, z in placed]  # where the points are with the roots at rest
+        lifts = [h[1] - r for h, r in zip(here, self._rest_heights)]
+        low = min(lifts)
+        bear = [max(0.0, 1.0 - (lift - low) / GROUND_BAND) ** 2 for lift in lifts]
+        total = sum(bear)  # 1 or more: the lowest point bears wholly
+        dt = max(float(dt), 0.0)
+        if self._placed is not None:  # the bearing points stay where they were
+            ox = sum(w * (p[0] - h[0]) for w, p, h in zip(bear, self._placed, here)) / total
+            oz = sum(w * (p[2] - h[2]) for w, p, h in zip(bear, self._placed, here)) / total
+        settle = float(np.exp(-dt / GROUND_SETTLE))
+        ox, oy, oz = ox * settle, -low, oz * settle
+        if self.body.balance >= 0:
+            lean = self._lean(positions) - self.lean
+            self.tilt = min(max(self.tilt - min(dt / BALANCE_SETTLE, 1.0) * lean, -MAX_BALANCE), MAX_BALANCE)
+        self.offset = np.array((ox, oy, oz))
+        self._placed = [(x + ox, y + oy, z + oz) for x, y, z in here]
+
+    def tilted(self, targets: np.ndarray, rotations: np.ndarray) -> np.ndarray:
+        """``targets`` (size × 4) with the roots tilted by ``tilt`` about the model's X and the top ground joints turned
+        back by it in their parents' frames (``rotations``: the frames after the last steps, the tilt in them)."""
+        if self.tilt == 0.0:
+            return targets
+        out = targets.copy()
+        half = 0.5 * self.tilt
+        tilt: Quat = (float(np.sin(half)), 0.0, 0.0, float(np.cos(half)))
+        for joint, rest in zip(self._roots, self._root_rest):
+            out[joint] = _times(_inverse(rest), _times(tilt, _times(rest, _quat(targets[joint]))))
+        back = _inverse(tilt)
+        for joint, rest, parent in zip(self._tops, self._top_rest, self._top_parents):
+            up = _quat(rotations[parent])
+            turn = _times(_inverse(up), _times(back, up))
+            out[joint] = _times(_inverse(rest), _times(turn, _times(rest, _quat(targets[joint]))))
+        return out
+
+
 class Solver:
     """One entity's body in MuJoCo, and the time it has not solved yet."""
 
@@ -711,6 +862,8 @@ class Solver:
                 + np.arange(3)
         self.clear = Clearance(body, hz, self.bodies, self.qpos) \
             if body.contact_pairs and body.contact_chains and body.clearance is not None else None
+        self.ground = Ground(body) if len(body.ground) else None
+        self._root_places = body.offsets[body.roots]  # the roots' rest places (the mocap bodies' with no offset)
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
         self._pose = self._solved()
@@ -723,6 +876,11 @@ class Solver:
         toward its last constrained rotation instead. With ``Clearance``, the targets are first held out of the bodies
         they are paired with."""
         targets = unit_rotations(targets)
+        if self.ground is not None:
+            positions, rotations = self.frames()
+            self.ground.step(positions, rotations, dt)
+            targets = self.ground.tilted(targets, rotations)
+            self.data.mocap_pos[self._mocap] = self._root_places + self.ground.offset
         if self.clear is not None:
             targets = self.clear.hold(targets, self._pose, dt)
         if max_turn > 0.0:
@@ -790,6 +948,10 @@ class Solver:
         """Each joint's position (size × 3) and rotation (size × 4, x y z w) in the model's frame, after the last step."""
         return (self.data.xpos.ravel().take(self._xpos_at).reshape(-1, 3),
                 self.data.xquat.ravel().take(self._xquat_at).reshape(-1, 4))
+
+    def root(self) -> np.ndarray:
+        """Metres the root joints stand off their rest places in the model's frame (``Ground``; 0 without it)."""
+        return np.zeros(3) if self.ground is None else self.ground.offset.copy()
 
     def pose(self) -> np.ndarray:
         """The rotation of each joint relative to its rest rotation (size × 4, x y z w), its constraint's for a
@@ -952,6 +1114,7 @@ class ArticulationSystem(SystemNode):
                                 "back at rest (%d times)", entity, solver.resets)
             pose[row, :n] = solver.pose()
             pose[row, n:] = 0.0
+            world.col("JointPose", "root")[row] = solver.root()
             count[row] = n
             positions, rotations = solver.frames()
             self._capsules(world, row, solver.body, positions, rotations)

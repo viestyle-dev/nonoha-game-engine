@@ -158,24 +158,25 @@ no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](
 | Bytes | Type | Content |
 | --- | --- | --- |
 | 0 | `u32` | tick |
-| 4 | `u16` | format (2) |
+| 4 | `u16` | format (3) |
 | 6 | `u16` | rows N |
 | 8 | `f64` | time: `now` of the step, the time of `signals` |
-| 16 | rows | N rows, each 8 + 8 J bytes and the surface |
+| 16 | rows | N rows, each 16 + 8 J bytes and the surface |
 
 | Bytes of a row | Type | Content |
 | --- | --- | --- |
 | 0 | `u32` | ID |
 | 4 | `u16` | model (a number of the list `models`) |
 | 6 | `u16` | joints J (`JointPose.count`) |
-| 8 | `i16[J, 4]` | each joint's rotation relative to its rest rotation, x y z w in steps of 1/32767, w 0 or more |
-| 8 + 8 J | `u8`, `u8`, `u16` | the surface: expressions E, dents D, wetness (steps of 1/65535) |
-| 12 + 8 J | `u8[E]` | each expression's weight (steps of 1/255), in the order of the model entry's `expressions` |
-| 12 + 8 J + E | D × 12 bytes | each dent: joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm), depth `i16` (0.1 mm; below 0 it bulges) |
+| 8 | `i16[3]`, `u16` | how far the root joints stand off their rest places (`JointPose.root`), x y z in mm of the model's frame; 0 |
+| 16 | `i16[J, 4]` | each joint's rotation relative to its rest rotation, x y z w in steps of 1/32767, w 0 or more |
+| 16 + 8 J | `u8`, `u8`, `u16` | the surface: expressions E, dents D, wetness (steps of 1/65535) |
+| 20 + 8 J | `u8[E]` | each expression's weight (steps of 1/255), in the order of the model entry's `expressions` |
+| 20 + 8 J + E | D × 12 bytes | each dent: joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm), depth `i16` (0.1 mm; below 0 it bulges) |
 | | | zeros to a multiple of 8 bytes |
 
 - Little endian. A row starts on a multiple of 8. It goes out at every publish step (the bundled sample model, 154
-  joints, no surface: 1,264 bytes).
+  joints, no surface: 1,272 bytes).
 - The surface comes from the entity's `Expressions` (`weight` f32[16]), `Wetness` (`value` f32) and `Dents`
   ([world.md](world.md#articulation)) when the world has them; a world declares the first two (a scene's types:
   `{"persist": true, "fields": {"weight": {"dtype": "f32", "shape": [16]}}}` and `{"persist": true, "fields":

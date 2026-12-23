@@ -1,0 +1,186 @@
+"""Ground and balance (articulation.Ground): a model with ``ground`` stands on its floor, a foot that bears does not
+slide, and with ``balance`` its center of mass stands over its feet, the soles kept to the floor."""
+
+import json
+import math
+
+import numpy as np
+import pytest
+
+from nonoha_game_engine.articulation import (
+    CONJUGATE,
+    Body,
+    BodyValues,
+    Solver,
+    model_to_rest,
+    quat_mul,
+)
+from nonoha_game_engine.skeleton import joint_table
+
+HZ = 60.0
+
+
+def legs_doc() -> dict:
+    """A glTF standing at rest: hips > spine > head, and two legs > lower legs > feet > toes, the soles near y 0."""
+    nodes = [
+        {"name": "Armature", "children": [1]},
+        {"name": "Hips", "translation": [0, 0.9, 0], "children": [2, 4, 8]},
+        {"name": "Spine", "translation": [0, 0.25, 0], "children": [3]},
+        {"name": "Head", "translation": [0, 0.4, 0]},
+        {"name": "LeftUpperLeg", "translation": [0.1, -0.05, 0], "children": [5]},
+        {"name": "LeftLowerLeg", "translation": [0, -0.4, 0], "children": [6]},
+        {"name": "LeftFoot", "translation": [0, -0.38, 0], "children": [7]},
+        {"name": "LeftToes", "translation": [0, -0.05, 0.12]},
+        {"name": "RightUpperLeg", "translation": [-0.1, -0.05, 0], "children": [9]},
+        {"name": "RightLowerLeg", "translation": [0, -0.4, 0], "children": [10]},
+        {"name": "RightFoot", "translation": [0, -0.38, 0], "children": [11]},
+        {"name": "RightToes", "translation": [0, -0.05, 0.12]},
+    ]
+    bones = {"hips": 1, "spine": 2, "head": 3, "leftUpperLeg": 4, "leftLowerLeg": 5, "leftFoot": 6, "leftToes": 7,
+             "rightUpperLeg": 8, "rightLowerLeg": 9, "rightFoot": 10, "rightToes": 11}
+    return {"asset": {"version": "2.0"}, "nodes": nodes, "skins": [{"joints": list(range(1, 12))}],
+            "extensions": {"VRMC_vrm": {"humanoid": {"humanBones": {b: {"node": n} for b, n in bones.items()}}}}}
+
+
+def body(entry: dict) -> Body:
+    return Body(joint_table(legs_doc()), BodyValues.read(entry))
+
+
+def about(axis: str, degrees: float) -> np.ndarray:
+    half = math.radians(degrees) / 2
+    q = np.zeros(4)
+    q["xyz".index(axis)] = math.sin(half)
+    q[3] = math.cos(half)
+    return q
+
+
+def targets(b: Body, turns: dict[str, np.ndarray]) -> np.ndarray:
+    """Targets (size × 4) turning the bones by ``turns`` in the model's frame (the VRM animation form)."""
+    out = np.zeros((b.size, 4))
+    out[:, 3] = 1.0
+    for bone, turn in turns.items():
+        j = b.joint_of[bone]
+        out[j] = model_to_rest(b.rest_world[j:j + 1], turn[None])[0]
+    return out
+
+
+def run(solver: Solver, seconds: float, goal: np.ndarray) -> None:
+    forces = np.zeros((solver.body.size, 3))
+    for _ in range(round(seconds * HZ)):
+        solver.advance(1.0 / HZ, goal, forces, 4)
+
+
+def lifts(solver: Solver) -> np.ndarray:
+    """The ground points' heights above theirs at rest (Ground.points), after the last step."""
+    assert solver.ground is not None
+    return solver.ground.points(*solver.frames())[:, 1] - solver.ground.rest[:, 1]
+
+
+GROUND = {"ground": ["Foot", "Toes"]}
+CROUCH = {"leftUpperLeg": about("x", -35), "rightUpperLeg": about("x", -35), "leftLowerLeg": about("x", 70),
+          "rightLowerLeg": about("x", 70), "leftFoot": about("x", -35), "rightFoot": about("x", -35)}
+
+
+@pytest.mark.parametrize("entry, message", [
+    ({"ground": "Foot"}, "'ground' must be a list"),
+    ({"ground": ["Foot"], "balance": True}, "'balance' is a part of a joint's name"),
+    ({"balance": "head"}, "needs 'ground'"),
+])
+def test_body_values_refuse(entry, message):
+    with pytest.raises(ValueError, match=message):
+        BodyValues.read(entry)
+
+
+def test_the_ground_joints_are_the_feet_and_toes_and_the_tops_the_feet():
+    b = body(GROUND)
+    assert sorted(b.ground.tolist()) == sorted(b.joint_of[n] for n in ("leftFoot", "rightFoot", "leftToes", "rightToes"))
+    assert sorted(b.ground_tops.tolist()) == sorted(b.joint_of[n] for n in ("leftFoot", "rightFoot"))
+    assert not len(body({}).ground) and Solver(body({}), HZ).ground is None
+
+
+def test_at_rest_the_root_stays_in_place():
+    s = Solver(body({**GROUND, "balance": "head"}), HZ)
+    run(s, 1.0, targets(s.body, {}))
+    assert np.abs(s.root()).max() < 2e-3
+
+
+def test_a_crouch_lowers_the_root_so_the_feet_stay_on_the_floor():
+    held, grounded = Solver(body({}), HZ), Solver(body(GROUND), HZ)
+    for s in (held, grounded):
+        run(s, 2.0, targets(s.body, CROUCH))
+    feet = [held.body.joint_of[n] for n in ("leftFoot", "rightFoot")]
+    assert (held.frames()[0][feet, 1] - held.body.frames()[0][feet, 1]).min() > 0.04  # held at the hips: they float
+    assert abs(lifts(grounded).min()) < 0.003
+    assert grounded.root()[1] < -0.04
+
+
+def test_a_foot_that_bears_does_not_slide_when_the_legs_sway():
+    sway = {"leftUpperLeg": about("z", 8), "rightUpperLeg": about("z", 8), "leftFoot": about("z", -8),
+            "rightFoot": about("z", -8)}
+    moved = {}
+    for name, entry in (("held", {}), ("grounded", GROUND)):
+        s = Solver(body(entry), HZ)
+        j = s.body.joint_of["leftFoot"]
+        run(s, 0.5, targets(s.body, {}))
+        before = s.frames()[0][j].copy()
+        run(s, 0.6, targets(s.body, sway))
+        moved[name] = float(np.linalg.norm((s.frames()[0][j] - before)[[0, 2]]))
+        if name == "grounded":
+            assert s.root()[0] < -0.05  # the hips went over to the side the legs lean from
+    assert moved["held"] > 0.08
+    assert moved["grounded"] < 0.012
+
+
+def test_balance_tilts_a_forward_lean_back_over_the_feet_and_keeps_the_soles_flat():
+    lean = {"spine": about("x", 25)}
+    leans = {}
+    for name, entry in (("ground", GROUND), ("balance", {**GROUND, "balance": "head"})):
+        s = Solver(body(entry), HZ)
+        run(s, 5.0, targets(s.body, lean))
+        positions, rotations = s.frames()
+        head, feet = positions[s.body.joint_of["head"]], positions[s.body.ground_tops].mean(axis=0)
+        leans[name] = math.degrees(math.atan2(head[2] - feet[2], head[1] - feet[1]))
+        if name == "balance":
+            assert s.ground is not None and s.ground.tilt < -math.radians(5)
+            for foot in ("leftFoot", "rightFoot"):
+                j = s.body.joint_of[foot]
+                turn = quat_mul(rotations[j], s.body.rest_world[j] * CONJUGATE)
+                assert math.degrees(2 * math.acos(min(1.0, abs(turn[3])))) < 1.5  # the sole kept to the floor
+    assert leans["ground"] > 5.0  # the trunk turned 25° forward leans the head over the feet
+    assert abs(leans["balance"]) < 0.5  # over them as at rest (upright)
+
+
+def test_balance_refuses_a_joint_the_model_does_not_have():
+    with pytest.raises(ValueError, match="names no joint"):
+        body({**GROUND, "balance": "tail"})
+
+
+def test_the_node_writes_the_root_offset_to_the_pose(tmp_path):
+    from test_articulation import glb, tick  # the node's world helpers
+
+    from nonoha_game_engine import requests, systems, worlds
+    from nonoha_game_engine.articulation import ArticulationSystem
+    from nonoha_game_engine.ecs import World
+    from nonoha_game_engine.schema import SCHEMA
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(legs_doc()))
+    (tmp_path / "resources.json").write_text(json.dumps(
+        {"format": 1, "kinds": ["none"], "models": [{"name": "m", "file": "models/m.vrm", **GROUND}]}))
+    ctx = systems.Context(data_dir=tmp_path)
+    requests.load_resources(ctx)
+    entry = worlds.WorldEntry(World(8, SCHEMA), ctx, 7)
+    world_id = worlds.put(entry)
+    ctx.world_id = world_id
+    try:
+        node = ArticulationSystem("articulation")
+        tick(node, world_id, entry)
+        world = entry.world
+        e = world.create()
+        world.add(e, "Articulated", model=0)
+        b = body(GROUND)
+        world.col("JointTargets", "rot")[world.indices(e), :b.size] = targets(b, CROUCH)
+        tick(node, world_id, entry, 120)
+        assert world.col("JointPose", "root")[int(world.indices(e)[0]), 1] < -0.04
+        assert node.errors == 0
+    finally:
+        worlds.drop(world_id, entry)
