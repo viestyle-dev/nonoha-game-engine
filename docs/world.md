@@ -217,6 +217,14 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   Each joint's rotation is nlerp-ed by a smoothstep of the time gone, so the body is driven from one motion into the
   next and not toward a jump that only `max_turn` slows. A joint only the clip before names fades toward the target
   written to it; a change while fading fades from the clip that was coming in.
+- Limits: a model's entry with `"limits": true` holds each VRM humanoid joint the solver turns in a person's range
+  (`joint_limits.HUMAN`): a box of degrees about the model's X, Y and Z at rest (the T pose, facing +Z, palms down) on
+  the rotation vector of the joint's turn from rest. The fingers, the elbows and the knees do not bend backward (that
+  side of their box is 0); the wrists and the neck stay within a person's reach; the hips have no limit; the right
+  side is the left mirrored. A target outside is put on the box's edge before the joint is driven toward it, and after
+  each step a joint a force or its own swing took out is put back on the edge, without the part of its angular velocity
+  that turns it further out, so the pose has no joint outside its box. `"limits": {bone: [[lo, hi], [lo, hi], [lo, hi]]
+  or null}` changes the boxes of some bones (null: no limit) and keeps the others' ([`joint_limits.py`](../nonoha_game_engine/joint_limits.py)).
 - End joints: a joint with no child joint that no vertex of the model follows (the `_end` bones at the ends of a VRM's
   chains: `JointTable.undrawn`, read from the skinned meshes' `JOINTS_n` and `WEIGHTS_n`) has no joint in the solver.
   Its body is fixed to its parent's and its rotation stays the rest (or its constraint's): its turn would not be seen,

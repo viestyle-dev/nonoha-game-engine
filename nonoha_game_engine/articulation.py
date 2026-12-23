@@ -29,9 +29,17 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
 {kind: [hz, damping ratio]}, "radii": {kind: metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
-"dent": {"radius", "per_newton", "most", "hz", "damping"}}``; a kind not written takes ``DEFAULT_GAINS``,
-``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that may be touched (a part of the joint's node name or of
-its VRM humanoid bone name); without it every joint may be. ``dent`` gives the dents (``DEFAULT_DENT``).
+"dent": {"radius", "per_newton", "most", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
+null}}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
+may be touched (a part of the joint's node name or of its VRM humanoid bone name); without it every joint may be.
+``dent`` gives the dents (``DEFAULT_DENT``). ``limits`` gives the humanoid joints a person's range (below).
+
+Limits: with ``limits`` (``joint_limits.read_limits``: true is ``joint_limits.HUMAN``, a dict changes some bones' boxes),
+each humanoid joint the solver turns (not a constrained one) is held in its box of degrees about the model's X, Y and Z
+at rest: its target is put into the box before it is driven toward it, and after each step of the solver a joint that a
+force or its own swing took out of its box is put back on its edge and stops turning further out (the part of its
+angular velocity outward, about the axes it was held on, is set to 0), so the pose the node writes has no joint outside
+its box. ``Solver.held`` counts the joints put back.
 
 Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
 ``JointForces`` presses dent ``k``: while the force acts, the dent's depth is driven toward ``|force| × per_newton``
@@ -87,6 +95,7 @@ from nonoha_core.data_type import PropertyDataType
 
 from . import datafiles
 from .joint_constraints import JointConstraints
+from .joint_limits import Box, JointLimits, read_limits
 from .skeleton import MODEL_SUFFIXES, JointTable, read_joint_table
 from .step import PHASE_UPDATE
 from .system_node import SystemNode
@@ -205,6 +214,7 @@ class BodyValues:
     gravity: dict[str, float]
     touch: tuple[str, ...] | None = None  # parts of the names of the joints that may be touched; None: every joint
     dent: tuple[tuple[str, float], ...] = tuple(DEFAULT_DENT.items())
+    limits: tuple[tuple[str, Box], ...] | None = None  # the humanoid bones' boxes (joint_limits); None: no limits
 
     @classmethod
     def read(cls, entry: dict) -> BodyValues:
@@ -224,7 +234,8 @@ class BodyValues:
                    {k: _positive(radii[k], f"radii.{k}") if k in radii else DEFAULT_RADII[k] for k in KINDS},
                    {k: _part(gravity[k], f"gravity.{k}") if k in gravity else 0.0 for k in KINDS},
                    None if touch is None else tuple(touch),
-                   tuple((k, _positive(dent[k], f"dent.{k}") if k in dent else v) for k, v in DEFAULT_DENT.items()))
+                   tuple((k, _positive(dent[k], f"dent.{k}") if k in dent else v) for k, v in DEFAULT_DENT.items()),
+                   None if (limits := read_limits(entry.get("limits"))) is None else tuple(limits.items()))
 
 
 class Body:
@@ -276,6 +287,8 @@ class Body:
         # the inertia each joint carries: its subtree's bodies about the joint, at rest
         positions, rotations = self._rest_frames()
         self.rest_world = rotations  # each joint's rest rotation in the model's frame
+        self.humanoid = dict(table.humanoid)
+        self.limits = None if values.limits is None else self.limits_of(dict(values.limits))
         centers = positions + quat_rotate(rotations, self.com)
         subtree = np.eye(n)  # subtree[a, b] is 1 when body b moves with joint a
         for i in range(n - 1, -1, -1):  # children come after parents, so a subtree is summed before its root
@@ -287,6 +300,13 @@ class Body:
         ratio = np.array([values.gains[KINDS[k]][1] for k in kind])
         self.kp = carried * omega**2
         self.kd = 2.0 * ratio * carried * omega
+
+    def limits_of(self, boxes: dict[str, Box]) -> JointLimits:
+        """The limits of ``boxes`` (VRM 1.0 humanoid bone -> box) on the joints the solver turns (not a constrained
+        one): what ``limits`` gives the solver, and what a bench measures a pose against."""
+        eligible = self.jointed.copy()
+        eligible[self.constrained] = False
+        return JointLimits.of(self.humanoid, self.rest_world, boxes, eligible)
 
     def _rest_frames(self) -> tuple[np.ndarray, np.ndarray]:
         """Positions and rotations of the joints in the model's frame, at rest."""
@@ -353,6 +373,14 @@ class Solver:
         self.driven = np.zeros((body.size, 4))
         self.driven[:, 3] = 1.0  # the targets the joints are driven toward, turned toward the written ones (max_turn)
         self._torqued = False  # torques were applied in the tick before
+        self.limits = body.limits if body.limits is not None and len(body.limits) else None
+        if self.limits is not None:  # where the limited joints' rotations and angular velocities are in qpos and qvel
+            limited = [mj_name2id(self.model, mjtObj.mjOBJ_JOINT, f"j{i}") for i in self.limits.joints]
+            self._limit_qpos = np.array([self.model.jnt_qposadr[j] for j in limited], dtype=np.int64)[:, None] \
+                + np.arange(4)
+            self._limit_dof = np.array([self.model.jnt_dofadr[j] for j in limited], dtype=np.int64)[:, None] \
+                + np.arange(3)
+        self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
         self._pose = self._solved()
 
@@ -365,6 +393,8 @@ class Solver:
         targets = unit_rotations(targets)
         if max_turn > 0.0:
             targets = turn_toward(self.driven, targets, max_turn * max(float(dt), 0.0))
+        if self.limits is not None:
+            targets[self.limits.joints] = self.limits.clamp(targets[self.limits.joints])[0]
         self.driven = targets.copy()
         targets[self.body.constrained] = self._pose[self.body.constrained]
         self.model.qpos_spring[self.qpos] = targets[self.body.moving][:, XYZW_TO_WXYZ]
@@ -377,6 +407,8 @@ class Solver:
         until = self.data.time + (steps - 0.5) * self.h
         for _ in range(steps):
             self._mj_step(self.model, self.data)
+            if self.limits is not None:
+                self._hold_limits(self.limits)
         if steps and self.data.time < until:  # MuJoCo put the body back at rest (and its time back to 0)
             self.resets += 1
         self.carry -= steps * self.h
@@ -385,6 +417,16 @@ class Solver:
         if steps:
             self._pose = self._solved()
         return steps
+
+    def _hold_limits(self, limits: JointLimits) -> None:
+        """Put the joints the step took out of their limits back on the edge, and stop them turning further out."""
+        held, outside, side = limits.clamp(self.data.qpos[self._limit_qpos][:, WXYZ_TO_XYZW])
+        if outside.any():
+            rows = np.flatnonzero(outside)
+            self.data.qpos[self._limit_qpos[rows]] = held[rows][:, XYZW_TO_WXYZ]
+            dofs = self._limit_dof[rows]
+            self.data.qvel[dofs] = limits.without_outward(rows, held[rows], side[rows], self.data.qvel[dofs])
+            self.held += len(rows)
 
     def torque_at(self, joint: int, point: np.ndarray, force: np.ndarray) -> np.ndarray:
         """The torque about the center of ``joint``'s body of ``force`` acting at ``point`` (the model's frame)."""
