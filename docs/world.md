@@ -157,6 +157,7 @@ The model is an entry of the resource table's list `models`:
 | `file` | The model, a path in the data folder (`.glb`, `.gltf`, `.vrm`), or a list of paths: the first one that is in the data folder when the table is read, else the last (`["models/own.vrm", "models/body.vrm"]`: a file a user puts, then the one shipped) |
 | `springs` | Parts of joint names that swing as springs, beside the joints the VRM lists for its secondary motion |
 | `gains` | By kind (`humanoid`: a VRM humanoid bone, `spring`, `other`): the natural frequency (Hz) and damping ratio of a joint's spring, for the inertia of the bodies it carries |
+| `bone_gains` | By a part of a VRM humanoid bone name: the frequency and damping ratio of that bone's spring instead of its kind's (the first part written that the name has). A finger carries little, so at the body's frequency its hand's swing flings it about; `{"Thumb": [12, 1], "Index": [12, 1], "Middle": [12, 1], "Ring": [12, 1], "Little": [12, 1]}` holds the fingers to their hand |
 | `radii` | By kind: the radius (metres) of the capsule from a joint to its children (density 1000 kg/m³) |
 | `gravity` | By kind: the part of gravity (0 to 1) the bodies feel. Not written: 0, and a joint holds its target |
 

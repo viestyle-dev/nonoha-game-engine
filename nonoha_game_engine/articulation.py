@@ -28,11 +28,15 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
-{kind: [hz, damping ratio]}, "radii": {kind: metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
+{kind: [hz, damping ratio]}, "bone_gains": {part of a VRM humanoid bone name: [hz, damping ratio]}, "radii": {kind:
+metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
 "dent": {"radius", "per_newton", "most", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
 null}}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
 may be touched (a part of the joint's node name or of its VRM humanoid bone name); without it every joint may be.
 ``dent`` gives the dents (``DEFAULT_DENT``). ``limits`` gives the humanoid joints a person's range (below).
+``bone_gains`` gives a humanoid joint whose VRM humanoid bone name has a part of it (the first part written that it has)
+that spring instead of its kind's: a finger carries little, so at the body's frequency its hand's swing flings it about
+(``{"Thumb": [12, 1], "Index": [12, 1], …}`` holds the fingers to their hand as a person's do).
 
 Limits: with ``limits`` (``joint_limits.read_limits``: true is ``joint_limits.HUMAN``, a dict changes some bones' boxes),
 each humanoid joint the solver turns (not a constrained one) is held in its box of degrees about the model's X, Y and Z
@@ -215,6 +219,7 @@ class BodyValues:
     touch: tuple[str, ...] | None = None  # parts of the names of the joints that may be touched; None: every joint
     dent: tuple[tuple[str, float], ...] = tuple(DEFAULT_DENT.items())
     limits: tuple[tuple[str, Box], ...] | None = None  # the humanoid bones' boxes (joint_limits); None: no limits
+    bone_gains: tuple[tuple[str, tuple[float, float]], ...] = ()  # parts of humanoid bone names -> [hz, damping ratio]
 
     @classmethod
     def read(cls, entry: dict) -> BodyValues:
@@ -229,13 +234,17 @@ class BodyValues:
         gains, radii, gravity = entry.get("gains", {}), entry.get("radii", {}), entry.get("gravity", {})
         if not all(isinstance(d, dict) and not set(d) - set(KINDS) for d in (gains, radii, gravity)):
             raise ValueError(f"'gains', 'radii' and 'gravity' are dicts of the kinds {', '.join(KINDS)}")
+        bone_gains = entry.get("bone_gains", {})
+        if not (isinstance(bone_gains, dict) and all(isinstance(part, str) and part for part in bone_gains)):
+            raise ValueError("'bone_gains' is a dict of parts of humanoid bone names to [hz, damping ratio]")
         return cls(tuple(springs),
                    {k: _pair(gains[k], f"gains.{k}") if k in gains else DEFAULT_GAINS[k] for k in KINDS},
                    {k: _positive(radii[k], f"radii.{k}") if k in radii else DEFAULT_RADII[k] for k in KINDS},
                    {k: _part(gravity[k], f"gravity.{k}") if k in gravity else 0.0 for k in KINDS},
                    None if touch is None else tuple(touch),
                    tuple((k, _positive(dent[k], f"dent.{k}") if k in dent else v) for k, v in DEFAULT_DENT.items()),
-                   None if (limits := read_limits(entry.get("limits"))) is None else tuple(limits.items()))
+                   None if (limits := read_limits(entry.get("limits"))) is None else tuple(limits.items()),
+                   tuple((part, _pair(gain, f"bone_gains.{part}")) for part, gain in bone_gains.items()))
 
 
 class Body:
@@ -296,8 +305,13 @@ class Body:
                 subtree[self.parents[i]] += subtree[i]
         arm = centers[None, :, :] - positions[:, None, :]
         carried = subtree @ self.inertia + (subtree * np.einsum("abk,abk->ab", arm, arm)) @ self.mass
-        omega = np.array([2.0 * np.pi * values.gains[KINDS[k]][0] for k in kind])
-        ratio = np.array([values.gains[KINDS[k]][1] for k in kind])
+        gains = np.array([values.gains[KINDS[k]] for k in kind]).reshape(n, 2)  # hz, damping ratio
+        for bone, joint in table.humanoid.items():
+            gain = next((g for part, g in values.bone_gains if part in bone), None)
+            if gain is not None:
+                gains[joint] = gain
+        omega = 2.0 * np.pi * gains[:, 0]
+        ratio = gains[:, 1]
         self.kp = carried * omega**2
         self.kd = 2.0 * ratio * carried * omega
 

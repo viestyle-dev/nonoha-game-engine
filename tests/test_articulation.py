@@ -238,10 +238,33 @@ def test_a_vrm_0_model_is_turned_half_round_to_face_plus_z():
     ({"gravity": {"spring": 1.5}}, "gravity.spring"),
     ({"gains": {"spring": [1]}}, "gains.spring"),
     ({"radii": {"other": 0}}, "radii.other"),
+    ({"bone_gains": ["head"]}, "'bone_gains'"),
+    ({"bone_gains": {"": [1, 1]}}, "'bone_gains'"),
+    ({"bone_gains": {"head": [12]}}, "bone_gains.head"),
 ])
 def test_body_values_refuse(entry, message):
     with pytest.raises(ValueError, match=message):
         BodyValues.read(entry)
+
+
+def test_bone_gains_give_the_humanoid_bones_with_a_part_their_own_spring_the_first_part_written_first():
+    table = joint_table(model_doc())
+    plain = Body(table, BodyValues.read({}))
+    body = Body(table, BodyValues.read({"bone_gains": {"hea": [12, 0.5], "head": [2, 1], "Hair": [12, 1]}}))
+    assert body.kp[HEAD] == pytest.approx(plain.kp[HEAD] * 9.0)  # (12 / 4)², 4 Hz the humanoid kind's
+    assert body.kd[HEAD] == pytest.approx(plain.kd[HEAD] * 3.0 * 0.5)  # 2 ζ ω: ω three times, ζ half
+    assert body.kp[SPINE] == plain.kp[SPINE] and body.kd[SPINE] == plain.kd[SPINE]  # "spine" has no part
+    assert body.kp[HAIR] == plain.kp[HAIR]  # a spring joint is not a humanoid bone: its kind's spring
+
+
+def test_a_stiffer_head_swings_less_from_its_target_when_the_spine_turns():
+    swings = []
+    for values in ({}, {"bone_gains": {"head": [12, 1]}}):
+        solver = Solver(Body(joint_table(model_doc()), BodyValues.read(values)), HZ)
+        targets = np.zeros((solver.body.size, 4))
+        targets[SPINE] = about_z(46)  # the spine turns at once; the head's target is its rest
+        swings.append(max(angle(pose[HEAD]) for pose in run(solver, 1.0, targets)))
+    assert swings[1] < 0.5 * swings[0]
 
 
 # -- the solver --
