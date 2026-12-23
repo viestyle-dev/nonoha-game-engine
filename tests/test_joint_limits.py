@@ -9,15 +9,24 @@ import math
 import numpy as np
 import pytest
 
-from nonoha_game_engine.articulation import Body, BodyValues, Solver, model_to_rest
+from nonoha_game_engine.articulation import (
+    Body,
+    BodyValues,
+    Solver,
+    model_to_rest,
+    quat_mul,
+)
 from nonoha_game_engine.joint_limits import (
     EDGE,
     HUMAN,
     JointLimits,
     mirrored,
     read_limits,
+    readings,
     rotation_vectors,
     rotations_of,
+    turns_of,
+    twist_axis,
 )
 from nonoha_game_engine.skeleton import joint_table
 
@@ -234,3 +243,30 @@ def test_a_target_within_the_range_is_reached_as_without_limits_and_a_lagging_fi
 def test_joint_limits_of_no_bones_is_empty():
     limits = JointLimits.of({}, np.zeros((0, 4)), HUMAN, np.zeros(0, dtype=bool))
     assert len(limits) == 0
+
+
+def test_a_turn_reads_as_a_twist_and_a_swing_and_back():
+    rng = np.random.default_rng(3)
+    r = rng.uniform(-1.4, 1.4, (500, 3))
+    axis = rng.integers(0, 3, 500)
+    assert np.allclose(readings(turns_of(r, axis), axis), r, atol=1e-9)
+    small = rng.uniform(-0.01, 0.01, (50, 3))  # a small turn reads as its rotation vector
+    assert np.allclose(readings(rotations_of(small), axis[:50]), small, atol=1e-4)
+
+
+def test_a_bent_elbow_that_turns_its_forearm_is_not_bent_sideways():
+    q = quat_mul(about("y", -120.0), about("x", 60.0))  # bent 120° about Y, the forearm turned 60° about its own X
+    assert abs(np.degrees(rotation_vectors(q))[0, 2]) > 60.0  # read as a rotation vector, it is bent sideways
+    assert np.degrees(readings(q, np.array([0])))[0] == pytest.approx([60.0, -120.0, 0.0], abs=1e-9)
+    limits = JointLimits(np.array([0]), np.radians([[-90.0, -150.0, -15.0]]), np.radians([[90.0, 0.0, 15.0]]),
+                         np.eye(3)[None], np.array([twist_axis("leftLowerArm")]))
+    assert limits.beyond(q)[0] == 0.0
+    held, outside, _ = limits.clamp(q)
+    assert not outside[0] and np.allclose(held, q)
+
+
+def test_each_bone_twists_about_the_axis_it_lies_along():
+    assert [twist_axis(b) for b in ("leftUpperArm", "rightLowerArm", "leftHand", "rightIndexProximal",
+                                    "leftThumbMetacarpal", "leftShoulder")] == [0] * 6
+    assert [twist_axis(b) for b in ("spine", "neck", "head", "leftUpperLeg", "rightLowerLeg")] == [1] * 5
+    assert [twist_axis(b) for b in ("leftFoot", "rightToes", "leftEye", "jaw")] == [2] * 4

@@ -1,9 +1,14 @@
 """Joint limits: how far each joint of a VRM humanoid may turn from its rest rotation, as a person's joints do.
 
-A limit is a box on the rotation vector (axis × angle) of the joint's turn from rest, read in the model's frame at rest
-(glTF and VRM: Y up, the model faces +Z, its left hand is on +X, the rest pose a T pose with the palms down): a range
-of degrees about X, Y and Z. As the joint's own turn is read in the model's axes at rest, the turns of the joints above
-it do not change what its limit means: an elbow bends about the model's Y at rest, wherever the upper arm is.
+A limit is a box on the joint's turn from rest, read in the model's frame at rest (glTF and VRM: Y up, the model faces
++Z, its left hand is on +X, the rest pose a T pose with the palms down) as a twist and a swing: the twist is the angle
+of the turn about the bone's own axis (``twist_axis``: X for the shoulders, arms, hands and fingers, Z for the feet,
+toes, eyes and jaw, Y for the rest), the swing the rotation vector of the shortest turn that takes that axis where
+the turn takes it (it has nothing about the bone's axis). The reading (k × 3) holds the twist on the bone's axis and
+the swing on the other two, so a box is a range of degrees about X, Y and Z, as a rotation vector is for a small turn;
+for a large one, a bent elbow that turns its forearm reads as a bend about Y and a twist about X, not as a sideways
+bend about Z. As the joint's own turn is read in the model's axes at rest, the turns of the joints above it do not
+change what its limit means: an elbow bends about the model's Y at rest, wherever the upper arm is.
 
 ``HUMAN`` is a person's range by VRM 1.0 humanoid bone, the left side and the middle (the right side is the left one
 mirrored in X = 0: about Y and Z the other way round). It is drawn so that the fingers, the elbows and the knees do not
@@ -11,8 +16,8 @@ bend backward (one side of their bend is 0), and the wrists and the neck stay wi
 whole body's turn) have no limit. A VRM 0.x model's thumb bones (proximal, intermediate, distal) are read as VRM 1.0's
 (metacarpal, proximal, distal).
 
-``JointLimits.clamp`` puts turns (relative to rest, x y z w) into their boxes: the rotation vector is clipped to the box
-and turned back into a rotation (a turn less than ``EDGE`` outside is left as it is: a joint resting on its edge, as a
+``JointLimits.clamp`` puts turns (relative to rest, x y z w) into their boxes: the reading is clipped to the box and
+turned back into a rotation (a turn less than ``EDGE`` outside is left as it is: a joint resting on its edge, as a
 straight elbow does, wobbles by rounding). ``JointLimits.without_outward`` takes from a joint's angular velocity what
 turns it further out, about the axes it was held on. ``JointLimits.beyond`` says by how many degrees a turn is outside.
 """
@@ -68,6 +73,15 @@ def mirrored(box: Box) -> Box:
     return (x, (-y1, -y0), (-z1, -z0))
 
 
+def twist_axis(bone: str) -> int:
+    """The model's axis (0 X, 1 Y, 2 Z) a VRM humanoid bone lies along at rest: the axis of its twist."""
+    if any(part in bone for part in ("Shoulder", "Arm", "Hand", "Thumb", *FINGERS)):
+        return 0
+    if any(part in bone for part in ("Foot", "Toes", "Eye", "jaw")):
+        return 2
+    return 1
+
+
 HUMAN: dict[str, Box] = {**_LEFT_AND_MIDDLE, **{"right" + bone[4:]: mirrored(box)
                                               for bone, box in _LEFT_AND_MIDDLE.items() if bone.startswith("left")}}
 
@@ -119,16 +133,59 @@ def rotations_of(r: np.ndarray) -> np.ndarray:
     return np.concatenate([r * scale[:, None], np.cos(0.5 * angle)[:, None]], axis=1)
 
 
+# each axis first, the other two after it in the same hand (x y z, y z x, z x y)
+_CYCLIC = np.array([[0, 1, 2], [1, 2, 0], [2, 0, 1]])
+
+
+def readings(q: np.ndarray, axis: np.ndarray) -> np.ndarray:
+    """The twist and swing (n × 3, radians) of turns ``q`` (n × 4, x y z w, in the model's axes at rest) about the
+    axes ``axis`` (n, 0 X, 1 Y, 2 Z): the twist on that axis, the swing's rotation vector on the other two."""
+    rows = np.arange(len(q))[:, None]
+    order = _CYCLIC[axis]
+    sign = np.where(q[:, 3] < 0.0, -1.0, 1.0)  # the short way
+    v = q[rows, order] * sign[:, None]  # the bone's axis first
+    w = q[:, 3] * sign
+    p, a, b = v[:, 0], v[:, 1], v[:, 2]
+    n = np.hypot(p, w)
+    has = n > 1e-9  # a half turn about an axis across the bone has no twist
+    inv = 1.0 / np.maximum(n, 1e-9)
+    s1 = np.where(has, (w * a - p * b) * inv, a)  # the swing q twist⁻¹, its vector part (0, s1, s2)
+    s2 = np.where(has, (w * b + p * a) * inv, b)
+    sn = np.hypot(s1, s2)
+    scale = np.where(sn > 1e-12, 2.0 * np.arctan2(sn, np.where(has, n, w)) / np.maximum(sn, 1e-12), 2.0)
+    out = np.empty((len(q), 3))
+    out[rows, order] = np.stack([np.where(has, 2.0 * np.arctan2(p, w), 0.0), s1 * scale, s2 * scale], axis=1)
+    return out
+
+
+def turns_of(r: np.ndarray, axis: np.ndarray) -> np.ndarray:
+    """The turns (n × 4, x y z w, in the model's axes at rest) of readings ``r`` (n × 3, ``readings``): the swing
+    after the twist."""
+    rows = np.arange(len(r))[:, None]
+    order = _CYCLIC[axis]
+    t, r1, r2 = np.moveaxis(r[rows, order], 1, 0)
+    angle = np.hypot(r1, r2)
+    k = np.where(angle > 1e-12, np.sin(0.5 * angle) / np.maximum(angle, 1e-12), 0.5)
+    s1, s2, sw = r1 * k, r2 * k, np.cos(0.5 * angle)
+    tau, c = np.sin(0.5 * t), np.cos(0.5 * t)
+    out = np.empty((len(r), 4))
+    out[rows, order] = np.stack([sw * tau, c * s1 + tau * s2, c * s2 - tau * s1], axis=1)
+    out[:, 3] = sw * c
+    return out
+
+
 @dataclass(frozen=True)
 class JointLimits:
     """The limited joints of a body and their boxes: ``joints`` (k) the joints, ``low`` and ``high`` (k × 3, radians)
     the box about the model's X, Y and Z at rest, ``frame`` (k × 3 × 3) each joint's rest rotation in the model's frame
-    (a turn relative to rest has its vector part turned by it into the model's frame)."""
+    (a turn relative to rest has its vector part turned by it into the model's frame), ``axis`` (k) the model's axis
+    each joint's bone lies along (``twist_axis``)."""
 
     joints: np.ndarray
     low: np.ndarray
     high: np.ndarray
     frame: np.ndarray
+    axis: np.ndarray
 
     @classmethod
     def of(cls, humanoid: Mapping[str, int], rest_world: np.ndarray, boxes: Mapping[str, Box],
@@ -136,31 +193,33 @@ class JointLimits:
         """The limits of the humanoid bones (name -> joint) that have a box and are ``eligible`` (a joint the solver
         turns), from the joints' rest rotations in the model's frame (``rest_world``, size × 4)."""
         vrm0 = any(bone.endswith("ThumbIntermediate") for bone in humanoid)
-        chosen = sorted((joint, boxes[name]) for bone, joint in humanoid.items()
+        chosen = sorted((joint, boxes[name], twist_axis(name)) for bone, joint in humanoid.items()
                         if (name := VRM0_THUMBS.get(bone, bone) if vrm0 else bone) in boxes and eligible[joint])
-        joints = np.array([j for j, _ in chosen], dtype=np.int64)
-        box = np.radians(np.array([b for _, b in chosen], dtype=np.float64).reshape(-1, 3, 2))
-        return cls(joints, box[:, :, 0], box[:, :, 1], _matrices(np.asarray(rest_world, dtype=np.float64)[joints]))
+        joints = np.array([j for j, _, _ in chosen], dtype=np.int64)
+        box = np.radians(np.array([b for _, b, _ in chosen], dtype=np.float64).reshape(-1, 3, 2))
+        return cls(joints, box[:, :, 0], box[:, :, 1], _matrices(np.asarray(rest_world, dtype=np.float64)[joints]),
+                   np.array([a for _, _, a in chosen], dtype=np.int64))
 
     def __len__(self) -> int:
         return len(self.joints)
 
-    def _vectors(self, q: np.ndarray) -> np.ndarray:
-        """The rotation vectors of turns ``q`` (k × 4, relative to rest) in the model's frame at rest."""
-        return np.einsum("kij,kj->ki", self.frame, rotation_vectors(q))
+    def _readings(self, q: np.ndarray) -> np.ndarray:
+        """The readings (twist and swing) of turns ``q`` (k × 4, relative to rest) in the model's frame at rest."""
+        model = np.concatenate([np.einsum("kij,kj->ki", self.frame, q[:, :3]), q[:, 3:4]], axis=1)
+        return readings(model, self.axis)
 
     def clamp(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """``q`` (k × 4, the limited joints' turns relative to rest, x y z w) put into their boxes; which rows were
         outside (k); and on which side of each axis a row was held (k × 3: -1 low, 1 high, 0 not). A row inside (or
         less than ``EDGE`` outside) is returned as it is."""
-        r = self._vectors(q)
+        r = self._readings(q)
         side = (r > self.high + EDGE).astype(np.int8) - (r < self.low - EDGE).astype(np.int8)
         outside = np.any(side != 0, axis=1)
         out = np.array(q, dtype=np.float64, copy=True)
         if outside.any():
-            held = np.clip(r[outside], self.low[outside], self.high[outside])
-            local = np.einsum("kji,kj->ki", self.frame[outside], held)  # back into the joint's frame (R^T)
-            out[outside] = rotations_of(local)
+            held = turns_of(np.clip(r[outside], self.low[outside], self.high[outside]), self.axis[outside])
+            local = np.einsum("kji,kj->ki", self.frame[outside], held[:, :3])  # back into the joint's frame (R^T)
+            out[outside] = np.concatenate([local, held[:, 3:4]], axis=1)
         return out, outside, side
 
     def without_outward(self, rows: np.ndarray, q: np.ndarray, side: np.ndarray, omega: np.ndarray) -> np.ndarray:
@@ -175,5 +234,5 @@ class JointLimits:
 
     def beyond(self, q: np.ndarray) -> np.ndarray:
         """By how many degrees each turn of ``q`` (k × 4, relative to rest) is outside its box (0 inside; k)."""
-        r = self._vectors(q)
+        r = self._readings(q)
         return np.degrees(np.max(np.maximum(self.low - r, r - self.high).clip(min=0.0), axis=1))

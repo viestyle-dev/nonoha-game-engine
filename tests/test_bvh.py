@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from nonoha_game_engine.anim import ClipError
+from nonoha_game_engine.articulation import quat_mul, quat_rotate
 from nonoha_game_engine.bvh import gltf_of_bvh
 from nonoha_game_engine.motion_files import clip_of_gltf, motion_clip
 from nonoha_game_engine.skeleton import accessor
@@ -112,14 +113,25 @@ def test_a_frame_is_a_key_at_its_time_and_the_channels_turn_in_the_order_written
     assert angle_between(got, want) < 1e-3
 
 
-def test_a_bent_elbow_is_the_lower_arms_turn_in_the_clip():
-    doc, buffers = gltf_of_bvh(bvh([REST, frame(LLowArm=(-90, 0, 0))]))
+def test_an_elbow_bent_on_its_hinge_is_the_lower_arms_turn_in_the_clip():
+    doc, buffers = gltf_of_bvh(bvh([REST, frame(LLowArm=(0, 0, -90))]))  # about Y: the elbow's hinge
     clip = clip_of_gltf(doc, buffers, None, JOINTS)
     track = next(t for t in clip.tracks if t.joint == "leftLowerArm")
     assert clip.duration == pytest.approx(0.5)
-    assert angle_between(track.values[-1], quat(2, -90)) < 1e-3
+    assert angle_between(track.values[-1], quat(1, -90)) < 1e-3
     upper = next(t for t in clip.tracks if t.joint == "leftUpperArm")
     assert angle_between(upper.values[-1], np.array([0.0, 0.0, 0.0, 1.0])) < 1e-3
+
+
+def test_an_elbow_bent_off_its_hinge_turns_the_upper_arm_and_the_arm_ends_as_in_the_file():
+    doc, buffers = gltf_of_bvh(bvh([REST, frame(LLowArm=(-90, 0, 0))]))  # about Z: down, off the hinge
+    clip = clip_of_gltf(doc, buffers, None, JOINTS)
+    lower = next(t for t in clip.tracks if t.joint == "leftLowerArm").values[-1]
+    upper = next(t for t in clip.tracks if t.joint == "leftUpperArm").values[-1]
+    assert angle_between(quat_mul(upper, lower), quat(2, -90)) < 1e-3  # the forearm and the hand turn as in the file
+    assert angle_between(upper, quat(0, 90)) < 1e-3  # the upper arm twists about its own axis
+    forearm = quat_rotate(lower, np.array([1.0, 0.0, 0.0]))
+    assert forearm == pytest.approx([0.0, 0.0, 1.0], abs=1e-6)  # bent about Y only, to the front
 
 
 def test_a_skeleton_whose_rest_is_not_a_t_pose_is_not_read():

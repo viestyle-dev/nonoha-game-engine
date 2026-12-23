@@ -192,7 +192,10 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   whose rest is a T-pose. Each humanoid bone's turn from its rest becomes a joint track; a `.vrma` names its bones,
   another file is given a joint map. `file` may list a file a user puts before the shipped one. `from` and `to` play a
   part of a long take, `front` turns it so the hips face +Z, and `loop` bends its end onto its start; joint `tracks`
-  beside the motion fill the joints the file does not turn (the fingers of a capture without them).
+  beside the motion fill the joints the file does not turn (the fingers of a capture without them). The elbows and the
+  knees are put on their hinges: where a file bends one out of its hinge's plane (a capture whose upper arm is twisted
+  otherwise than the model's at rest), the twist that takes the bend into the plane is moved to the bone above, so the
+  elbow bends as a hinge and the forearm and the hand turn as in the file.
 - Constraints: a model's joints with a VRM node constraint (`VRMC_node_constraint` 1.0: `roll`, `aim`, `rotation`; a
   twist bone, a sleeve or a shoulder that follows the arm) are given their rotation by it, from the solved pose, in the
   `JointPose` the node writes; their targets are not read. A constrained joint's body is driven toward that rotation,
@@ -219,7 +222,10 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   written to it; a change while fading fades from the clip that was coming in.
 - Limits: a model's entry with `"limits": true` holds each VRM humanoid joint the solver turns in a person's range
   (`joint_limits.HUMAN`): a box of degrees about the model's X, Y and Z at rest (the T pose, facing +Z, palms down) on
-  the rotation vector of the joint's turn from rest. The fingers, the elbows and the knees do not bend backward (that
+  the joint's turn from rest, read as a twist about the axis the bone lies along (X for the arms, hands and fingers, Y
+  for the spine, neck, head and legs, Z for the feet, toes, eyes and jaw) and a swing on the other two axes, so an
+  elbow bent 120° whose forearm is turned 60° reads as a bend and a twist (not as a sideways bend, as its rotation
+  vector would: 62° about Z). The fingers, the elbows and the knees do not bend backward (that
   side of their box is 0); the wrists and the neck stay within a person's reach; the hips have no limit; the right
   side is the left mirrored. A target outside is put on the box's edge before the joint is driven toward it, and after
   each step a joint a force or its own swing took out is put back on the edge, without the part of its angular velocity

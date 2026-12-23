@@ -26,6 +26,11 @@ frame of the joint at rest, the form ``anim`` reads, so the clip plays on any mo
 - Only rotations are read: the nodes' translations (root motion, the hips' height) and scales are not. Samplers
   ``LINEAR`` and ``STEP`` are sampled as written; a ``CUBICSPLINE`` one by its values, without its tangents.
 - The clip's times are every key of the rotations of the bones and the nodes above them, from the first (made 0).
+- The elbows and the knees are put on their hinges (``HINGES``): where the file bends one out of its hinge's plane (a
+  capture whose upper arm is twisted otherwise than the model's at rest), the turn about the bone's axis that takes the
+  bend into the plane is moved from the elbow (knee) to the upper arm (leg), so the elbow bends as a hinge and every
+  bone below turns as in the file. An elbow bent less than ``HINGE_FROM_DEG`` keeps its turn (its plane is not known),
+  one bent ``HINGE_FULL_DEG`` or more is put on the hinge whole, and one between, in part.
 
 A motion may also say how its clip is made of the file's animation, in this order:
 
@@ -59,6 +64,13 @@ JOINT_MAP_SUFFIXES = (".json",)
 T_POSE_DEG = 25.0  # how far the rest of an upper arm may lie from the T-pose's
 HALF_TURN_Y = np.array([0.0, 1.0, 0.0, 0.0])
 IDENTITY = np.array([0.0, 0.0, 0.0, 1.0])
+# a hinge: the bone above, the bone that bends, the bone's direction at rest and the side it bends to (model axes)
+HINGES = tuple((f"{side}Upper{limb}", f"{side}Lower{limb}", along, toward)
+               for limb, toward in (("Arm", (0.0, 0.0, 1.0)), ("Leg", (0.0, 0.0, -1.0)))
+               for side in ("left", "right")
+               for along in [((1.0 if side == "left" else -1.0), 0.0, 0.0) if limb == "Arm" else (0.0, -1.0, 0.0)])
+HINGE_FROM_DEG = 5.0  # an elbow (knee) bent less is left as it is
+HINGE_FULL_DEG = 20.0  # an elbow (knee) bent this much or more is put on its hinge whole
 
 
 def motion_clip(data_dir: Path | None, motion, tracks=None) -> Clip:
@@ -200,7 +212,30 @@ def clip_of_gltf(doc: dict, buffers: list[bytes], animation: str | None = None,
         above = next((n for n in chain(node)[-2::-1] if n in node_bone), None)
         q = delta(node) if above is None else quat_mul(delta(above) * CONJUGATE, delta(node))
         tracks.append(Track("", "", "", "nlerp", times.astype(np.float64), _one_side(q), name))
-    return Clip(duration, tuple(tracks))
+    return Clip(duration, on_hinges(tuple(tracks)))
+
+
+def on_hinges(tracks: tuple[Track, ...]) -> tuple[Track, ...]:
+    """``tracks`` (joint tracks with the same times) with each elbow and knee put on its hinge (see above): the turn
+    about the bone's axis that takes its bend into the hinge's plane, moved to the bone above."""
+    by_joint = {t.joint: t for t in tracks}
+    changed: dict[str, Track] = {}
+    for upper, lower, along, toward in HINGES:
+        if upper not in by_joint or lower not in by_joint:
+            continue
+        up, low = by_joint[upper], by_joint[lower]
+        a, b = np.array(along), np.array(toward)
+        d = quat_rotate(low.values, a)  # where the lower bone points, from the upper one
+        across = d - np.outer(d @ a, a)
+        bend = np.degrees(np.arctan2(np.linalg.norm(across, axis=1), d @ a))
+        twist = np.arctan2(np.cross(b, across) @ a, across @ b)  # about the bone's axis, from the hinge's side
+        u = np.clip((bend - HINGE_FROM_DEG) / (HINGE_FULL_DEG - HINGE_FROM_DEG), 0.0, 1.0)
+        half = 0.5 * twist * u * u * (3.0 - 2.0 * u)
+        moved = np.concatenate([np.sin(half)[:, None] * a, np.cos(half)[:, None]], axis=1)
+        changed[upper] = Track("", "", "", "nlerp", up.times, _one_side(quat_mul(up.values, moved)), upper)
+        changed[lower] = Track("", "", "", "nlerp", low.times, _one_side(quat_mul(moved * CONJUGATE, low.values)),
+                               lower)
+    return tuple(changed.get(t.joint, t) for t in tracks)
 
 
 def part_of(clip: Clip, start: float, stop: float) -> Clip:

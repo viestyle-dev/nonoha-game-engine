@@ -13,9 +13,16 @@ from pathlib import Path
 import numpy as np
 
 from nonoha_game_engine import requests
-from nonoha_game_engine.anim import ClipError
-from nonoha_game_engine.articulation import quat_mul
-from nonoha_game_engine.motion_files import clip_of_gltf, motion_clip
+from nonoha_game_engine.anim import ClipError, Track
+from nonoha_game_engine.articulation import quat_mul, quat_rotate, unit_rotations
+from nonoha_game_engine.motion_files import (
+    HINGE_FROM_DEG,
+    HINGE_FULL_DEG,
+    HINGES,
+    clip_of_gltf,
+    motion_clip,
+    on_hinges,
+)
 from nonoha_game_engine.systems import Context
 
 BEND = [math.sin(math.radians(45)), 0.0, 0.0, math.cos(math.radians(45))]  # 90° about X
@@ -277,3 +284,58 @@ class GlbTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HingeTest(unittest.TestCase):
+    """An elbow or a knee bent off its hinge's plane has the turn that takes it there moved to the bone above."""
+
+    @staticmethod
+    def turn(axis: int, degrees: float) -> np.ndarray:
+        q = np.zeros(4)
+        q[axis], q[3] = math.sin(math.radians(degrees) / 2), math.cos(math.radians(degrees) / 2)
+        return q
+
+    def hinge(self, upper: str, lower: str, uppers: np.ndarray, lowers: np.ndarray):
+        times = np.arange(len(lowers), dtype=np.float64)
+        got = on_hinges((Track("", "", "", "nlerp", times, uppers, upper),
+                         Track("", "", "", "nlerp", times, lowers, lower)))
+        return got[0].values, got[1].values
+
+    def test_the_limb_ends_as_in_the_file_and_bends_on_its_hinge(self):
+        rng = np.random.default_rng(5)
+        uppers = unit_rotations(rng.normal(size=(200, 4)))
+        lowers = unit_rotations(rng.normal(size=(200, 4)))
+        for upper, lower, along, toward in HINGES:
+            with self.subTest(lower):
+                up, low = self.hinge(upper, lower, uppers, lowers)
+                ends = np.einsum("ij,ij->i", quat_mul(up, low), quat_mul(uppers, lowers))
+                self.assertTrue(np.all(np.abs(ends) > 1 - 1e-9))  # the same turn of every bone below
+                d = quat_rotate(low, np.array(along))
+                bent = np.degrees(np.arccos(np.clip(d @ np.array(along), -1, 1))) >= HINGE_FULL_DEG
+                across = d - np.outer(d @ np.array(along), np.array(along))
+                off = np.abs(np.cross(np.array(toward), across) @ np.array(along))
+                self.assertLess(off[bent].max(), 1e-9)  # in the hinge's plane
+                self.assertTrue(np.all(across[bent] @ np.array(toward) > 0))  # to the side it bends to
+
+    def test_an_elbow_bent_sideways_twists_the_upper_arm(self):
+        up, low = self.hinge("rightUpperArm", "rightLowerArm", np.array([self.turn(3, 0)]),
+                             np.array([self.turn(2, 60)]))  # the right forearm bent 60° up about Z
+        self.assertTrue(close(up[0], self.turn(0, 90)) or close(up[0], self.turn(0, -90)))
+        self.assertTrue(close(quat_rotate(low, np.array([-1.0, 0.0, 0.0]))[0],
+                              [-0.5, 0.0, math.sqrt(3) / 2]))  # bent 60° to the front
+
+    def test_a_knee_bent_sideways_twists_the_upper_leg(self):
+        up, low = self.hinge("leftUpperLeg", "leftLowerLeg", np.array([self.turn(3, 0)]),
+                             np.array([self.turn(2, 30)]))  # the shin bent 30° about Z
+        self.assertAlmostEqual(abs(up[0][1]), math.sin(math.radians(45)), places=9)  # a quarter turn about Y
+        self.assertTrue(close(quat_rotate(low, np.array([0.0, -1.0, 0.0]))[0],
+                              [0.0, -math.cos(math.radians(30)), -0.5]))  # bent 30° to the back
+
+    def test_a_nearly_straight_elbow_is_left_as_it_is(self):
+        lowers = np.array([self.turn(2, HINGE_FROM_DEG - 0.5), self.turn(1, 3.0)])
+        up, low = self.hinge("leftUpperArm", "leftLowerArm", np.array([self.turn(3, 0)] * 2), lowers)
+        self.assertTrue(np.allclose(low, lowers) and np.allclose(up, [self.turn(3, 0)] * 2))
+
+    def test_a_limb_without_the_bone_above_is_left_as_it_is(self):
+        track = Track("", "", "", "nlerp", np.array([0.0]), np.array([self.turn(2, 60)]), "leftLowerArm")
+        self.assertIs(on_hinges((track,))[0], track)
