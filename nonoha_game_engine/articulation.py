@@ -875,7 +875,11 @@ class Ground:
                 chain.add(joint)
                 joint = parents[joint]
         self._chain = [(j, parents[j], tuple(body.offsets[j].tolist()), _quat(body.rest[j])) for j in sorted(chain)]
+        self._chain_rows = np.array(sorted(chain), dtype=np.int64)
         self.legs = self._legs(parents)
+        # each leg's hip's parent (-1: none) and the inverses of the hip's, knee's and foot's rest rotations
+        self._leg_rests = [(parents[hip], _inverse(_quat(body.rest[hip])), _inverse(_quat(body.rest[knee])),
+                            _inverse(_quat(body.rest[foot]))) for foot, knee, hip, _, _ in self.legs]
         positions, rotations = body.frames()
         rest = self._ends(positions[self._joints].tolist(), rotations[self._joints].tolist())
         self.rest = np.array(rest)  # the points at rest
@@ -978,8 +982,8 @@ class Ground:
         their rest places."""
         at: dict[int, Vec] = {}
         turn: dict[int, Quat] = {}
-        for joint, parent, offset, rest in self._chain:
-            local = _times(rest, _quat(targets[joint]))
+        for (joint, parent, offset, rest), (x, y, z, w) in zip(self._chain, targets[self._chain_rows].tolist()):
+            local = _times(rest, (x, y, z, w))
             if parent < 0:
                 at[joint], turn[joint] = offset, local
             else:
@@ -1066,14 +1070,13 @@ class Ground:
                 _reach(at[hip], at[knee], free, _turned(turn[hip], axis), goal)
             if out is targets:
                 out = targets.copy()
-            body = self.body
+            up_joint, hip_rest, knee_rest, foot_rest = self._leg_rests[n]
             hip_world, knee_world = turn[hip], turn[knee]
             if reach is not None:
                 hip_turn, knee_turn = reach
                 hip_world = _times(hip_turn, turn[hip])
                 knee_world = _times(hip_turn, _times(knee_turn, turn[knee]))
-                out[knee] = _times(_inverse(_quat(body.rest[knee])), _times(_inverse(hip_world), knee_world))
-            foot_rest = _inverse(_quat(body.rest[foot]))
+                out[knee] = _times(knee_rest, _times(_inverse(hip_world), knee_world))
             local = _times(foot_rest, _times(_inverse(knee_world), foot_turn))
             beyond = self._beyond_yaw(n, local)
             if beyond != 0.0:  # the ankle cannot turn the foot to the heading it is held at: the leg twists about the
@@ -1085,8 +1088,8 @@ class Ground:
                     hip_world, knee_world = _times(twist, hip_world), _times(twist, knee_world)
                     local = _times(foot_rest, _times(_inverse(knee_world), foot_turn))
             if reach is not None or beyond != 0.0:
-                up = turn[int(body.parents[hip])] if body.parents[hip] >= 0 else (0.0, 0.0, 0.0, 1.0)
-                out[hip] = _times(_inverse(_quat(body.rest[hip])), _times(_inverse(up), hip_world))
+                up = turn[up_joint] if up_joint >= 0 else (0.0, 0.0, 0.0, 1.0)
+                out[hip] = _times(hip_rest, _times(_inverse(up), hip_world))
             out[foot] = local
         return out
 
@@ -1574,11 +1577,17 @@ class ArticulationSystem(SystemNode):
         u, written = clip_times(ctx.now, ctx.dt, np.array([t0]), np.array([speed]), np.array([flags]), clip.duration)
         if only_while_written and not written[0]:
             return False
+        joints: list[int] = []
+        turns: list[np.ndarray] = []
         for tr in tracks:
             joint = body.joint_of.get(tr.joint)
             if joint is None:
                 self._warn_once(f"clip {name} joint {tr.joint}", "the clip %r names a joint %r the model does not have",
                                 name, tr.joint)
                 continue
-            out[joint] = model_to_rest(body.rest_world[joint], sample(tr, u)[0].astype(np.float64))
+            joints.append(joint)
+            turns.append(sample(tr, u)[0])
+        if joints:  # turned to the joints' rest frames together: one at a time, this took most of a tick
+            rows = np.array(joints, dtype=np.int64)
+            out[rows] = model_to_rest(body.rest_world[rows], np.array(turns, dtype=np.float64))
         return True
