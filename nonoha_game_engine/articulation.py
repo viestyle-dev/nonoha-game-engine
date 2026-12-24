@@ -125,9 +125,19 @@ hips are (``motion_files``: rotations only), so with the root held at its rest p
 hangs from its hips, its feet float, sink and slide. Each ground joint's contact capsule gives two points, its ends
 lowered by its radius, and a point's lift is its height above its height at rest (a sole flat on the floor, as at rest,
 lifts 0 at every point). The root is put so the lowest lift is 0, and a point within ``GROUND_BAND`` of it bears (its
-weight grows from 0 at the band's edge to 1): the root moves across the floor so the bearing points stay where they were
-in the tick before (a foot that bears does not slide; one that is lifted is set down where it lands), and that offset
-goes back to 0 in ``GROUND_SETTLE`` seconds, so the model does not wander off its entity's place. With ``balance`` (a part
+weight grows from 0 at the band's edge to 1). Which points bear is read from the targets (where the motion puts the
+feet, the root at rest): the root moves across the floor so the targets' bearing points stay where they were in the tick
+before, and that offset goes back to 0 in ``GROUND_SETTLE`` seconds, so the model does not wander off its entity's place;
+its height is the solved feet's, so a sole is on the floor as it is drawn. A foot (a top ground joint whose knee and hip
+are driven) that bears ``PLANT_ON`` or more is set down where it is drawn and held there in the solver by a weld to the
+floor (MuJoCo's equality, the same steps as the springs): the root is a kinematic body that moves at once, the legs'
+springs follow it a little late, and without the weld the hips drag the feet across the floor in that lag. The weld's
+stiffness and damping are written as they are (a time constant of one step, ``PLANT_DAMPING``): MuJoCo makes a time
+constant it is given at least two steps, in which a foot still slides, and less than one step is not stable. The legs'
+targets are turned to the same place (the knee about its hinge, then the hip: a two-bone IK), so the springs do not pull
+against the weld. A foot whose targets lift it out of the band is let go at once, and its targets go back to the
+motion's in ``PLANT_RELEASE`` seconds; where a foot is held follows where the targets put it in ``GROUND_SETTLE``
+seconds, at most ``PLANT_REACH`` metres from it. With ``balance`` (a part
 of the name of a joint high in the body, ``"head"``) as well, the root is tilted about the model's X (forward is +Z) so
 that joint leans over the middle of the feet (the top ground joints) as it does at rest: a motion file's lean, taken
 from a person of other proportions, is not seen as the model's forward or backward lean. The tilt follows in ``BALANCE_SETTLE`` seconds, so a
@@ -143,6 +153,7 @@ warns once and does nothing.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -181,6 +192,10 @@ CLEARANCE_DAMPING = 0.05  # metres: the damping of the least squares turning the
 CLEARANCE_WEIGHT = 0.002  # metres of push at which a point's weight in the least squares is half
 GROUND_BAND = 0.02  # metres above the lowest ground point within which a point bears (see the module)
 GROUND_SETTLE = 10.0  # seconds in which the root's offset across the floor goes back to 0
+PLANT_ON = 0.5  # the bearing weight (GROUND_BAND) at which a foot is set down and held where it is
+PLANT_RELEASE = 0.15  # seconds in which a foot lifted out of GROUND_BAND is let go to where the targets put it
+PLANT_REACH = 0.08  # metres at most a held foot is from where the targets put it
+PLANT_DAMPING = 1.0  # the damping ratio of the weld holding a foot where it was set down, its time constant the step
 BALANCE_SETTLE = 1.0  # seconds in which the balance tilt follows the lean of the balanced joint
 MAX_BALANCE = np.radians(10.0)  # the most radians the balance tilts the root
 DENSITY = 1000.0  # kg/m³
@@ -589,6 +604,10 @@ class Body:
             return " ".join(f"{float(v):.9g}" for v in np.ravel(values))
 
         lines: list[str] = []
+        planting = len(self.ground) > 0
+        # the welds' stiffness and damping written as they are (MuJoCo's negative solref), as of a time constant of one
+        # step: MuJoCo takes at least two steps for a time constant it is given, and the feet slide in them
+        stiffness, damping = 1.0 / (timestep * PLANT_DAMPING) ** 2, 2.0 / timestep
         paired = {j for pair in self.contact_pairs for j in pair}
         core = 1.0 if self.clearance is None else CONTACT_CORE  # held targets: push out only what goes deeper
 
@@ -618,9 +637,13 @@ class Body:
         contact = ["  <contact>", *(f'    <pair geom1="g{a}" geom2="g{b}" condim="1" solref="0.02 {CONTACT_DAMPING:.9g}"/>'
                                     for a, b in self.contact_pairs),
                    "  </contact>"] if self.contact_pairs else []
+        plants = ["  <equality>", *(f'    <weld name="plant{int(top)}" body1="world" body2="b{int(top)}" '
+                                    f'solref="{-stiffness:.9g} {-damping:.9g}" active="false"/>'
+                                    for top in self.ground_tops), "  </equality>"] \
+            if planting and len(self.ground_tops) else []  # a foot held where it was set down (Ground, Solver.advance)
         return "\n".join(['<mujoco model="articulation">', '  <compiler inertiafromgeom="false"/>',
-                          f'  <option timestep="{timestep:.9g}" integrator="implicitfast" gravity="{numbers(GRAVITY)}"/>',
-                          "  <worldbody>", *lines, "  </worldbody>", *contact, "</mujoco>"])
+                          f'  <option timestep="{timestep:.9g}" integrator="implicitfast" gravity="{numbers(GRAVITY)}">' + '</option>',
+                          "  <worldbody>", *lines, "  </worldbody>", *contact, *plants, "</mujoco>"])
 
 
 class Clearance:
@@ -743,9 +766,40 @@ def _quat(row: np.ndarray) -> Quat:
     return x, y, z, w
 
 
+def _plus(a: Vec, b: Vec) -> Vec:
+    return a[0] + b[0], a[1] + b[1], a[2] + b[2]
+
+
+def _minus(a: Vec, b: Vec) -> Vec:
+    return a[0] - b[0], a[1] - b[1], a[2] - b[2]
+
+
+def _dot(a: Vec, b: Vec) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a: Vec, b: Vec) -> Vec:
+    return a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]
+
+
+def _about(axis: Vec, angle: float) -> Quat:
+    """The rotation by ``angle`` radians about the unit ``axis``."""
+    s = float(np.sin(0.5 * angle))
+    return axis[0] * s, axis[1] * s, axis[2] * s, float(np.cos(0.5 * angle))
+
+
+def _arc(a: Vec, b: Vec) -> Quat:
+    """The shortest rotation that turns the direction of ``a`` to that of ``b`` (neither 0 nor opposite)."""
+    x, y, z = _cross(a, b)
+    w = float(np.sqrt(_dot(a, a) * _dot(b, b))) + _dot(a, b)
+    n = float(np.sqrt(x * x + y * y + z * z + w * w))
+    return x / n, y / n, z / n, w / n
+
+
 class Ground:
-    """Where the root joints stand and how far they are tilted, from the ground joints that bear (see the module). A
-    tick handles a few points, a root and two feet, so it works in floats."""
+    """Where the root joints stand and how far they are tilted, from the ground joints that bear, and the legs turned so
+    a foot that bears stays where it was set down (see the module). A tick handles a few joints, the roots and the
+    legs, so it works in floats."""
 
     def __init__(self, body: Body):
         self.body = body
@@ -757,18 +811,53 @@ class Ground:
         self._tops = body.ground_tops.tolist()
         self._top_rest = [_quat(q) for q in body.rest[body.ground_tops]]
         self._top_parents = body.parents[body.ground_tops].tolist()
+        parents = body.parents.tolist()
+        chain: set[int] = set()  # the ground joints and the joints above them, to place from the targets
+        for joint in self._joints:
+            while joint >= 0 and joint not in chain:
+                chain.add(joint)
+                joint = parents[joint]
+        self._chain = [(j, parents[j], tuple(body.offsets[j].tolist()), _quat(body.rest[j])) for j in sorted(chain)]
+        self.legs = self._legs(parents)
         positions, rotations = body.frames()
-        rest = self._ends(positions, rotations)
+        rest = self._ends(positions[self._joints].tolist(), rotations[self._joints].tolist())
         self.rest = np.array(rest)  # the points at rest
         self._rest_heights = [p[1] for p in rest]
         self.lean = self._lean(positions) if body.balance >= 0 else 0.0  # the balanced joint's lean at rest
         self.offset = np.zeros(3)  # metres the roots stand off their rest places
         self.tilt = 0.0  # radians about the model's X the roots are tilted (balance)
-        self._placed: list[Vec] | None = None  # the points' places after the last tick (with the offset)
+        self._placed: list[Vec] | None = None  # the targets' points after the last tick (with the offset)
+        self._planted: list[tuple[float, float] | None] = [None] * len(self.legs)  # where each foot was set (X, Z)
+        self.hold = [0.0] * len(self.legs)  # how far each foot is held where it was set (0..1)
+        self.goals: list[tuple[float, float] | None] = [None] * len(self.legs)  # where each foot is held (X, Z); None: free
+        self._dt = 0.0
 
-    def _ends(self, positions: np.ndarray, rotations: np.ndarray) -> list[Vec]:
-        """The joint's end and the capsule's end of each ground joint, lowered by its radius: the joints' ends first."""
-        at, turn = positions[self._joints].tolist(), rotations[self._joints].tolist()
+    def _legs(self, parents: list[int]) -> list[tuple[int, int, int, Vec, list[int]]]:
+        """Each top ground joint (foot) whose parent (knee) and its parent (hip) are driven joints: the foot, knee and
+        hip, the axis the knee bends about in the hip's frame at rest (the model's X), and the foot's points."""
+        top_of = {}
+        for i, joint in enumerate(self._joints):
+            at = joint
+            while at not in self._tops:
+                at = parents[at]
+            top_of[i] = at
+        body, count = self.body, len(self._joints)
+        driven = body.jointed.copy()
+        driven[body.constrained] = False
+        legs = []
+        for foot in self._tops:
+            knee = parents[foot]
+            hip = parents[knee] if knee >= 0 else -1
+            if hip < 0 or not (driven[knee] and driven[hip]):
+                continue
+            axis = _turned(_inverse(_quat(body.rest_world[hip])), (1.0, 0.0, 0.0))
+            points = [i for i in range(count) if top_of[i] == foot] + [count + i for i in range(count) if top_of[i] == foot]
+            legs.append((foot, knee, hip, axis, points))
+        return legs
+
+    def _ends(self, at: Sequence[Sequence[float]], turn: Sequence[Sequence[float]]) -> list[Vec]:
+        """The joint's end and the capsule's end of each ground joint (``at`` and ``turn`` of each), lowered by its
+        radius: the joints' ends first."""
         joints: list[Vec] = []
         ends: list[Vec] = []
         for (x, y, z), (qx, qy, qz, qw), tip, r in zip(at, turn, self._tips, self._radii):
@@ -785,29 +874,113 @@ class Ground:
 
     def points(self, positions: np.ndarray, rotations: np.ndarray) -> np.ndarray:
         """The ends of each ground joint's contact capsule lowered by its radius (2 × ground joints, × 3)."""
-        return np.array(self._ends(positions, rotations))
+        return np.array(self._ends(positions[self._joints].tolist(), rotations[self._joints].tolist()))
 
-    def step(self, positions: np.ndarray, rotations: np.ndarray, dt: float) -> None:
-        """Place and tilt the roots for the next steps from the frames after the last ones (``positions`` and
-        ``rotations``, with the offset)."""
-        placed = self._ends(positions, rotations)
-        ox, oy, oz = self.offset.tolist()
-        here = [(x - ox, y - oy, z - oz) for x, y, z in placed]  # where the points are with the roots at rest
-        lifts = [h[1] - r for h, r in zip(here, self._rest_heights)]
-        low = min(lifts)
-        bear = [max(0.0, 1.0 - (lift - low) / GROUND_BAND) ** 2 for lift in lifts]
-        total = sum(bear)  # 1 or more: the lowest point bears wholly
+    def _frames(self, targets: np.ndarray) -> tuple[dict[int, Vec], dict[int, Quat]]:
+        """The positions and rotations of the ground joints and the joints above them in ``targets``, the roots at
+        their rest places."""
+        at: dict[int, Vec] = {}
+        turn: dict[int, Quat] = {}
+        for joint, parent, offset, rest in self._chain:
+            local = _times(rest, _quat(targets[joint]))
+            if parent < 0:
+                at[joint], turn[joint] = offset, local
+            else:
+                at[joint] = _plus(at[parent], _turned(turn[parent], offset))
+                turn[joint] = _times(turn[parent], local)
+        return at, turn
+
+    def place(self, targets: np.ndarray, positions: np.ndarray, rotations: np.ndarray, root: np.ndarray,
+              dt: float) -> np.ndarray:
+        """``targets`` (size × 4) tilted (``balance``) and with the legs turned so the feet that bear stay where they
+        were set down, and the roots' place for the next steps (``offset``); ``positions`` and ``rotations``: the
+        frames after the last steps, the roots ``root`` metres off their rest places. The height is the solved feet's,
+        so a sole is on the floor as it is drawn; which points bear, and the place across the floor, are the targets',
+        so a foot the motion lifts is let go and the roots are not pulled after a foot held back."""
+        ry = float(root[1])
+        solved = self._ends(positions[self._joints].tolist(), rotations[self._joints].tolist())
+        low = min(p[1] - ry - r for p, r in zip(solved, self._rest_heights))
         dt = max(float(dt), 0.0)
-        if self._placed is not None:  # the bearing points stay where they were
-            ox = sum(w * (p[0] - h[0]) for w, p, h in zip(bear, self._placed, here)) / total
-            oz = sum(w * (p[2] - h[2]) for w, p, h in zip(bear, self._placed, here)) / total
-        settle = float(np.exp(-dt / GROUND_SETTLE))
-        ox, oy, oz = ox * settle, -low, oz * settle
         if self.body.balance >= 0:
             lean = self._lean(positions) - self.lean
             self.tilt = min(max(self.tilt - min(dt / BALANCE_SETTLE, 1.0) * lean, -MAX_BALANCE), MAX_BALANCE)
-        self.offset = np.array((ox, oy, oz))
-        self._placed = [(x + ox, y + oy, z + oz) for x, y, z in here]
+        targets = self.tilted(targets, rotations)
+        at, turn = self._frames(targets)
+        here = self._ends([at[j] for j in self._joints], [turn[j] for j in self._joints])  # with the roots at rest
+        lifts = [h[1] - r for h, r in zip(here, self._rest_heights)]
+        tlow = min(lifts)
+        bear = [max(0.0, 1.0 - (lift - tlow) / GROUND_BAND) ** 2 for lift in lifts]
+        total = sum(bear)  # 1 or more: the lowest point bears wholly
+        settle = float(np.exp(-dt / GROUND_SETTLE))
+        ox, oz = self.offset[0], self.offset[2]
+        if self._placed is not None:  # the bearing points stay where they were
+            ox = sum(w * (p[0] - h[0]) for w, p, h in zip(bear, self._placed, here)) / total
+            oz = sum(w * (p[2] - h[2]) for w, p, h in zip(bear, self._placed, here)) / total
+        ox, oz = ox * settle, oz * settle
+        self._placed = [(x + ox, y, z + oz) for x, y, z in here]
+        self.offset = np.array((ox, -low, oz))
+        self._dt = dt
+        return self._plant(targets, at, turn, bear, settle, positions)
+
+    def _plant(self, targets: np.ndarray, at: dict[int, Vec], turn: dict[int, Quat], bear: list[float],
+               settle: float, positions: np.ndarray) -> np.ndarray:
+        """``targets`` with each leg whose foot bears turned so the foot (its joint) is where it was set down, as far as
+        the foot bears: the knee about its hinge to the hip's distance from there, then the hip toward it, the foot
+        keeping its turn in the model's frame. Where it was set down goes toward where the targets put it in
+        ``GROUND_SETTLE`` seconds (``settle``), as the roots' offset does."""
+        out = targets
+        ox, _, oz = self.offset.tolist()
+        for n, (foot, knee, hip, axis, points) in enumerate(self.legs):
+            weight = max(bear[i] for i in points)
+            free = at[foot]
+            fx, fz = free[0] + ox, free[2] + oz
+            planted, hold = self._planted[n], self.hold[n]
+            if weight >= PLANT_ON:
+                if planted is None:  # set down where it is drawn, so the weld holding it there does not pull it
+                    planted = (float(positions[foot, 0]), float(positions[foot, 2]))
+                hold = 1.0
+            elif weight <= 0.0 and planted is not None:
+                hold = max(hold - self._dt / PLANT_RELEASE, 0.0)
+            if planted is None or hold <= 0.0:
+                self._planted[n], self.hold[n], self.goals[n] = None, 0.0, None
+                continue
+            px, pz = fx + (planted[0] - fx) * settle, fz + (planted[1] - fz) * settle
+            apart = float(np.hypot(px - fx, pz - fz))
+            if apart > PLANT_REACH:
+                px, pz = fx + (px - fx) * PLANT_REACH / apart, fz + (pz - fz) * PLANT_REACH / apart
+            self._planted[n], self.hold[n] = (px, pz), hold
+            goal = (free[0] + hold * (px - fx), free[1], free[2] + hold * (pz - fz))
+            self.goals[n] = (goal[0] + ox, goal[2] + oz)
+            if abs(goal[0] - free[0]) + abs(goal[2] - free[2]) < 1e-6:
+                continue
+            h, k = at[hip], at[knee]
+            thigh, shin = _minus(k, h), _minus(free, k)
+            bend = _turned(turn[hip], axis)  # the knee's hinge in the model's frame
+            along = _dot(shin, bend)
+            shin_across = _minus(shin, (bend[0] * along, bend[1] * along, bend[2] * along))
+            across = _dot(thigh, bend)
+            thigh_across = _minus(thigh, (bend[0] * across, bend[1] * across, bend[2] * across))
+            radius = float(np.sqrt(_dot(thigh_across, thigh_across) * _dot(shin_across, shin_across)))
+            to_goal = _minus(goal, h)
+            if radius < 1e-9:
+                continue
+            # |thigh + shin turned by θ|² = |goal − hip|²: the turn's part across the hinge
+            wanted = 0.5 * (_dot(to_goal, to_goal) - _dot(thigh, thigh) - _dot(shin, shin)) - across * along
+            angle = float(np.arctan2(_dot(_cross(thigh_across, shin_across), bend), _dot(thigh_across, shin_across)))
+            theta = float(np.arccos(min(max(wanted / radius, -1.0), 1.0))) - angle  # bent the knee's way
+            knee_turn = _about(bend, theta)
+            reached = _plus(k, _turned(knee_turn, shin))
+            hip_turn = _arc(_minus(reached, h), to_goal)
+            hip_world = _times(hip_turn, turn[hip])
+            knee_world = _times(hip_turn, _times(knee_turn, turn[knee]))
+            if out is targets:
+                out = targets.copy()
+            body = self.body
+            up = turn[int(body.parents[hip])] if body.parents[hip] >= 0 else (0.0, 0.0, 0.0, 1.0)
+            out[hip] = _times(_inverse(_quat(body.rest[hip])), _times(_inverse(up), hip_world))
+            out[knee] = _times(_inverse(_quat(body.rest[knee])), _times(_inverse(hip_world), knee_world))
+            out[foot] = _times(_inverse(_quat(body.rest[foot])), _times(_inverse(knee_world), turn[foot]))
+        return out
 
     def tilted(self, targets: np.ndarray, rotations: np.ndarray) -> np.ndarray:
         """``targets`` (size × 4) with the roots tilted by ``tilt`` about the model's X and the top ground joints turned
@@ -863,6 +1036,9 @@ class Solver:
         self.clear = Clearance(body, hz, self.bodies, self.qpos) \
             if body.contact_pairs and body.contact_chains and body.clearance is not None else None
         self.ground = Ground(body) if len(body.ground) else None
+        self._plants = [] if self.ground is None else \
+            [mj_name2id(self.model, mjtObj.mjOBJ_EQUALITY, f"plant{leg[0]}") for leg in self.ground.legs]
+        self._pins: list[np.ndarray | None] = [None] * len(self._plants)  # each held foot's pose (x y z, w x y z)
         self._root_places = body.offsets[body.roots]  # the roots' rest places (the mocap bodies' with no offset)
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
@@ -878,8 +1054,19 @@ class Solver:
         targets = unit_rotations(targets)
         if self.ground is not None:
             positions, rotations = self.frames()
-            self.ground.step(positions, rotations, dt)
-            targets = self.ground.tilted(targets, rotations)
+            targets = self.ground.place(targets, positions, rotations, self.root(), dt)
+            for n, (plant, goal) in enumerate(zip(self._plants, self.ground.goals)):
+                held = self.ground.hold[n] >= 1.0
+                self.data.eq_active[plant] = goal is not None and held
+                if goal is None or not held:
+                    self._pins[n] = None
+                    continue
+                pin = self._pins[n]
+                if pin is None:  # where the foot is drawn: its height and turn are held, its place follows the goal
+                    foot = self.bodies[self.ground.legs[n][0]]
+                    pin = self._pins[n] = np.concatenate((self.data.xpos[foot], self.data.xquat[foot]))
+                pin[0], pin[2] = goal
+                self.model.eq_data[plant, 3:10] = pin  # body1 is the world: the weld's relative pose is the foot's
             self.data.mocap_pos[self._mocap] = self._root_places + self.ground.offset
         if self.clear is not None:
             targets = self.clear.hold(targets, self._pose, dt)

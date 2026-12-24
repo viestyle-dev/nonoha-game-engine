@@ -190,9 +190,12 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 - Ground: a motion file gives the joints' turns and not where the hips are, so with the roots held at their rest places a
   model whose legs bend or sway hangs from its hips, and its feet float, sink and slide. With `ground`, each ground
   joint's capsule gives two points (its ends lowered by its radius); a point's lift is its height above its height at
-  rest. Each tick the roots are put so the lowest lift is 0, and the points within 2 cm of it bear: the roots move
-  across the floor so the bearing points stay where they were (a foot that bears does not slide; a lifted one is set
-  down where it lands), and that offset goes back to 0 in 10 s, so the model does not wander off its entity's place.
+  rest. Each tick the roots are put so the lowest lift of the solved feet is 0, and the points of the targets within
+  2 cm of their lowest bear: the roots move across the floor so the bearing points stay where they were, and that
+  offset goes back to 0 in 10 s, so the model does not wander off its entity's place. A foot that bears is held where
+  it was set down by a weld to the floor in the solver (MuJoCo's equality, its time constant one step), and the leg's
+  targets are turned to the same place (a two-bone IK): the roots move at once and the legs' springs follow a little
+  late, and without the weld the hips drag the feet in that lag. A foot the targets lift is let go at once.
   With `balance`, the roots are also tilted about the model's X so that joint leans over the middle of the feet as it
   does at rest (in 1 s, at most 10°): a motion's quick sway stays, its lasting lean (taken from a person of other
   proportions) is taken back, and the feet are turned back by the tilt so the soles keep their turn to the floor. `JointPose.root`

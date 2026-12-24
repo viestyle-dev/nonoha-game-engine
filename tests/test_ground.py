@@ -12,6 +12,7 @@ from nonoha_game_engine.articulation import (
     Body,
     BodyValues,
     Solver,
+    blend_rotations,
     model_to_rest,
     quat_mul,
 )
@@ -184,3 +185,44 @@ def test_the_node_writes_the_root_offset_to_the_pose(tmp_path):
         assert node.errors == 0
     finally:
         worlds.drop(world_id, entry)
+
+
+def plants(solver: Solver) -> dict[str, bool]:
+    """Whether each foot is held where it was set down (its weld is on), by the foot's name."""
+    assert solver.ground is not None
+    names = {j: n for n, j in solver.body.joint_of.items()}
+    return {names[leg[0]]: bool(solver.data.eq_active[plant]) for leg, plant in zip(solver.ground.legs, solver._plants)}
+
+
+def test_a_foot_that_bears_is_held_where_it_was_set_down_while_the_legs_lag_their_targets():
+    sway = {"leftUpperLeg": about("z", 10), "rightUpperLeg": about("z", 10), "leftFoot": about("z", -10),
+            "rightFoot": about("z", -10)}
+    s = Solver(body(GROUND), HZ)
+    j = s.body.joint_of["leftFoot"]
+    run(s, 0.5, targets(s.body, {}))
+    assert plants(s) == {"leftFoot": True, "rightFoot": True}
+    rest, goal, forces = targets(s.body, {}), targets(s.body, sway), np.zeros((s.body.size, 3))
+    most = fastest = 0.0
+    at, root = s.frames()[0][j].copy(), s.root()
+    start = at
+    ticks = round(0.4 * HZ)
+    for k in range(ticks + round(0.4 * HZ)):  # the legs turn over 0.4 s, faster than their springs follow
+        w = min((k + 1) / ticks, 1.0)
+        s.advance(1.0 / HZ, blend_rotations(rest, goal, w * w * (3.0 - 2.0 * w)), forces, 4)  # a smoothstep
+        now, hips = s.frames()[0][j].copy(), s.root()
+        most = max(most, float(np.linalg.norm((now - at)[[0, 2]])))
+        fastest = max(fastest, float(np.linalg.norm((hips - root)[[0, 2]])))
+        at, root = now, hips
+    assert most < 0.3 * fastest, (most, fastest)  # the hips carry the foot in a tick, the weld takes it back
+    assert np.linalg.norm((at - start)[[0, 2]]) < 0.008, at - start
+    assert s.root()[0] < -0.05  # the hips still went over to the side the legs lean from
+
+
+def test_a_foot_the_targets_lift_is_let_go():
+    lift = {"leftUpperLeg": about("x", -40), "leftLowerLeg": about("x", 60)}
+    s = Solver(body(GROUND), HZ)
+    j = s.body.joint_of["leftFoot"]
+    run(s, 0.5, targets(s.body, {}))
+    run(s, 1.0, targets(s.body, lift))
+    assert plants(s) == {"leftFoot": False, "rightFoot": True}
+    assert s.frames()[0][j, 1] - s.body.frames()[0][j, 1] > 0.05
