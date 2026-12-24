@@ -1274,20 +1274,21 @@ class GrabReach:
                         local[j] = limits.clamp_turn(local[j], row)
             kept[(slot, joint)] = [_times(local[j], _inverse(start[j])) for j in turned]
         self._turns = kept
-        on_paths = set(local)
         for j, q in local.items():
             out[j] = q
+        hung = set(local)  # a limb hung on two grabs' paths (two fingers, both hands on one chest) is kept once
         for _, joint, _, _ in grabs:
             path, _, branches = self._chain(joint)
-            if not branches:
+            todo = [(n, c) for n, c in branches if c not in hung]
+            if not todo:
                 continue
             _, was = self._frames(path, [written[j] for j in path], root)
             _, now = self._frames(path, [local[j] for j in path], root)
-            for n, c in branches:
-                if c not in on_paths:  # rest⁻¹ now⁻¹ was rest × target: its turn in the model's frame as it was
-                    rest = self._rest[c]
-                    back = _times(_inverse(rest), _times(_times(_inverse(now[n]), was[n]), rest))
-                    out[c] = _times(back, _quat(out[c]))
+            for n, c in todo:  # rest⁻¹ now⁻¹ was rest × target: its turn in the model's frame as it was
+                rest = self._rest[c]
+                keep = _times(_inverse(rest), _times(_times(_inverse(now[n]), was[n]), rest))
+                out[c] = _times(keep, _quat(out[c]))
+                hung.add(c)
         return out
 
     @property

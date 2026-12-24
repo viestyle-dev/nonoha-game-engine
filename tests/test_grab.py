@@ -144,12 +144,15 @@ def test_a_limb_hung_on_a_joint_a_grab_turns_keeps_its_turn_in_the_model_frame()
     targets[:, 3] = 1.0
     root = solver.root()
     finger = solver.reach.reached(targets, root, hand, HAND_POINT) + np.array([0.3, 0.0, 0.0])  # beyond the arm
-    out = targets
-    for _ in range(30):  # the turns of the ticks before are kept: the chest leans toward the finger
-        out = solver.reach.aim(targets, solver.pose(), root, [(0, hand, HAND_POINT, finger)])
-    _, was = body.frames(targets)
-    _, now = body.frames(out)
-    assert 1.0 - abs(float(now[chest] @ was[chest])) > 1e-4  # the chest turned
-    for limb in (other, neck):  # the other shoulder and the neck hang as they did
-        assert abs(float(now[limb] @ was[limb])) > 1.0 - 1e-9
+    for fingers in (1, 2):  # one finger, and two on the same hand (both turn the chest; the limbs are kept once)
+        solver = Solver(body, HZ)
+        out = targets
+        for _ in range(30):  # the turns of the ticks before are kept: the chest leans toward the finger
+            out = solver.reach.aim(targets, solver.pose(), root,
+                                   [(slot, hand, HAND_POINT, finger) for slot in range(fingers)])
+        _, was = body.frames(targets)
+        _, now = body.frames(out)
+        assert 1.0 - abs(float(now[chest] @ was[chest])) > 1e-4  # the chest turned
+        for limb in (other, neck):  # the other shoulder and the neck hang as they did
+            assert abs(float(now[limb] @ was[limb])) > 1.0 - 1e-9
 
