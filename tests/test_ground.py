@@ -213,7 +213,7 @@ def test_a_foot_that_bears_is_held_where_it_was_set_down_while_the_legs_lag_thei
         most = max(most, float(np.linalg.norm((now - at)[[0, 2]])))
         fastest = max(fastest, float(np.linalg.norm((hips - root)[[0, 2]])))
         at, root = now, hips
-    assert most < 0.3 * fastest, (most, fastest)  # the hips carry the foot in a tick, the weld takes it back
+    assert most < 0.05 * fastest, (most, fastest)  # the legs are turned with the hips in the tick they move
     assert np.linalg.norm((at - start)[[0, 2]]) < 0.008, at - start
     assert s.root()[0] < -0.05  # the hips still went over to the side the legs lean from
 

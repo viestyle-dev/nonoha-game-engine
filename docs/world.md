@@ -195,7 +195,10 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   offset goes back to 0 in 10 s, so the model does not wander off its entity's place. A foot that bears is held where
   it was set down by a weld to the floor in the solver (MuJoCo's equality, its time constant one step), and the leg's
   targets are turned to the same place (a two-bone IK): the roots move at once and the legs' springs follow a little
-  late, and without the weld the hips drag the feet in that lag. A foot the targets lift is let go at once.
+  late, and without the weld the hips drag the feet in that lag. In the tick the roots move, a held foot's leg is also
+  turned about its hip (and the foot back at the ankle) so the foot is where it was before they moved, the knee as it
+  is: the weld alone took the foot back only in the step, and the feet slid where the hips start and stop moving. A
+  foot the targets lift is let go at once.
   With `balance`, the roots are also tilted about the model's X so that joint leans over the middle of the feet as it
   does at rest (in 1 s, at most 10°): a motion's quick sway stays, its lasting lean (taken from a person of other
   proportions) is taken back, and the feet are turned back by the tilt so the soles keep their turn to the floor. `JointPose.root`

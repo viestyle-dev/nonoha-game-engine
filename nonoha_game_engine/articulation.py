@@ -135,7 +135,9 @@ springs follow it a little late, and without the weld the hips drag the feet acr
 stiffness and damping are written as they are (a time constant of one step, ``PLANT_DAMPING``): MuJoCo makes a time
 constant it is given at least two steps, in which a foot still slides, and less than one step is not stable. The legs'
 targets are turned to the same place (the knee about its hinge, then the hip: a two-bone IK), so the springs do not pull
-against the weld. A foot whose targets lift it out of the band is let go at once, and its targets go back to the
+against the weld. In the tick the roots move, the legs of the held feet are turned about the hips, the knees as they
+are (a straight knee would snap to a small change of length), and the feet back at the ankles, so each held foot is
+where it was before the roots moved: the weld alone took it back only in the step (Solver._keep_held_feet). A foot whose targets lift it out of the band is let go at once, and its targets go back to the
 motion's in ``PLANT_RELEASE`` seconds; where a foot is held follows where the targets put it in ``GROUND_SETTLE``
 seconds, at most ``PLANT_REACH`` metres from it. With ``balance`` (a part
 of the name of a joint high in the body, ``"head"``) as well, the root is tilted about the model's X (forward is +Z) so
@@ -153,10 +155,11 @@ warns once and does nothing.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import numpy as np
 from nonoha_core.data_type import PropertyDataType
@@ -766,6 +769,17 @@ def _quat(row: np.ndarray) -> Quat:
     return x, y, z, w
 
 
+def _wxyz(row: Sequence[float]) -> Quat:
+    """A rotation as MuJoCo keeps it (w x y z), as x y z w."""
+    w, x, y, z = row
+    return x, y, z, w
+
+
+def _vec(row: Sequence[float]) -> Vec:
+    x, y, z = row
+    return x, y, z
+
+
 def _plus(a: Vec, b: Vec) -> Vec:
     return a[0] + b[0], a[1] + b[1], a[2] + b[2]
 
@@ -784,8 +798,8 @@ def _cross(a: Vec, b: Vec) -> Vec:
 
 def _about(axis: Vec, angle: float) -> Quat:
     """The rotation by ``angle`` radians about the unit ``axis``."""
-    s = float(np.sin(0.5 * angle))
-    return axis[0] * s, axis[1] * s, axis[2] * s, float(np.cos(0.5 * angle))
+    s = math.sin(0.5 * angle)
+    return axis[0] * s, axis[1] * s, axis[2] * s, math.cos(0.5 * angle)
 
 
 def _arc(a: Vec, b: Vec) -> Quat:
@@ -794,6 +808,28 @@ def _arc(a: Vec, b: Vec) -> Quat:
     w = float(np.sqrt(_dot(a, a) * _dot(b, b))) + _dot(a, b)
     n = float(np.sqrt(x * x + y * y + z * z + w * w))
     return x / n, y / n, z / n, w / n
+
+
+def _reach(h: Vec, k: Vec, f: Vec, bend: Vec, goal: Vec) -> tuple[Quat, Quat] | None:
+    """The turns (the model's frame) that put a two-bone limb's end ``f`` on ``goal``, the limb's top at ``h`` and its
+    middle at ``k``: the middle's about ``bend`` (its hinge) to the top's distance from ``goal``, then the top's toward
+    it. None when the limb lies along the hinge."""
+    thigh, shin = _minus(k, h), _minus(f, k)
+    along = _dot(shin, bend)
+    shin_across = _minus(shin, (bend[0] * along, bend[1] * along, bend[2] * along))
+    across = _dot(thigh, bend)
+    thigh_across = _minus(thigh, (bend[0] * across, bend[1] * across, bend[2] * across))
+    radius = math.sqrt(_dot(thigh_across, thigh_across) * _dot(shin_across, shin_across))
+    if radius < 1e-9:
+        return None
+    to_goal = _minus(goal, h)
+    # |thigh + shin turned by θ|² = |goal − top|²: the turn's part across the hinge
+    wanted = 0.5 * (_dot(to_goal, to_goal) - _dot(thigh, thigh) - _dot(shin, shin)) - across * along
+    angle = math.atan2(_dot(_cross(thigh_across, shin_across), bend), _dot(thigh_across, shin_across))
+    theta = math.acos(min(max(wanted / radius, -1.0), 1.0)) - angle  # bent the middle's way
+    middle_turn = _about(bend, theta)
+    reached = _plus(k, _turned(middle_turn, shin))
+    return _arc(_minus(reached, h), to_goal), middle_turn
 
 
 class Ground:
@@ -953,24 +989,10 @@ class Ground:
             self.goals[n] = (goal[0] + ox, goal[2] + oz)
             if abs(goal[0] - free[0]) + abs(goal[2] - free[2]) < 1e-6:
                 continue
-            h, k = at[hip], at[knee]
-            thigh, shin = _minus(k, h), _minus(free, k)
-            bend = _turned(turn[hip], axis)  # the knee's hinge in the model's frame
-            along = _dot(shin, bend)
-            shin_across = _minus(shin, (bend[0] * along, bend[1] * along, bend[2] * along))
-            across = _dot(thigh, bend)
-            thigh_across = _minus(thigh, (bend[0] * across, bend[1] * across, bend[2] * across))
-            radius = float(np.sqrt(_dot(thigh_across, thigh_across) * _dot(shin_across, shin_across)))
-            to_goal = _minus(goal, h)
-            if radius < 1e-9:
+            reach = _reach(at[hip], at[knee], free, _turned(turn[hip], axis), goal)
+            if reach is None:
                 continue
-            # |thigh + shin turned by θ|² = |goal − hip|²: the turn's part across the hinge
-            wanted = 0.5 * (_dot(to_goal, to_goal) - _dot(thigh, thigh) - _dot(shin, shin)) - across * along
-            angle = float(np.arctan2(_dot(_cross(thigh_across, shin_across), bend), _dot(thigh_across, shin_across)))
-            theta = float(np.arccos(min(max(wanted / radius, -1.0), 1.0))) - angle  # bent the knee's way
-            knee_turn = _about(bend, theta)
-            reached = _plus(k, _turned(knee_turn, shin))
-            hip_turn = _arc(_minus(reached, h), to_goal)
+            hip_turn, knee_turn = reach
             hip_world = _times(hip_turn, turn[hip])
             knee_world = _times(hip_turn, _times(knee_turn, turn[knee]))
             if out is targets:
@@ -1000,15 +1022,40 @@ class Ground:
         return out
 
 
+class MujocoLeg(NamedTuple):
+    """A leg of ``Ground.legs`` as ``Solver`` turns it in MuJoCo's arrays."""
+    root: int  # the row of the leg's root in the mocap bodies
+    up: int  # the body of the hip's parent
+    hip: int  # the bodies of the hip, the knee and the foot
+    knee: int
+    foot: int
+    hip_at: int  # where the hip's, the knee's and the foot's rotations (w x y z) are in qpos; -1: the foot has no joint
+    knee_at: int
+    foot_at: int
+    hip_rest: Quat  # the rest rotations of the hip, the knee and the foot in their parents' frames
+    knee_rest: Quat
+    foot_rest: Quat
+    hinge: Vec  # the knee's hinge in the hip's frame
+
+
 class Solver:
     """One entity's body in MuJoCo, and the time it has not solved yet."""
 
     def __init__(self, body: Body, hz: float):
         # the extra "physics" (mujoco-core; ArticulationSystem checks it is there). Its compiled modules have no stubs,
         # so the checker cannot see these names of its documented API
-        from mujoco import MjData, MjModel, mj_forward, mj_name2id, mj_step, mjtObj  # pyright: ignore[reportAttributeAccessIssue]
+        from mujoco import (
+            MjData,  # pyright: ignore[reportAttributeAccessIssue]
+            MjModel,  # pyright: ignore[reportAttributeAccessIssue]
+            mj_forward,  # pyright: ignore[reportAttributeAccessIssue]
+            mj_kinematics,  # pyright: ignore[reportAttributeAccessIssue]
+            mj_name2id,  # pyright: ignore[reportAttributeAccessIssue]
+            mj_step,  # pyright: ignore[reportAttributeAccessIssue]
+            mjtObj,  # pyright: ignore[reportAttributeAccessIssue]
+        )
 
         self._mj_step = mj_step
+        self._mj_kinematics = mj_kinematics
         self.body = body
         self.h = 1.0 / hz
         self.model = MjModel.from_xml_string(body.mjcf(self.h))
@@ -1039,6 +1086,7 @@ class Solver:
         self._plants = [] if self.ground is None else \
             [mj_name2id(self.model, mjtObj.mjOBJ_EQUALITY, f"plant{leg[0]}") for leg in self.ground.legs]
         self._pins: list[np.ndarray | None] = [None] * len(self._plants)  # each held foot's pose (x y z, w x y z)
+        self._legs = [] if self.ground is None else [self._leg(leg, joints) for leg in self.ground.legs]
         self._root_places = body.offsets[body.roots]  # the roots' rest places (the mocap bodies' with no offset)
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
@@ -1052,6 +1100,7 @@ class Solver:
         toward its last constrained rotation instead. With ``Clearance``, the targets are first held out of the bodies
         they are paired with."""
         targets = unit_rotations(targets)
+        moved_from: tuple[np.ndarray, np.ndarray] | None = None  # the roots' places and turns before this tick's
         if self.ground is not None:
             positions, rotations = self.frames()
             targets = self.ground.place(targets, positions, rotations, self.root(), dt)
@@ -1067,6 +1116,7 @@ class Solver:
                     pin = self._pins[n] = np.concatenate((self.data.xpos[foot], self.data.xquat[foot]))
                 pin[0], pin[2] = goal
                 self.model.eq_data[plant, 3:10] = pin  # body1 is the world: the weld's relative pose is the foot's
+            moved_from = self.data.mocap_pos[self._mocap].copy(), self.data.mocap_quat[self._mocap].copy()
             self.data.mocap_pos[self._mocap] = self._root_places + self.ground.offset
         if self.clear is not None:
             targets = self.clear.hold(targets, self._pose, dt)
@@ -1085,6 +1135,8 @@ class Solver:
             self._torqued = torques is not None
         self.carry += max(float(dt), 0.0)
         steps = min(int(self.carry / self.h + 1e-9), max_steps)
+        if steps and moved_from is not None:
+            self._keep_held_feet(*moved_from)
         until = self.data.time + (steps - 0.5) * self.h
         for _ in range(steps):
             self._mj_step(self.model, self.data)
@@ -1098,6 +1150,50 @@ class Solver:
         if steps:
             self._pose = self._solved()
         return steps
+
+    def _leg(self, leg: tuple[int, int, int, Vec, list[int]], joints: list[int]) -> MujocoLeg:
+        """A leg of ``Ground.legs`` (``joints``: MuJoCo's joint of each of ``Body.moving``)."""
+        foot, knee, hip, axis, _ = leg
+        body, root = self.body, hip
+        while body.parents[root] >= 0:
+            root = int(body.parents[root])
+        moving = body.moving.tolist()
+        at = {j: int(self.model.jnt_qposadr[joints[moving.index(j)]]) for j in (hip, knee, foot) if j in moving}
+        up, hip_body, knee_body, foot_body = (int(self.bodies[j]) for j in (body.parents[hip], hip, knee, foot))
+        return MujocoLeg(body.roots.tolist().index(root), up, hip_body, knee_body, foot_body, at[hip], at[knee],
+                         at.get(foot, -1), _quat(body.rest[hip]), _quat(body.rest[knee]), _quat(body.rest[foot]), axis)
+
+    def _keep_held_feet(self, places: np.ndarray, turns: np.ndarray) -> None:
+        """Turn each leg whose foot is held (its weld is on) so the foot is where it was before the roots were moved
+        (``places`` and ``turns``: the mocap bodies' before, w x y z). The roots are kinematic and move at once, so the
+        legs, still as they were, would carry the feet with them, and the welds would take them back only in the steps:
+        the feet slid in the ticks in which the hips start and stop moving."""
+        held = [n for n, plant in enumerate(self._plants) if self.data.eq_active[plant]]
+        if not held:
+            return
+        self._mj_kinematics(self.model, self.data)  # the frames with the roots moved and the joints as they are
+        xpos, xquat, qpos = self.data.xpos, self.data.xquat, self.data.qpos
+        now_at, now_turn = self.data.mocap_pos[self._mocap].tolist(), self.data.mocap_quat[self._mocap].tolist()
+        was_at, was_turn = places.tolist(), turns.tolist()
+        for n in held:
+            leg = self._legs[n]
+            back = _times(_wxyz(was_turn[leg.root]), _inverse(_wxyz(now_turn[leg.root])))  # the roots' move, undone
+            if abs(back[3]) > 1.0 - 1e-12 and was_at[leg.root] == now_at[leg.root]:
+                continue
+            f = _vec(xpos[leg.foot].tolist())
+            goal = _plus(_vec(was_at[leg.root]), _turned(back, _minus(f, _vec(now_at[leg.root]))))
+            h = _vec(xpos[leg.hip].tolist())
+            swing = _arc(_minus(f, h), _minus(goal, h))  # the leg about the hip, the knee as it is (a straight
+            hip_world = _times(swing, _wxyz(xquat[leg.hip].tolist()))  # knee would snap to a small change of length)
+            knee_world = _times(swing, _wxyz(xquat[leg.knee].tolist()))
+            foot_world = _times(back, _wxyz(xquat[leg.foot].tolist()))
+            for adr, local in (
+                    (leg.hip_at, _times(_inverse(leg.hip_rest),
+                                        _times(_inverse(_wxyz(xquat[leg.up].tolist())), hip_world))),
+                    (leg.foot_at, _times(_inverse(leg.foot_rest), _times(_inverse(knee_world), foot_world)))):
+                if adr >= 0:
+                    x, y, z, w = local
+                    qpos[adr:adr + 4] = (w, x, y, z)
 
     def _hold_limits(self, limits: JointLimits) -> None:
         """Put the joints the step took out of their limits back on the edge, and stop them turning further out."""
