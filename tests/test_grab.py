@@ -100,12 +100,19 @@ def test_a_grab_turns_only_the_joints_above_it_within_their_limits_and_its_turns
     targets[:, 3] = 1.0
     root = solver.root()
     rest = solver.reach.reached(targets, root, hand, HAND_POINT)
+    path, j = set(), hand  # the hand and the joints above it
+    while j >= 0:
+        path.add(j)
+        j = int(body.parents[j])
     for finger in (rest + np.array([-0.1, 0.0, 0.15]), rest + np.array([-0.2, 0.0, -0.25])):  # before, behind
         out = solver.reach.aim(targets, solver.pose(), root, [(0, hand, HAND_POINT, finger)])
-        turned = np.flatnonzero(np.any(np.abs(out - targets) > 1e-9, axis=1))
+        changed = set(np.flatnonzero(np.any(np.abs(out - targets) > 1e-9, axis=1)).tolist())
+        turned = changed & path
         assert 0 < len(turned) <= GRAB_TURNERS
-        assert not set(turned.tolist()) & set(body.roots.tolist())
-        assert not set(turned.tolist()) & set(body.constrained.tolist())
+        assert not changed & set(body.roots.tolist())
+        assert not changed & set(body.constrained.tolist())
+        # off the path, only humanoid limbs hung on a turned joint above the hand change (they keep hanging)
+        assert {int(body.parents[j]) for j in changed - path} <= turned - {hand}
         reached = solver.reach.reached(out, root, hand, HAND_POINT)
         assert np.linalg.norm(reached - finger) < np.linalg.norm(rest - finger)  # one pass: on its way
         assert float(limits.beyond(out[limits.joints]).max()) < 1e-3  # degrees
@@ -126,3 +133,23 @@ def test_the_node_takes_the_grabs_of_the_entity(world_of):  # noqa: F811  # the 
     world.add(e, "JointGrabs", joint=[HEAD, -1], point=[POINT.tolist()] * 2, to=[[0.3, 1.6, 0.0]] * 2)
     tick(node, world_id, entry, 30)
     assert angle(world.col("JointPose", "rot")[row, SPINE]) > 3.0
+
+
+def test_a_limb_hung_on_a_joint_a_grab_turns_keeps_its_turn_in_the_model_frame():
+    body = Body(joint_table(arm_doc()), BodyValues.read({"limits": True}))
+    hand, chest = body.joint_of["leftHand"], body.joint_of["chest"]
+    other, neck = body.joint_of["rightShoulder"], body.joint_of["neck"]
+    solver = Solver(body, HZ)
+    targets = np.zeros((body.size, 4))
+    targets[:, 3] = 1.0
+    root = solver.root()
+    finger = solver.reach.reached(targets, root, hand, HAND_POINT) + np.array([0.3, 0.0, 0.0])  # beyond the arm
+    out = targets
+    for _ in range(30):  # the turns of the ticks before are kept: the chest leans toward the finger
+        out = solver.reach.aim(targets, solver.pose(), root, [(0, hand, HAND_POINT, finger)])
+    _, was = body.frames(targets)
+    _, now = body.frames(out)
+    assert 1.0 - abs(float(now[chest] @ was[chest])) > 1e-4  # the chest turned
+    for limb in (other, neck):  # the other shoulder and the neck hang as they did
+        assert abs(float(now[limb] @ was[limb])) > 1.0 - 1e-9
+

@@ -178,6 +178,26 @@ def test_a_clamp_of_some_rows_puts_them_into_their_boxes_as_a_clamp_of_all_does(
     assert np.array_equal(some_out, out[rows]) and np.array_equal(some_side, side[rows])
 
 
+def test_a_clamp_of_one_turn_in_floats_is_the_clamp_of_its_row():
+    b = body()
+    assert b.limits is not None
+    limits = b.limits
+    rng = np.random.default_rng(5)
+    q = rng.normal(size=(len(limits), 4))
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    small = rng.normal(scale=0.05, size=(len(limits), 3))  # most turns a grab makes are within the boxes
+    q = np.concatenate([q, np.concatenate([small, np.sqrt(1.0 - np.sum(small**2, axis=1, keepdims=True))], axis=1)])
+    rows = np.concatenate([np.arange(len(limits))] * 2)
+    whole, out, _ = limits.clamp_rows(q, rows)
+    assert out.any() and not out.all()
+    for k, row in enumerate(rows.tolist()):
+        x, y, z, w = q[k].tolist()
+        one = limits.clamp_turn((x, y, z, w), row)
+        assert np.allclose(one, whole[k], atol=1e-12)
+        if not out[k]:
+            assert one == (x, y, z, w)  # within: as it is
+
+
 def test_the_right_elbow_bends_the_other_way_round():
     b = body()
     assert b.limits is not None

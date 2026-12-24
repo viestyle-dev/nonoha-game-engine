@@ -857,6 +857,27 @@ def _arc(a: Vec, b: Vec) -> Quat:
     return x / n, y / n, z / n, w / n
 
 
+def _times_scalar(v: Vec, s: float) -> Vec:
+    return v[0] * s, v[1] * s, v[2] * s
+
+
+def _rotation(v: Vec) -> Quat:
+    """The unit rotation of the rotation vector ``v`` (radians about its direction): ``rotation_of`` of one row."""
+    angle = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    scale = math.sin(0.5 * angle) / angle if angle > 1e-12 else 0.5
+    return v[0] * scale, v[1] * scale, v[2] * scale, math.cos(0.5 * angle)
+
+
+def _solve_symmetric(xx: float, yy: float, zz: float, xy: float, xz: float, yz: float, b: Vec) -> Vec:
+    """x with A x = ``b`` for the symmetric, positive definite A of the parts given (by its cofactors)."""
+    cx, cy, cz = yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - xz * yy
+    det = xx * cx + xy * cy + xz * cz
+    vx = cx * b[0] + cy * b[1] + cz * b[2]
+    vy = cy * b[0] + (xx * zz - xz * xz) * b[1] + (xy * xz - xx * yz) * b[2]
+    vz = cz * b[0] + (xy * xz - xx * yz) * b[1] + (xx * yy - xy * xy) * b[2]
+    return vx / det, vy / det, vz / det
+
+
 def _reach(h: Vec, k: Vec, f: Vec, bend: Vec, goal: Vec) -> tuple[Quat, Quat] | None:
     """The turns (the model's frame) that put a two-bone limb's end ``f`` on ``goal``, the limb's top at ``h`` and its
     middle at ``k``: the middle's about ``bend`` (its hinge) to the top's distance from ``goal``, then the top's toward
@@ -1137,6 +1158,14 @@ class Ground:
         return out
 
 
+class GrabChain(NamedTuple):
+    """The joints a grab of one joint reads and turns (``GrabReach``)."""
+    path: list[int]  # from a root down to the grabbed joint
+    turners: list[int]  # the places in ``path`` of the joints the grab turns, deepest first
+    branches: list[tuple[int, int]]  # (a place in ``path`` above the grabbed joint whose rotation the turns change, a
+    # humanoid joint hung on it off the path): the branches kept as the targets written turn them in the model's frame
+
+
 class GrabReach:
     """Turns the targets of the joints above a grabbed joint so the point held reaches toward the finger: a pass is a
     damped least squares step weighted by the inertia each joint carries (``Body.carried``), so a light part (a hand,
@@ -1145,7 +1174,9 @@ class GrabReach:
     joints' springs drive the body to those targets with its weight, in the same steps as the rest: a grab is a part of
     the targets, not a pull on the body (a pull, MuJoCo's connect, against the limits made the body unstable).
     The turns are kept from tick to tick on top of the targets written (a motion plays on under the grab), so a few
-    passes a tick reach the finger over the ticks."""
+    passes a tick reach the finger over the ticks. A humanoid limb hung on a turned joint off the grab's way (the other
+    arm, the neck on a chest the grab leans) keeps the turn in the model's frame the targets written give it: it hangs
+    as it did, not swung with the chest. In floats: a few joints a tick cost less than in numpy."""
 
     def __init__(self, body: Body, limits: JointLimits | None):
         self.body = body
@@ -1153,32 +1184,43 @@ class GrabReach:
         self._rows = {} if limits is None else {j: r for r, j in enumerate(limits.joints.tolist())}
         self._constrained = set(body.constrained.tolist())
         self._turned = set(body.moving.tolist()) - self._constrained
-        self._chains: dict[int, tuple[list[int], list[int]]] = {}
-        self._turns: dict[tuple[int, int], np.ndarray] = {}  # (slot, joint) -> its turners' turns on the written targets
+        self._rest = [_quat(row) for row in body.rest]
+        self._offsets = [_vec(row) for row in body.offsets.tolist()]
+        self._weights = np.maximum(body.carried, 1e-6).tolist()
+        self._chains: dict[int, GrabChain] = {}
+        self._turns: dict[tuple[int, int], list[Quat]] = {}  # (slot, joint) -> its turners' turns on the written targets
 
-    def _chain(self, joint: int) -> tuple[list[int], list[int]]:
-        """The joints from a root down to ``joint``, and the places in it of those a grab of it turns, deepest first."""
+    def _chain(self, joint: int) -> GrabChain:
+        """The joints a grab of ``joint`` reads and turns."""
         if joint not in self._chains:
+            body = self.body
             path = [joint]
-            while self.body.parents[path[-1]] >= 0:
-                path.append(int(self.body.parents[path[-1]]))
+            while body.parents[path[-1]] >= 0:
+                path.append(int(body.parents[path[-1]]))
             path.reverse()
             turners = [n for n in range(len(path) - 1, 0, -1) if path[n] in self._turned][:GRAB_TURNERS]
-            self._chains[joint] = path, turners
+            on_path = set(path)
+            top = min(turners) if turners else len(path)
+            branches = [(n, c) for n in range(top, len(path) - 1)
+                        for c in np.flatnonzero(body.parents == path[n]).tolist()
+                        if c not in on_path and c in self._turned and body.kind[c] == KINDS.index("humanoid")]
+            self._chains[joint] = GrabChain(path, turners, branches)
         return self._chains[joint]
 
-    def _frames(self, path: list[int], targets: np.ndarray, root_at: Vec) -> tuple[list[Vec], list[Quat]]:
-        """The positions and rotations of the joints of ``path`` in ``targets`` (a constrained joint's: its pose), the
-        root ``root_at`` off its rest place."""
-        body, at, turn = self.body, [], []
+    def _frames(self, path: list[int], local: list[Quat], root_at: Vec) -> tuple[list[Vec], list[Quat]]:
+        """The positions and rotations of the joints of ``path`` with the targets ``local`` (one per joint of
+        ``path``), the root ``root_at`` off its rest place."""
+        rest, offsets = self._rest, self._offsets
+        at: list[Vec] = []
+        turn: list[Quat] = []
         for n, j in enumerate(path):
-            local = _times(_quat(body.rest[j]), _quat(targets[j]))
+            here = _times(rest[j], local[n])
             if n == 0:
-                at.append(_plus(_vec(body.offsets[j].tolist()), root_at))
-                turn.append(local)
+                at.append(_plus(offsets[j], root_at))
+                turn.append(here)
             else:
-                at.append(_plus(at[n - 1], _turned(turn[n - 1], _vec(body.offsets[j].tolist()))))
-                turn.append(_times(turn[n - 1], local))
+                at.append(_plus(at[n - 1], _turned(turn[n - 1], offsets[j])))
+                turn.append(_times(turn[n - 1], here))
         return at, turn
 
     def aim(self, targets: np.ndarray, pose: np.ndarray, root_at: np.ndarray,
@@ -1190,34 +1232,62 @@ class GrabReach:
         constrained = self.body.constrained
         out[constrained] = pose[constrained]
         root = _vec(root_at.tolist())
-        kept: dict[tuple[int, int], np.ndarray] = {}
+        written = {j: _quat(out[j]) for _, joint, _, _ in grabs for j in self._chain(joint).path}
+        local = dict(written)  # the targets of the joints on the grabs' paths, turned
+        kept: dict[tuple[int, int], list[Quat]] = {}
+        weights, rows_of, limits = self._weights, self._rows, self.limits
         for slot, joint, point, finger in grabs:
-            path, turners = self._chain(joint)
+            path, turners, _ = self._chain(joint)
             turned = [path[n] for n in turners]
-            written = out[turned]
+            if not turned:  # a root grabbed: nothing above it turns
+                continue
+            start = {j: local[j] for j in turned}  # with the turns of the grabs before this one (a shared chest)
             before = self._turns.get((slot, joint))
             if before is not None:
-                out[turned] = quat_mul(before, written)
-            limited = [path[n] for n in turners if path[n] in self._rows]
-            rows = np.array([self._rows[j] for j in limited], dtype=np.int64)
+                for j, b in zip(turned, before):
+                    local[j] = _times(b, local[j])
+            limited = [(j, rows_of[j]) for j in turned if j in rows_of]
             held, goal = _vec(point.tolist()), _vec(finger.tolist())
-            weights = np.maximum(self.body.carried[turned], 1e-6)
+            shares = [1.0 / weights[j] for j in turned]
             for _ in range(GRAB_PASSES):
-                at, turn = self._frames(path, out, root)
+                at, turn = self._frames(path, [local[j] for j in path], root)
                 p = _plus(at[-1], _turned(turn[-1], held))
-                arms = np.array([_minus(p, at[n]) for n in turners])  # the point from each joint turned
-                # the point moves by ω × arm for a turn ω (the model's frame) of a joint: J = -[arm]×, J Jᵀ = |arm|² I - arm armᵀ
-                spread = (np.einsum("k,kl,kl->", 1.0 / weights, arms, arms) * np.eye(3)
-                          - np.einsum("k,ki,kj->ij", 1.0 / weights, arms, arms))
-                spread += GRAB_EVEN * np.trace(spread) / 3.0 * np.eye(3)
-                pull = np.linalg.solve(spread, GRAB_GIVE * np.array(_minus(goal, p)))
-                omegas = np.cross(arms, pull) / weights[:, None]  # Jᵀ W⁻¹: each joint's turn, the model's frame
-                local = np.array([_turned(_inverse(turn[n]), _vec(w.tolist())) for n, w in zip(turners, omegas)])
-                out[turned] = quat_mul(out[turned], rotation_of(local))  # the turn in the joint's own frame, after it
-                if limited and self.limits is not None:
-                    out[limited] = self.limits.clamp_rows(out[limited], rows)[0]
-            kept[(slot, joint)] = quat_mul(out[turned], written * CONJUGATE)
+                arms = [_minus(p, at[n]) for n in turners]  # the point from each joint turned
+                # the point moves by ω × arm for a turn ω (the model's frame) of a joint: J = -[arm]×,
+                # J W⁻¹ Jᵀ = Σ (|arm|² I - arm armᵀ) / w
+                xx = yy = zz = xy = xz = yz = 0.0
+                for (ax, ay, az), share in zip(arms, shares):
+                    xx += share * (ay * ay + az * az)
+                    yy += share * (ax * ax + az * az)
+                    zz += share * (ax * ax + ay * ay)
+                    xy -= share * ax * ay
+                    xz -= share * ax * az
+                    yz -= share * ay * az
+                even = GRAB_EVEN * (xx + yy + zz) / 3.0
+                pull = _solve_symmetric(xx + even, yy + even, zz + even, xy, xz, yz,
+                                        _times_scalar(_minus(goal, p), GRAB_GIVE))
+                for n, j, arm, share in zip(turners, turned, arms, shares):
+                    w = _times_scalar(_cross(arm, pull), share)  # Jᵀ W⁻¹: the joint's turn, the model's frame
+                    local[j] = _times(local[j], _rotation(_turned(_inverse(turn[n]), w)))  # in its own frame, after
+                if limits is not None:
+                    for j, row in limited:
+                        local[j] = limits.clamp_turn(local[j], row)
+            kept[(slot, joint)] = [_times(local[j], _inverse(start[j])) for j in turned]
         self._turns = kept
+        on_paths = set(local)
+        for j, q in local.items():
+            out[j] = q
+        for _, joint, _, _ in grabs:
+            path, _, branches = self._chain(joint)
+            if not branches:
+                continue
+            _, was = self._frames(path, [written[j] for j in path], root)
+            _, now = self._frames(path, [local[j] for j in path], root)
+            for n, c in branches:
+                if c not in on_paths:  # rest⁻¹ now⁻¹ was rest × target: its turn in the model's frame as it was
+                    rest = self._rest[c]
+                    back = _times(_inverse(rest), _times(_times(_inverse(now[n]), was[n]), rest))
+                    out[c] = _times(back, _quat(out[c]))
         return out
 
     @property
@@ -1227,7 +1297,8 @@ class GrabReach:
 
     def reached(self, targets: np.ndarray, root_at: np.ndarray, joint: int, point: np.ndarray) -> np.ndarray:
         """Where ``point`` (in ``joint``'s frame) is in the model's frame with the joints at ``targets``."""
-        at, turn = self._frames(self._chain(joint)[0], targets, _vec(root_at.tolist()))
+        path = self._chain(joint).path
+        at, turn = self._frames(path, [_quat(targets[j]) for j in path], _vec(root_at.tolist()))
         return np.array(_plus(at[-1], _turned(turn[-1], _vec(point.tolist()))))
 
 

@@ -24,8 +24,10 @@ turns it further out, about the axes it was held on. ``JointLimits.beyond`` says
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -228,6 +230,42 @@ class JointLimits:
             local = np.einsum("kji,kj->ki", frame[outside], held[:, :3])  # back into the joint's frame (R^T)
             out[outside] = np.concatenate([local, held[:, 3:4]], axis=1)
         return out, outside, side
+
+    @cached_property
+    def _floats(self) -> list[tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...], tuple[int, int, int]]]:
+        """Per limited joint, in floats: its rest frame (row by row), its box's low and high, and its axes in
+        ``readings``' order (``clamp_turn``)."""
+        return [(tuple(f.ravel().tolist()), tuple(lo.tolist()), tuple(hi.tolist()), tuple(_CYCLIC[a].tolist()))
+                for f, lo, hi, a in zip(self.frame, self.low, self.high, self.axis)]
+
+    def clamp_turn(self, q: tuple[float, float, float, float], row: int) -> tuple[float, float, float, float]:
+        """``clamp`` of one limited joint's turn (``row``, relative to rest, x y z w), in floats: for the few joints
+        a tick turns (a grab's), less than numpy's arrays cost. Within its box (or less than ``EDGE`` out), as it is."""
+        f, low, high, order = self._floats[row]
+        x, y, z, w = q
+        model = (f[0] * x + f[1] * y + f[2] * z, f[3] * x + f[4] * y + f[5] * z, f[6] * x + f[7] * y + f[8] * z)
+        sign = -1.0 if w < 0.0 else 1.0  # the short way (``readings``)
+        p, a, b, w = model[order[0]] * sign, model[order[1]] * sign, model[order[2]] * sign, w * sign
+        n = math.hypot(p, w)
+        has = n > 1e-9
+        s1, s2 = ((w * a - p * b) / n, (w * b + p * a) / n) if has else (a, b)
+        sn = math.hypot(s1, s2)
+        scale = 2.0 * math.atan2(sn, n if has else w) / sn if sn > 1e-12 else 2.0
+        reading = [0.0, 0.0, 0.0]
+        reading[order[0]], reading[order[1]], reading[order[2]] = 2.0 * math.atan2(p, w) if has else 0.0, \
+            s1 * scale, s2 * scale
+        if all(lo - EDGE <= r <= hi + EDGE for r, lo, hi in zip(reading, low, high)):
+            return q
+        t, r1, r2 = (min(max(reading[k], low[k]), high[k]) for k in order)
+        angle = math.hypot(r1, r2)
+        k = math.sin(0.5 * angle) / angle if angle > 1e-12 else 0.5
+        s1, s2, sw = r1 * k, r2 * k, math.cos(0.5 * angle)
+        tau, c = math.sin(0.5 * t), math.cos(0.5 * t)
+        held = [0.0, 0.0, 0.0]
+        held[order[0]], held[order[1]], held[order[2]] = sw * tau, c * s1 + tau * s2, c * s2 - tau * s1
+        hx, hy, hz = held  # back into the joint's frame (the frame's transpose)
+        return (f[0] * hx + f[3] * hy + f[6] * hz, f[1] * hx + f[4] * hy + f[7] * hz,
+                f[2] * hx + f[5] * hy + f[8] * hz, sw * c)
 
     def without_outward(self, rows: np.ndarray, q: np.ndarray, side: np.ndarray, omega: np.ndarray) -> np.ndarray:
         """The angular velocities ``omega`` (n × 3, in each joint's turned frame, as MuJoCo's ball joints have them) of
