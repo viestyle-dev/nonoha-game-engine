@@ -754,16 +754,17 @@ def ring(center_x: tuple[float, float], radius: float, count: int = 16) -> np.nd
     return np.stack([np.linspace(*center_x, count), 1.45 + radius * np.cos(turn), radius * np.sin(turn)], axis=1)
 
 
-def with_skin(doc: dict, points: dict[int, np.ndarray]) -> tuple[dict, bytes]:
+def with_skin(doc: dict, points: dict[int, np.ndarray],
+              at: dict[int, tuple[float, float, float]] = ARM_AT) -> tuple[dict, bytes]:
     """``doc`` with a skinned mesh whose vertices ``points[node]`` (model frame) follow that joint node alone, and the
-    skin's inverse bind matrices (each joint's rest position, its rotation the identity); and its bytes."""
+    skin's inverse bind matrices (each joint's rest position ``at[node]``, its rotation the identity); and its bytes."""
     nodes = list(points)
     positions = np.concatenate([points[n] for n in nodes]).astype("<f4")
     joints = np.concatenate([np.tile([n, 0, 0, 0], (len(points[n]), 1)) for n in nodes]).astype("<u1")
     weights = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype="<f4"), (len(positions), 1))
     binds = np.tile(np.eye(4, dtype="<f4"), (len(doc["nodes"]), 1, 1))
-    for n, at in ARM_AT.items():
-        binds[n][:3, 3] = -np.asarray(at)  # column-major: the translation is the last column
+    for n, place in at.items():
+        binds[n][:3, 3] = -np.asarray(place)  # column-major: the translation is the last column
     blobs = [positions.tobytes(), joints.tobytes(), weights.tobytes(), binds.transpose(0, 2, 1).tobytes()]
     views, offset = [], 0
     for blob in blobs:

@@ -161,7 +161,7 @@ The model is an entry of the resource table's list `models`:
 | `radii` | By kind: the radius (metres) of the capsule from a joint to its children (density 1000 kg/m³) |
 | `gravity` | By kind: the part of gravity (0 to 1) the bodies feel. Not written: 0, and a joint holds its target |
 | `contacts` | `true` (the arms, hands and fingers against the hips, spine, chest and thighs) or a list of pairs of groups, each a list of parts of VRM humanoid bone names: a body of one group is pushed out of a body of the other (below). Not written: no contacts |
-| `fit` | The quantile (0 to 1, 0.5) of the skin's distance from a contact body's line taken as its radius |
+| `fit` | The quantile (0 to 1, 0.5) of the skin's distance from a contact or touch body's line taken as its radius |
 | `clearance` | Metres (0.02) a held body's target is kept from the bodies it is paired with (below); `null`: the targets are not held |
 | `ground` | Parts of the names of the joints the model stands on (`["Foot", "Toes"]`): the root joints are placed each tick so they stand on the floor and a foot that bears does not slide (below). Not written: the roots are held at their rest places |
 | `balance` | A part of the name of a joint high in the body (`"head"`; with `ground`): the roots are tilted so it leans over the feet as it does at rest (below). Not written: not tilted |
@@ -180,7 +180,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
 | `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
-| `JointCapsules` | (none: written every tick) | the bodies after the tick in the model's frame: `a`, `b` f32[256, 3], `radius` f32[256], `touch` u8[256], `count` |
+| `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` f32[256, 3] (the capsule's end in the joint's frame), `radius` f32[256], `touch` u8[256], `count` |
 | `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
@@ -318,8 +318,11 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   of the kind named by the property `kind` (`viewer`) when the resource table has it. A viewer silent for `timeout`
   (2) seconds is taken out. These entities belong to a run: `Viewer` is not persist.
 - `RayHit` (update, before `Articulation`) tests each pressing line against the `JointCapsules` of the `Articulated`
-  entities (the pose of the tick before), each as wide as its radius plus `reach` (0.02 m), only the joints the model
-  lets be touched. The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
+  entities (the pose of the tick before), each as wide as its radius plus `reach` (0 m), only the joints the model
+  lets be touched. A joint's touch body is its contact body where `contacts` fits that to the skin (a hand's covers its
+  fingers), else a capsule along its body whose radius is the `fit` quantile of the distance of the vertices it follows
+  most from its line (when at least 12 follow it), else its body (`radii`): a touch is taken on the drawn skin, where
+  the page draws the dent. The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
   f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
 - A system reacts to a new touch by its `since` (read `Contacts` with a `Query`).

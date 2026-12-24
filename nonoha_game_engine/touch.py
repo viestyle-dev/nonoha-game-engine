@@ -7,8 +7,9 @@ in the world's frame: the root the page draws the world under). Each viewer is a
 a row of the scene) when the resource table has it (so a page can show where the viewers are). A viewer that sends nothing for ``timeout`` seconds is taken out.
 
 ``RayHit`` tests the line of each pressing viewer against the capsules of the ``Articulated`` entities
-(``JointCapsules``, written by ``Articulation`` after its tick, so the test is on the pose of the tick before), as
-wide as their radius and ``reach``, and only the joints the model's entry lets be touched. The nearest capsule along
+(``JointCapsules``, written by ``Articulation`` after its tick, so the test is on the pose of the tick before: each
+joint's touch body, fitted to the model's skin where the joint has skin), as wide as their radius and ``reach`` (0: the
+skin), and only the joints the model's entry lets be touched. The nearest capsule along
 the line is the viewer's contact: it is written to the entity's ``Contacts`` and pushes the joint's body with ``push``
 newtons along the line, at the point hit (``JointForces`` with ``at``), so ``Articulation`` moves the body and dents
 the surface there in the same solver.
@@ -151,14 +152,14 @@ class RayHitSystem(SystemNode):
                                   "LocalToWorld": {}}
     PROPERTIES: ClassVar[dict] = {
         "push": {"description": "Newtons a touch pushes along its line", "data_type": "f64", "default_value": 12.0},
-        "reach": {"description": "Metres added to each capsule's radius for touching", "data_type": "f64",
-                  "default_value": 0.02},
+        "reach": {"description": "Metres added to each capsule's radius for touching (0: the skin)",
+                  "data_type": "f64", "default_value": 0.0},
     }
 
     def __init__(self, name: str):
         super().__init__(name)
         self.push = 12.0
-        self.reach = 0.02
+        self.reach = 0.0
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         push = float(properties.get("push", self.push))  # type: ignore[arg-type]  # data_type f64
