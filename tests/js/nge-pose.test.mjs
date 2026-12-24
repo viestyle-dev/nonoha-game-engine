@@ -35,7 +35,7 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   assert.equal(b.expressions.length, 0);
   assert.equal(b.wet, 0);
   assert.deepEqual(b.dents, []);
-  near(a.root, [0.012, -0.034, 0.006]); // millimetres
+  near(a.root, [0.012, -0.034, 0.0056], 1e-7); // metres, less than a millimetre kept
   near(b.root, [0, 0, 0]);
 });
 

@@ -4,12 +4,12 @@ In the publish phase it reads ``JointPose`` (``articulation.py``) of every entit
 bundle on the output ``bundle`` (u8, its length the bundle's), then the step. A page reads it with
 ``static/nge-pose.js`` and draws the pose on the bones of the same model (the catalog's ``model_defs``).
 
-The bundle (little endian; ``FORMAT`` 3):
+The bundle (little endian; ``FORMAT`` 4):
 
 - the head, 16 bytes: tick u32, format u16, rows u16, time f64 (seconds since the world's first tick, the time of the
   signals, so a page places it on the clock it learns from them);
 - then each row: entity id u32, model u16 (a number of ``models``), joints u16, then where its root joints stand off
-  their rest places (``JointPose.root``): i16 x, y, z (millimetres in the model's frame) and u16 0, then for each joint
+  their rest places (``JointPose.root``): f32 x, y, z (metres in the model's frame) and u32 0, then for each joint
   its rotation relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more);
 - then the row's surface: expressions u8, dents u8, wetness u16 (steps of 1/65535), each expression's weight u8 (steps
   of 1/255), and each dent (12 bytes): joint u16, point i16 x, y, z (millimetres in the joint's frame), radius u16
@@ -41,10 +41,11 @@ from .step import PHASE_PUBLISH
 from .system_node import SystemNode
 from .systems import Context
 
-FORMAT = 3
+FORMAT = 4
 HEAD = struct.Struct("<IHHd")
 ROW = struct.Struct("<IHH")
-ROOT = struct.Struct("<hhhH")  # the root joints' offset x y z (mm), 0
+ROOT = struct.Struct("<fffI")  # the root joints' offset x y z (m), 0: in steps of 1 mm, a root that moves slowly
+# jumped a millimetre at a time on a page, and so did the feet its legs hold on the floor
 SURFACE = struct.Struct("<BBH")
 DENT_ROW = struct.Struct("<HhhhHh")  # joint, point x y z (mm), radius (mm), depth (0.1 mm)
 ROT_STEPS = 32767
@@ -92,7 +93,7 @@ def pose_bundle(tick: int, now: float, ids, models, poses, surfaces: Sequence[Su
     parts = [HEAD.pack(tick & 0xFFFFFFFF, FORMAT, len(ids), now)]
     for i, (entity, model, pose) in enumerate(zip(ids, models, poses)):
         parts.append(ROW.pack(int(entity) & 0xFFFFFFFF, int(model), len(pose)))
-        x, y, z = (_steps(v, 1000, -32768, 32767) for v in (roots[i] if roots is not None else (0.0, 0.0, 0.0)))
+        x, y, z = (float(v) for v in (roots[i] if roots is not None else (0.0, 0.0, 0.0)))
         parts.append(ROOT.pack(x, y, z, 0))
         parts.append(quantize(pose).tobytes())
         parts.append(surface_bytes(surfaces[i] if surfaces is not None else Surface()))

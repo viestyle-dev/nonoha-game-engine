@@ -46,7 +46,7 @@ HALF = math.sqrt(0.5)
 
 
 def fixture_bundle() -> bytes:
-    """Two rows: a turn of 90° about z beside the identity, its root 12, -34 and 6 mm off its rest place, with two
+    """Two rows: a turn of 90° about z beside the identity, its root 12, -34 and 5.6 mm off its rest place, with two
     expressions, a quarter wet and a dent (one that bulges, one that sinks); then a -q and a row of zeros (both read as
     w >= 0), its root in place, with no surface."""
     return pose_bundle(7, 1.25, [3, (1 << 20) | 5], [0, 1],
@@ -72,7 +72,7 @@ def test_the_bundle_has_a_head_and_a_row_per_entity_with_its_surface():
     bundle = fixture_bundle()
     assert HEAD.unpack_from(bundle) == (7, FORMAT, 2, 1.25)
     assert ROW.unpack_from(bundle, HEAD.size) == (3, 0, 2)
-    assert ROOT.unpack_from(bundle, HEAD.size + ROW.size) == (12, -34, 6, 0)
+    assert ROOT.unpack_from(bundle, HEAD.size + ROW.size) == pytest.approx((0.012, -0.034, 0.0056, 0), abs=1e-7)  # less than a mm is kept
     surface = HEAD.size + ROW.size + ROOT.size + 2 * 8
     assert SURFACE.unpack_from(bundle, surface) == (2, 2, 16384)
     assert bundle[surface + SURFACE.size:surface + SURFACE.size + 2] == bytes([255, 128])
@@ -143,7 +143,9 @@ def test_node_sends_the_poses_then_the_step(world_entry):
         assert SURFACE.unpack_from(bundle, at) == (0, 0, 0)  # the world has no Expressions, Wetness or Dents
         at += 8
     assert at == len(bundle)
-    assert by_id[int(a)] == (1, (250, -10, 0, 0), [[0, 0, 23170, 23170], [0, 0, 0, 32767]])
+    model, root, rot = by_id[int(a)]
+    assert (model, rot) == (1, [[0, 0, 23170, 23170], [0, 0, 0, 32767]])
+    assert root == pytest.approx((0.25, -0.0104, 0.0, 0), abs=1e-7)  # less than a millimetre is kept
     assert by_id[int(b)] == (0, (0, 0, 0, 0), [])  # no pose yet: no joints, the root in place
     assert world.col("JointPose", "rot").shape[1] == MAX_JOINTS
     assert node.errors == 0

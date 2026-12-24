@@ -4,14 +4,14 @@
 //
 // The bundle (little endian): a head of 16 bytes (tick u32, format u16, rows u16, time f64: seconds since the world's
 // first tick, the time of the signals), then each row: entity id u32, model u16, joints u16, where its root joints stand
-// off their rest places as i16 x, y, z (mm in the model's frame) and u16 0, and per joint its rotation relative to the
+// off their rest places as f32 x, y, z (metres in the model's frame) and u32 0, and per joint its rotation relative to the
 // rest rotation as i16 x, y, z, w in steps of 1/32767; then the row's surface: expressions u8,
 // dents u8, wetness u16 (1/65535), each expression's weight u8 (1/255), each dent (joint u16, point i16 x y z in mm of
 // the joint's frame, radius u16 mm, depth i16 in 0.1 mm), and zeros to a multiple of 8 bytes.
 
-export const POSE_FORMAT = 3;
+export const POSE_FORMAT = 4;
 export const POSE_HEAD_BYTES = 16;
-export const POSE_ROW_BYTES = 16; // id, model, joints, the root's offset
+export const POSE_ROW_BYTES = 24; // id, model, joints, the root's offset
 export const POSE_SURFACE_BYTES = 4;
 export const POSE_DENT_BYTES = 12;
 export const POSE_ROT_STEP = 1 / 32767;
@@ -34,7 +34,7 @@ export function readPoseBundle(bytes) {
     const id = view.getUint32(at, true);
     const model = view.getUint16(at + 4, true);
     const joints = view.getUint16(at + 6, true);
-    const root = [view.getInt16(at + 8, true) / 1000, view.getInt16(at + 10, true) / 1000, view.getInt16(at + 12, true) / 1000];
+    const root = [view.getFloat32(at + 8, true), view.getFloat32(at + 12, true), view.getFloat32(at + 16, true)];
     at += POSE_ROW_BYTES;
     if (at + joints * 8 > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
     const rot = new Float32Array(joints * 4);
