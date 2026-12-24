@@ -773,14 +773,15 @@ def _quat(row: np.ndarray) -> Quat:
     return x, y, z, w
 
 
-def _headed(turn: Quat, heading: Quat, weight: float) -> Quat:
-    """``turn`` turned about the vertical (the model's Y) toward ``heading``'s turn about it, ``weight`` (0..1) of the
-    way: its tilt (its turn about the horizontal axes) kept, its heading ``heading``'s at 1."""
+def _heading_turn(turn: Quat, heading: Quat, weight: float) -> tuple[float, float]:
+    """The turn about the vertical (the model's Y) from ``turn``'s heading toward ``heading``'s, ``weight`` (0..1) of
+    the way, as the Y and W of its quaternion: turned by it, ``turn`` keeps its tilt (its turn about the horizontal
+    axes) and has ``heading``'s heading at 1."""
     _, y, _, w = _times(heading, _inverse(turn))  # from turn to heading; its part about Y is the change of heading
     y, w = (y, w) if w >= 0.0 else (-y, -w)
     y, w = weight * y, 1.0 - weight + weight * w
     size = math.hypot(y, w)
-    return turn if size < 1e-12 else _times((0.0, y / size, 0.0, w / size), turn)
+    return (0.0, 1.0) if size < 1e-12 else (y / size, w / size)
 
 
 def _wxyz(row: Sequence[float]) -> Quat:
@@ -879,6 +880,8 @@ class Ground:
         self._placed: list[Vec] | None = None  # the targets' points after the last tick (with the offset)
         self._planted: list[tuple[float, float] | None] = [None] * len(self.legs)  # where each foot was set (X, Z)
         self._headings: list[Quat] = [(0.0, 0.0, 0.0, 1.0)] * len(self.legs)  # each foot's turn as it was set down
+        self._reaches: list[list[tuple[float, float]] | None] = [None] * len(self.legs)  # each held foot's points
+        # across the floor from its joint (X, Z), at the turn it is held at, in the tick before
         self.hold = [0.0] * len(self.legs)  # how far each foot is held where it was set (0..1)
         self.goals: list[Vec | None] = [None] * len(self.legs)  # where each foot is held (the model's frame); None: free
         self.turns: list[Quat] = [(0.0, 0.0, 0.0, 1.0)] * len(self.legs)  # the turn each held foot is held at
@@ -972,14 +975,16 @@ class Ground:
         self._placed = [(x + ox, y, z + oz) for x, y, z in here]
         self.offset = np.array((ox, -low, oz))
         self._dt = dt
-        return self._plant(targets, at, turn, bear, settle, positions, rotations)
+        return self._plant(targets, at, turn, here, bear, settle, positions, rotations)
 
-    def _plant(self, targets: np.ndarray, at: dict[int, Vec], turn: dict[int, Quat], bear: list[float],
-               settle: float, positions: np.ndarray, rotations: np.ndarray) -> np.ndarray:
+    def _plant(self, targets: np.ndarray, at: dict[int, Vec], turn: dict[int, Quat], here: list[Vec],
+               bear: list[float], settle: float, positions: np.ndarray, rotations: np.ndarray) -> np.ndarray:
         """``targets`` with each leg whose foot bears turned so the foot (its joint) is where it was set down, as far as
         the foot bears: the knee about its hinge to the hip's distance from there, then the hip toward it, the foot
-        at the heading it was set down at (``turns``), its tilt the targets'. Where it was set down goes toward where the
-        targets put it in ``GROUND_SETTLE`` seconds (``settle``), as the roots' offset does."""
+        at the heading it was set down at (``turns``), its tilt the targets'. As the targets tilt the foot, where it is
+        held moves so its points that bear (``here``, ``bear``) stay where they were: it rolls about them, not about
+        its joint. Where it was set down goes toward where the targets put it in ``GROUND_SETTLE`` seconds
+        (``settle``), as the roots' offset does."""
         out = targets
         ox, oy, oz = self.offset.tolist()
         for n, (foot, knee, hip, axis, points) in enumerate(self.legs):
@@ -990,13 +995,23 @@ class Ground:
             if weight >= PLANT_ON:
                 if planted is None:  # set down where it is drawn, so the weld holding it there does not pull it
                     planted = (float(positions[foot, 0]), float(positions[foot, 2]))
-                    self._headings[n] = _quat(rotations[foot])
+                    self._headings[n], self._reaches[n] = _quat(rotations[foot]), None
                 hold = 1.0
             elif weight <= 0.0 and planted is not None:
                 hold = max(hold - self._dt / PLANT_RELEASE, 0.0)
             if planted is None or hold <= 0.0:
-                self._planted[n], self.hold[n], self.goals[n] = None, 0.0, None
+                self._planted[n], self.hold[n], self.goals[n], self._reaches[n] = None, 0.0, None, None
                 continue
+            hy, hw = _heading_turn(turn[foot], self._headings[n], hold)
+            cos, sin = hw * hw - hy * hy, 2.0 * hy * hw  # the turn about Y: X' = X cos + Z sin, Z' = Z cos - X sin
+            reaches = [((h[0] - free[0]) * cos + (h[2] - free[2]) * sin, (h[2] - free[2]) * cos - (h[0] - free[0]) * sin)
+                       for h in (here[i] for i in points)]
+            was = self._reaches[n]
+            self._reaches[n] = reaches
+            weights = sum(bear[i] for i in points)
+            if was is not None and weights > 0.0:  # the bearing points where they were: the joint moves against them
+                planted = (planted[0] - sum(bear[i] * (r[0] - w[0]) for i, r, w in zip(points, reaches, was)) / weights,
+                           planted[1] - sum(bear[i] * (r[1] - w[1]) for i, r, w in zip(points, reaches, was)) / weights)
             px, pz = fx + (planted[0] - fx) * settle, fz + (planted[1] - fz) * settle
             apart = float(np.hypot(px - fx, pz - fz))
             if apart > PLANT_REACH:
@@ -1004,7 +1019,7 @@ class Ground:
             self._planted[n], self.hold[n] = (px, pz), hold
             goal = (free[0] + hold * (px - fx), free[1], free[2] + hold * (pz - fz))
             self.goals[n] = (goal[0] + ox, goal[1] + oy, goal[2] + oz)
-            foot_turn = self.turns[n] = _headed(turn[foot], self._headings[n], hold)
+            foot_turn = self.turns[n] = _times((0.0, hy, 0.0, hw), turn[foot])
             reach = None if abs(goal[0] - free[0]) + abs(goal[2] - free[2]) < 1e-6 else \
                 _reach(at[hip], at[knee], free, _turned(turn[hip], axis), goal)
             if out is targets:
