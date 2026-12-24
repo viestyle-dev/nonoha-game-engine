@@ -103,6 +103,7 @@ def test_at_rest_the_root_stays_in_place():
     s = Solver(body({**GROUND, "balance": "head"}), HZ)
     run(s, 1.0, targets(s.body, {}))
     assert np.abs(s.root()).max() < 2e-3
+    assert s.ground is not None and s.ground.drop == 0.0  # legs straight as their targets: not bent to reach the feet
 
 
 def test_a_crouch_lowers_the_root_so_the_feet_stay_on_the_floor():
@@ -270,3 +271,27 @@ def test_a_held_foot_keeps_its_heading_as_the_roots_twist_and_the_hips_take_what
         assert abs(yaw) <= 20.0 - math.degrees(ANKLE_YAW_ROOM) + 0.1, (bone, yaw)  # the ankle inside its range
         upper = float(readings[rows[s.body.joint_of[bone.replace("Foot", "UpperLeg")]], 1])
         assert abs(upper) > 10.0, (bone, upper)  # the hip took the rest of the twist
+
+
+def test_a_held_leg_too_short_for_its_foot_brings_the_roots_down_so_the_weld_does_not_drag_it():
+    # the right leg swings out with its foot flat, so the roots go over toward it and the left foot, held, is farther
+    # from its hip than the left leg (straight in its targets) is long: 1.5 mm off where it is held, roots not brought
+    # down
+    spread = {"rightUpperLeg": about("z", -10), "rightFoot": about("z", 10)}
+    s = Solver(body(GROUND), HZ)
+    run(s, 0.5, targets(s.body, {}))
+    assert s.ground is not None
+    rest, goal, forces = targets(s.body, {}), targets(s.body, spread), np.zeros((s.body.size, 3))
+    left = s.body.joint_of["leftFoot"]
+    n = next(k for k, leg in enumerate(s.ground.legs) if leg[0] == left)
+    ticks, off, drops = round(0.4 * HZ), 0.0, []
+    for k in range(ticks + round(0.5 * HZ)):
+        w = min((k + 1) / ticks, 1.0)
+        s.advance(1.0 / HZ, blend_rotations(rest, goal, w * w * (3.0 - 2.0 * w)), forces, 4)
+        held = s.ground.goals[n]
+        assert held is not None and plants(s)["leftFoot"]
+        off = max(off, float(np.linalg.norm(s.frames()[0][left] - np.array(held))))
+        drops.append(s.ground.drop)
+    assert 0.001 < max(drops) < 0.003, max(drops)  # the roots came down a little
+    assert off < 0.0005, off  # the left foot is where it is held
+    assert abs(lifts(s).min()) < 0.003  # the soles on the floor: where a foot is held is its height without the drop

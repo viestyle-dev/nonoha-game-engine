@@ -147,8 +147,12 @@ against each other, and the foot was dragged round. In the tick the roots move, 
 are (a straight knee would snap to a small change of length), and the feet back at the ankles, so each held foot is
 where it was before the roots moved: the weld alone took it back only in the step (Solver._keep_held_feet). A foot whose targets lift it out of the band is let go at once, and its targets go back to the
 motion's in ``PLANT_RELEASE`` seconds; where a foot is held follows where the targets put it in ``GROUND_SETTLE``
-seconds, at most ``PLANT_REACH`` metres from it. With ``balance`` (a part
-of the name of a joint high in the body, ``"head"``) as well, the root is tilted about the model's X (forward is +Z) so
+seconds, at most ``PLANT_REACH`` metres from it. A leg cannot reach a foot held farther from its hip than the leg is
+long: where a motion stands on a straight leg and the foot is held off where the targets put it (the roots moved across
+the floor, a grab leaned the body), the roots come down so far that each held leg reaches its foot stretched no more
+than its targets stretch it or ``PLANT_SLACK`` short of straight, whichever is straighter (``drop``; the roots' height
+the solved feet give is without it): otherwise the hips dragged the held foot along with them against the weld. With
+``balance`` (a part of the name of a joint high in the body, ``"head"``) as well, the root is tilted about the model's X (forward is +Z) so
 that joint leans over the middle of the feet (the top ground joints) as it does at rest: a motion file's lean, taken
 from a person of other proportions, is not seen as the model's forward or backward lean. The tilt follows in ``BALANCE_SETTLE`` seconds, so a
 motion's quick sway stays and only its lasting lean is taken back, at most ``MAX_BALANCE`` radians, and the top ground
@@ -214,6 +218,7 @@ GROUND_SETTLE = 10.0  # seconds in which the root's offset across the floor goes
 PLANT_ON = 0.5  # the bearing weight (GROUND_BAND) at which a foot is set down and held where it is
 PLANT_RELEASE = 0.15  # seconds in which a foot lifted out of GROUND_BAND is let go to where the targets put it
 PLANT_REACH = 0.08  # metres at most a held foot is from where the targets put it
+PLANT_SLACK = 0.0015  # metres short of straight a held leg is stretched to at most, or as far as its targets stretch it
 ANKLE_YAW_ROOM = np.radians(5.0)  # the radians a held foot's ankle is kept inside its range about the vertical (limits):
 # the solved ankle lags its target as the roots twist (2.5 degrees in the motion bench), and at the range's end it drags
 # the held foot round
@@ -927,12 +932,16 @@ class Ground:
         # each leg's hip's parent (-1: none) and the inverses of the hip's, knee's and foot's rest rotations
         self._leg_rests = [(parents[hip], _inverse(_quat(body.rest[hip])), _inverse(_quat(body.rest[knee])),
                             _inverse(_quat(body.rest[foot]))) for foot, knee, hip, _, _ in self.legs]
+        # each leg's length from the hip to the foot, straight, less PLANT_SLACK
+        self._leg_reach = [float(np.linalg.norm(body.offsets[knee]) + np.linalg.norm(body.offsets[foot])) - PLANT_SLACK
+                           for foot, knee, _, _, _ in self.legs]
         positions, rotations = body.frames()
         rest = self._ends(positions[self._joints].tolist(), rotations[self._joints].tolist())
         self.rest = np.array(rest)  # the points at rest
         self._rest_heights = [p[1] for p in rest]
         self.lean = self._lean(positions) if body.balance >= 0 else 0.0  # the balanced joint's lean at rest
         self.offset = np.zeros(3)  # metres the roots stand off their rest places
+        self.drop = 0.0  # metres the roots stand below the height the solved feet give, so the held legs reach (offset)
         self.tilt = 0.0  # radians about the model's X the roots are tilted (balance)
         self._placed: list[Vec] | None = None  # the targets' points after the last tick (with the offset)
         self._planted: list[tuple[float, float] | None] = [None] * len(self.legs)  # where each foot was set (X, Z)
@@ -1045,7 +1054,7 @@ class Ground:
         frames after the last steps, the roots ``root`` metres off their rest places. The height is the solved feet's,
         so a sole is on the floor as it is drawn; which points bear, and the place across the floor, are the targets',
         so a foot the motion lifts is let go and the roots are not pulled after a foot held back."""
-        ry = float(root[1])
+        ry = float(root[1]) + self.drop  # the roots' height the solved feet gave in the tick before
         solved = self._ends(positions[self._joints].tolist(), rotations[self._joints].tolist())
         low = min(p[1] - ry - r for p, r in zip(solved, self._rest_heights))
         dt = max(float(dt), 0.0)
@@ -1077,9 +1086,13 @@ class Ground:
         at the heading it was set down at (``turns``), its tilt the targets'. As the targets tilt the foot, where it is
         held moves so its points that bear (``here``, ``bear``) stay where they were: it rolls about them, not about
         its joint. Where it was set down goes toward where the targets put it in ``GROUND_SETTLE`` seconds
-        (``settle``), as the roots' offset does."""
+        (``settle``), as the roots' offset does. The roots come down (``drop``) so far that each held leg reaches its
+        foot (``_short``)."""
         out = targets
         ox, oy, oz = self.offset.tolist()
+        # each held leg: its number, its goal (the roots at rest) and its heading's turn about Y (its y and w)
+        held: list[tuple[int, Vec, float, float]] = []
+        drop = 0.0
         for n, (foot, knee, hip, axis, points) in enumerate(self.legs):
             weight = max(bear[i] for i in points)
             free = at[foot]
@@ -1111,9 +1124,18 @@ class Ground:
                 px, pz = fx + (px - fx) * PLANT_REACH / apart, fz + (pz - fz) * PLANT_REACH / apart
             self._planted[n], self.hold[n] = (px, pz), hold
             goal = (free[0] + hold * (px - fx), free[1], free[2] + hold * (pz - fz))
-            self.goals[n] = (goal[0] + ox, goal[1] + oy, goal[2] + oz)
+            held.append((n, goal, hy, hw))
+            drop = max(drop, hold * self._short(n, at[hip], free, goal))
+        self.drop = drop
+        if drop > 0.0:
+            self.offset[1] = oy - drop
+        for n, goal, hy, hw in held:
+            foot, knee, hip, axis, _ = self.legs[n]
+            free = at[foot]
+            self.goals[n] = (goal[0] + ox, goal[1] + oy, goal[2] + oz)  # on the floor: the height without the drop
+            goal = (goal[0], goal[1] + drop, goal[2])  # from the roots come down
             foot_turn = self.turns[n] = _times((0.0, hy, 0.0, hw), turn[foot])
-            reach = None if abs(goal[0] - free[0]) + abs(goal[2] - free[2]) < 1e-6 else \
+            reach = None if abs(goal[0] - free[0]) + abs(goal[1] - free[1]) + abs(goal[2] - free[2]) < 1e-6 else \
                 _reach(at[hip], at[knee], free, _turned(turn[hip], axis), goal)
             if out is targets:
                 out = targets.copy()
@@ -1139,6 +1161,18 @@ class Ground:
                 out[hip] = _times(hip_rest, _times(_inverse(up), hip_world))
             out[foot] = local
         return out
+
+    def _short(self, n: int, hip: Vec, free: Vec, goal: Vec) -> float:
+        """Metres the roots come down for leg ``n``, its hip at ``hip`` and its foot at ``free`` in the targets, to
+        reach ``goal`` (all with the roots at rest) stretched no more than the targets stretch it or ``PLANT_SLACK``
+        short of straight, whichever is straighter: 0 where it reaches."""
+        dx, dy, dz = hip[0] - goal[0], hip[1] - goal[1], hip[2] - goal[2]
+        fx, fy, fz = hip[0] - free[0], hip[1] - free[1], hip[2] - free[2]
+        most = max(self._leg_reach[n] * self._leg_reach[n], fx * fx + fy * fy + fz * fz)
+        across = dx * dx + dz * dz
+        if across + dy * dy <= most:
+            return 0.0
+        return max(dy - math.sqrt(most - across), 0.0) if across < most else max(dy, 0.0)
 
     def tilted(self, targets: np.ndarray, rotations: np.ndarray) -> np.ndarray:
         """``targets`` (size × 4) with the roots tilted by ``tilt`` about the model's X and the top ground joints turned

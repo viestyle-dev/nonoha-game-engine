@@ -207,6 +207,11 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   was dragged round). In the tick the roots move, a held foot's leg is also
   turned about its hip (and the foot back at the ankle) so the foot is where it was before they moved, the knee as it
   is: the weld alone took the foot back only in the step, and the feet slid where the hips start and stop moving. A
+  leg cannot reach a foot held farther from its hip than the leg is long: where a motion stands on a straight leg and
+  the foot is held off where the targets put it (the roots moved across the floor, a grab leaned the body), the roots
+  come down so far that each held leg reaches its foot stretched no more than its targets stretch it, or 1.5 mm short
+  of straight, whichever is straighter (`Ground.drop`, a few millimetres; it is in `JointPose.root`, and where a foot
+  is held keeps its height on the floor). Without it the hips dragged the held foot after them against the weld. A
   foot the targets lift is let go at once.
   With `balance`, the roots are also tilted about the model's X so that joint leans over the middle of the feet as it
   does at rest (in 1 s, at most 10°): a motion's quick sway stays, its lasting lean (taken from a person of other
