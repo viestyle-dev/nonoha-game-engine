@@ -460,13 +460,21 @@ def test_a_force_is_scaled_so_no_joint_from_it_up_is_held_more_than_max_bend(sol
     assert solver.bounded(HAIR, point, np.array([0.0, 0.0, -12.0]), 0.0) == pytest.approx([0.0, 0.0, -12.0])
 
 
-def test_time_is_solved_in_steps_and_the_time_beyond_the_limit_is_dropped(solver):
+def test_a_tick_is_solved_whole_in_equal_steps_and_the_time_beyond_the_limit_is_dropped(solver):
     targets, forces = np.zeros((solver.body.size, 4)), np.zeros((solver.body.size, 3))
-    assert solver.advance(0.05, targets, forces, 4) == 3
-    assert solver.advance(0.01, targets, forces, 4) == 0
-    assert solver.advance(0.01, targets, forces, 4) == 1  # 0.02 s carried: one step of 1/60 s
-    assert solver.advance(1.0, targets, forces, 4) == 4
-    assert solver.carry < solver.h
+    solved = lambda dt: (solver.data.time, solver.advance(dt, targets, forces, 4), solver.data.time)  # noqa: E731
+    before, steps, after = solved(0.05)
+    assert steps == 3 and after - before == pytest.approx(0.05)  # three steps of 1/60 s
+    before, steps, after = solved(1 / 60)
+    assert steps == 1 and after - before == pytest.approx(1 / 60)
+    for _ in range(3):  # a world of 44 ticks a second: two steps of 1/88 s each tick, none carried on
+        before, steps, after = solved(1 / 44)
+        assert steps == 2 and after - before == pytest.approx(1 / 44)
+    before, steps, after = solved(0.01)
+    assert steps == 1 and after - before == pytest.approx(0.01)  # less than a step: solved in one shorter step
+    assert solver.advance(0.0, targets, forces, 4) == 0
+    before, steps, after = solved(1.0)
+    assert steps == 4 and after - before == pytest.approx(4 * solver.h)  # the time beyond 4 steps is dropped
 
 
 # -- the node --

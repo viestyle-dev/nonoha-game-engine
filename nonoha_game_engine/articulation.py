@@ -154,8 +154,9 @@ motion's quick sway stays and only its lasting lean is taken back, at most ``MAX
 joints (the feet) are turned back by it, so the soles keep their turn to the floor. ``JointPose.root`` carries the offset; a page puts the root joints that far off their
 rest places.
 
-Time: the world's ``ctx.dt`` is solved in steps of ``1 / hz`` seconds; what is left goes on to the next tick, and at
-most ``max_steps`` steps are taken in one tick (the time beyond is dropped, so a stalled world does not pile up steps).
+Time: the world's ``ctx.dt`` is solved whole in each tick, in equal steps of at most ``1 / hz`` seconds, so the solved
+body is the one of the tick's time whatever the world's rate; at most ``max_steps`` steps of ``1 / hz`` are taken in one
+tick (the time beyond is dropped, so a stalled world does not pile up steps).
 MuJoCo (the package ``mujoco-core``, the extra ``physics``) is imported when the node first runs; without it the node
 warns once and does nothing.
 """
@@ -1158,7 +1159,6 @@ class Solver:
         self._xpos_at = (self.bodies[:, None] * 3 + np.arange(3)).ravel()
         self._xquat_at = (self.bodies[:, None] * 4 + np.array(WXYZ_TO_XYZW)).ravel()
         self._mocap = np.array([self.model.body_mocapid[self.bodies[r]] for r in body.roots], dtype=np.int64)
-        self.carry = 0.0  # seconds of the world not solved yet
         self.driven = np.zeros((body.size, 4))
         self.driven[:, 3] = 1.0  # the targets the joints are driven toward, turned toward the written ones (max_turn)
         self._torqued = False  # torques were applied in the tick before
@@ -1182,7 +1182,7 @@ class Solver:
 
     def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int,
                 torques: np.ndarray | None = None, max_turn: float = 0.0) -> int:
-        """Solve ``dt`` seconds (and the carry) toward ``targets`` (size × 4), pushed by ``forces`` and turned by
+        """Solve ``dt`` seconds toward ``targets`` (size × 4), pushed by ``forces`` and turned by
         ``torques`` (size × 3, about each body's center). Returns the steps taken. The joints are driven toward
         ``targets`` turned to at most ``max_turn`` radians per second (0: at once). A constrained joint's body is driven
         toward its last constrained rotation instead. With ``Clearance``, the targets are first held out of the bodies
@@ -1215,20 +1215,22 @@ class Solver:
         if torques is not None or self._torqued:  # the torques of the tick before are taken off
             self.data.xfrc_applied[self.bodies, 3:] = 0.0 if torques is None else torques
             self._torqued = torques is not None
-        self.carry += max(float(dt), 0.0)
-        steps = min(int(self.carry / self.h + 1e-9), max_steps)
+        # the tick's time in equal steps of at most h: in steps of h with the rest carried on, a world that ticks
+        # slower than hz solved one step in one tick and two in the next, and the solved body, given the tick's time,
+        # moved by one step's time or two
+        seconds = max(float(dt), 0.0)
+        steps = min(int(np.ceil(seconds / self.h - 1e-9)), max_steps) if seconds > 0.0 else 0
+        step = min(seconds / steps, self.h) if steps else self.h
+        self.model.opt.timestep = step
         if steps and moved_from is not None:
             self._keep_held_feet(*moved_from)
-        until = self.data.time + (steps - 0.5) * self.h
+        until = self.data.time + (steps - 0.5) * step
         for _ in range(steps):
             self._mj_step(self.model, self.data)
             if self.limits is not None:
                 self._hold_limits(self.limits)
         if steps and self.data.time < until:  # MuJoCo put the body back at rest (and its time back to 0)
             self.resets += 1
-        self.carry -= steps * self.h
-        if self.carry >= self.h:  # more than max_steps behind: the time beyond is dropped
-            self.carry = 0.0
         if steps:
             self._pose = self._solved()
         return steps

@@ -242,8 +242,9 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   gives `"dent": {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "hz": 4, "damping": 0.3}` (these are the
   defaults) and `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM
   humanoid bone name; without it, every joint).
-- Time: the tick's `dt` is solved in steps of `1 / hz` seconds (property `hz`, 60), the rest going on to the next
-  tick; at most `max_steps` (4) steps are taken in one tick and the time beyond is dropped.
+- Time: the tick's `dt` is solved whole in each tick, in equal steps of at most `1 / hz` seconds (property `hz`, 60),
+  so the solved body is the one of the tick's time at any rate of the world (a world of 44 ticks a second: two steps
+  of 1/88 s each tick); at most `max_steps` (4) steps of `1 / hz` are taken in one tick and the time beyond is dropped.
 - Turning speed: the targets the joints are driven toward turn toward the ones written (a clip, a gaze) at most
   `max_turn` radians per second (property `max_turn`, 4; 0: at once), starting from the rest pose. A clip that changes
   or a gaze that moves to another viewer then does not jerk the body: with targets that jump, the hair of a VRM
