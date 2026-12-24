@@ -139,7 +139,10 @@ springs follow it a little late, and without the weld the hips drag the feet acr
 stiffness and damping are written as they are (a time constant of one step, ``PLANT_DAMPING``): MuJoCo makes a time
 constant it is given at least two steps, in which a foot still slides, and less than one step is not stable. The legs'
 targets are turned to the same place (the knee about its hinge, then the hip: a two-bone IK) and the foot's to the same
-heading, so the springs do not pull against the weld. In the tick the roots move, the legs of the held feet are turned about the hips, the knees as they
+heading, so the springs do not pull against the weld. Where the roots twist so far that the ankle would turn the foot
+to that heading beyond its range about the vertical (``limits``, less ``ANKLE_YAW_ROOM``), the leg twists about the line
+from the hip to the foot by what is beyond, as a person's hip turns: at the range's end the limits and the weld pulled
+against each other, and the foot was dragged round. In the tick the roots move, the legs of the held feet are turned about the hips, the knees as they
 are (a straight knee would snap to a small change of length), and the feet back at the ankles, so each held foot is
 where it was before the roots moved: the weld alone took it back only in the step (Solver._keep_held_feet). A foot whose targets lift it out of the band is let go at once, and its targets go back to the
 motion's in ``PLANT_RELEASE`` seconds; where a foot is held follows where the targets put it in ``GROUND_SETTLE``
@@ -202,6 +205,9 @@ GROUND_SETTLE = 10.0  # seconds in which the root's offset across the floor goes
 PLANT_ON = 0.5  # the bearing weight (GROUND_BAND) at which a foot is set down and held where it is
 PLANT_RELEASE = 0.15  # seconds in which a foot lifted out of GROUND_BAND is let go to where the targets put it
 PLANT_REACH = 0.08  # metres at most a held foot is from where the targets put it
+ANKLE_YAW_ROOM = np.radians(5.0)  # the radians a held foot's ankle is kept inside its range about the vertical (limits):
+# the solved ankle lags its target as the roots twist (2.5 degrees in the motion bench), and at the range's end it drags
+# the held foot round
 PLANT_DAMPING = 1.0  # the damping ratio of the weld holding a foot where it was set down, its time constant the step
 BALANCE_SETTLE = 1.0  # seconds in which the balance tilt follows the lean of the balanced joint
 MAX_BALANCE = np.radians(10.0)  # the most radians the balance tilts the root
@@ -884,6 +890,7 @@ class Ground:
         # across the floor from its joint (X, Z), at the turn it is held at, in the tick before
         self.hold = [0.0] * len(self.legs)  # how far each foot is held where it was set (0..1)
         self.goals: list[Vec | None] = [None] * len(self.legs)  # where each foot is held (the model's frame); None: free
+        self._yaw_ranges = self._ankle_yaw_ranges()
         self.turns: list[Quat] = [(0.0, 0.0, 0.0, 1.0)] * len(self.legs)  # the turn each held foot is held at
         self._dt = 0.0
 
@@ -909,6 +916,41 @@ class Ground:
             points = [i for i in range(count) if top_of[i] == foot] + [count + i for i in range(count) if top_of[i] == foot]
             legs.append((foot, knee, hip, axis, points))
         return legs
+
+    def _ankle_yaw_ranges(self) -> list[tuple[Vec, float, float, float, float] | None]:
+        """Each leg's foot joint's range about the model's Y (``Body.limits``), as the row of its rest frame that turns a
+        turn's vector part to the model's Y, the tangents of the half angles of the range's ends, and the ends
+        (radians); None: the foot joint has no limits."""
+        limits = self.body.limits
+        rows = {} if limits is None else {int(j): k for k, j in enumerate(limits.joints.tolist())}
+        out: list[tuple[Vec, float, float, float, float] | None] = []
+        for foot, *_ in self.legs:
+            k = rows.get(foot)
+            if k is None or limits is None:
+                out.append(None)
+                continue
+            fx, fy, fz = limits.frame[k][1].tolist()
+            low, high = float(limits.low[k][1]), float(limits.high[k][1])
+            room = min(ANKLE_YAW_ROOM, 0.5 * (high - low))
+            low, high = low + room, high - room
+            out.append(((fx, fy, fz), math.tan(0.5 * low), math.tan(0.5 * high), low, high))
+        return out
+
+    def _beyond_yaw(self, n: int, local: Quat) -> float:
+        """Radians the foot of leg ``n`` turned by ``local`` (relative to rest) is beyond its range about the model's Y
+        (positive beyond the high end, negative below the low end, 0 inside or with no limits)."""
+        yaw_range = self._yaw_ranges[n]
+        if yaw_range is None:
+            return 0.0
+        (fx, fy, fz), low_tan, high_tan, low, high = yaw_range
+        x, y, z, w = local
+        y = fx * x + fy * y + fz * z
+        if w < 0.0:
+            y, w = -y, -w
+        if low_tan * w <= y <= high_tan * w:
+            return 0.0
+        angle = 2.0 * math.atan2(y, w)
+        return angle - high if angle > high else angle - low
 
     def _ends(self, at: Sequence[Sequence[float]], turn: Sequence[Sequence[float]]) -> list[Vec]:
         """The joint's end and the capsule's end of each ground joint (``at`` and ``turn`` of each), lowered by its
@@ -1025,15 +1067,27 @@ class Ground:
             if out is targets:
                 out = targets.copy()
             body = self.body
-            knee_world = turn[knee]
+            hip_world, knee_world = turn[hip], turn[knee]
             if reach is not None:
                 hip_turn, knee_turn = reach
                 hip_world = _times(hip_turn, turn[hip])
                 knee_world = _times(hip_turn, _times(knee_turn, turn[knee]))
+                out[knee] = _times(_inverse(_quat(body.rest[knee])), _times(_inverse(hip_world), knee_world))
+            foot_rest = _inverse(_quat(body.rest[foot]))
+            local = _times(foot_rest, _times(_inverse(knee_world), foot_turn))
+            beyond = self._beyond_yaw(n, local)
+            if beyond != 0.0:  # the ankle cannot turn the foot to the heading it is held at: the leg twists about the
+                # line from the hip to the foot by what is beyond (the foot stays where it is), as a person's hip turns
+                line = _minus(at[hip], goal)
+                size = math.sqrt(_dot(line, line))
+                if size > 1e-9:
+                    twist = _about((line[0] / size, line[1] / size, line[2] / size), beyond)
+                    hip_world, knee_world = _times(twist, hip_world), _times(twist, knee_world)
+                    local = _times(foot_rest, _times(_inverse(knee_world), foot_turn))
+            if reach is not None or beyond != 0.0:
                 up = turn[int(body.parents[hip])] if body.parents[hip] >= 0 else (0.0, 0.0, 0.0, 1.0)
                 out[hip] = _times(_inverse(_quat(body.rest[hip])), _times(_inverse(up), hip_world))
-                out[knee] = _times(_inverse(_quat(body.rest[knee])), _times(_inverse(hip_world), knee_world))
-            out[foot] = _times(_inverse(_quat(body.rest[foot])), _times(_inverse(knee_world), foot_turn))
+            out[foot] = local
         return out
 
     def tilted(self, targets: np.ndarray, rotations: np.ndarray) -> np.ndarray:

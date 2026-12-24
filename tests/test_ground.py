@@ -247,3 +247,26 @@ def test_a_held_foot_takes_the_turn_and_height_its_targets_give_it_and_the_roots
     right = next(leg[4] for leg in s.ground.legs if names[leg[0]] == "rightFoot")  # the right foot's points
     rise = float(points[right].min())  # the right foot goes up as far as the left toes went down below its sole
     assert 0.003 < rise < 0.02, rise
+
+
+def test_a_held_foot_keeps_its_heading_as_the_roots_twist_and_the_hips_take_what_the_ankles_cannot():
+    from nonoha_game_engine.articulation import ANKLE_YAW_ROOM
+    s = Solver(body({**GROUND, "limits": True}), HZ)
+    run(s, 0.5, targets(s.body, {}))
+    twist = targets(s.body, {"hips": about("y", 35)})  # beyond the ankles' range about the vertical (20 degrees)
+    run(s, 1.0, twist)
+    assert plants(s) == {"leftFoot": True, "rightFoot": True}
+    assert s.ground is not None and s.limits is not None
+    fastest, before = 0.0, s.ground.points(*s.frames())[:, [0, 2]]
+    for _ in range(round(HZ)):  # where a foot is held follows the targets' place in GROUND_SETTLE, a few mm/s here
+        run(s, 1.0 / HZ, twist)
+        now = s.ground.points(*s.frames())[:, [0, 2]]
+        fastest, before = max(fastest, float(np.linalg.norm(now - before, axis=1).max()) * HZ), now
+    assert fastest < 0.01, fastest  # m/s: the feet are not dragged round
+    rows = {int(j): k for k, j in enumerate(s.limits.joints.tolist())}
+    readings = np.degrees(s.limits._readings(s.driven[s.limits.joints]))
+    for bone in ("leftFoot", "rightFoot"):
+        yaw = float(readings[rows[s.body.joint_of[bone]], 1])
+        assert abs(yaw) <= 20.0 - math.degrees(ANKLE_YAW_ROOM) + 0.1, (bone, yaw)  # the ankle inside its range
+        upper = float(readings[rows[s.body.joint_of[bone.replace("Foot", "UpperLeg")]], 1])
+        assert abs(upper) > 10.0, (bone, upper)  # the hip took the rest of the twist

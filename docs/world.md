@@ -199,7 +199,11 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   its heading (its turn about the vertical) as they were when it was set down; its height and its tilt (onto the toes,
   the heel or a side) are the targets', and the foot's target is turned to the held heading, so the weld and the
   springs ask the same of it (a foot held at its tilt as set down was pressed into the floor by its springs, and the
-  roots' height, which is the solved feet's, crept up and lifted the other foot). In the tick the roots move, a held foot's leg is also
+  roots' height, which is the solved feet's, crept up and lifted the other foot). With `limits`, where the roots twist
+  so far that the ankle would turn a held foot to its heading beyond the ankle's range about the vertical (less 5
+  degrees), the hip's and knee's targets are twisted about the line from the hip to the foot by what is beyond, so the
+  hip takes it and the foot stays (at the range's end the limits and the weld pulled against each other and the foot
+  was dragged round). In the tick the roots move, a held foot's leg is also
   turned about its hip (and the foot back at the ankle) so the foot is where it was before they moved, the knee as it
   is: the weld alone took the foot back only in the step, and the feet slid where the hips start and stop moving. A
   foot the targets lift is let go at once.
