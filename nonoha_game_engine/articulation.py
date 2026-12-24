@@ -130,12 +130,16 @@ feet, the root at rest): the root moves across the floor so the targets' bearing
 before, and that offset goes back to 0 in ``GROUND_SETTLE`` seconds, so the model does not wander off its entity's place;
 its height is the solved feet's, so a sole is on the floor as it is drawn. A foot (a top ground joint whose knee and hip
 are driven) that bears ``PLANT_ON`` or more is set down where it is drawn and held there in the solver by a weld to the
-floor (MuJoCo's equality, the same steps as the springs): the root is a kinematic body that moves at once, the legs'
+floor (MuJoCo's equality, the same steps as the springs): its place across the floor and its heading (its turn about
+the vertical) are held as they were when it was set down, its height and its tilt (its turn about the horizontal axes:
+onto the toes, onto the heel, onto a side) are the targets', so a motion still rolls a held foot and the weld does not
+hold it against its springs (held as drawn, the root's height, which is the solved feet's, crept up while the springs
+pressed a held foot's toes into the floor, and lifted the other foot). The root is a kinematic body that moves at once, the legs'
 springs follow it a little late, and without the weld the hips drag the feet across the floor in that lag. The weld's
 stiffness and damping are written as they are (a time constant of one step, ``PLANT_DAMPING``): MuJoCo makes a time
 constant it is given at least two steps, in which a foot still slides, and less than one step is not stable. The legs'
-targets are turned to the same place (the knee about its hinge, then the hip: a two-bone IK), so the springs do not pull
-against the weld. In the tick the roots move, the legs of the held feet are turned about the hips, the knees as they
+targets are turned to the same place (the knee about its hinge, then the hip: a two-bone IK) and the foot's to the same
+heading, so the springs do not pull against the weld. In the tick the roots move, the legs of the held feet are turned about the hips, the knees as they
 are (a straight knee would snap to a small change of length), and the feet back at the ankles, so each held foot is
 where it was before the roots moved: the weld alone took it back only in the step (Solver._keep_held_feet). A foot whose targets lift it out of the band is let go at once, and its targets go back to the
 motion's in ``PLANT_RELEASE`` seconds; where a foot is held follows where the targets put it in ``GROUND_SETTLE``
@@ -769,6 +773,16 @@ def _quat(row: np.ndarray) -> Quat:
     return x, y, z, w
 
 
+def _headed(turn: Quat, heading: Quat, weight: float) -> Quat:
+    """``turn`` turned about the vertical (the model's Y) toward ``heading``'s turn about it, ``weight`` (0..1) of the
+    way: its tilt (its turn about the horizontal axes) kept, its heading ``heading``'s at 1."""
+    _, y, _, w = _times(heading, _inverse(turn))  # from turn to heading; its part about Y is the change of heading
+    y, w = (y, w) if w >= 0.0 else (-y, -w)
+    y, w = weight * y, 1.0 - weight + weight * w
+    size = math.hypot(y, w)
+    return turn if size < 1e-12 else _times((0.0, y / size, 0.0, w / size), turn)
+
+
 def _wxyz(row: Sequence[float]) -> Quat:
     """A rotation as MuJoCo keeps it (w x y z), as x y z w."""
     w, x, y, z = row
@@ -864,8 +878,10 @@ class Ground:
         self.tilt = 0.0  # radians about the model's X the roots are tilted (balance)
         self._placed: list[Vec] | None = None  # the targets' points after the last tick (with the offset)
         self._planted: list[tuple[float, float] | None] = [None] * len(self.legs)  # where each foot was set (X, Z)
+        self._headings: list[Quat] = [(0.0, 0.0, 0.0, 1.0)] * len(self.legs)  # each foot's turn as it was set down
         self.hold = [0.0] * len(self.legs)  # how far each foot is held where it was set (0..1)
-        self.goals: list[tuple[float, float] | None] = [None] * len(self.legs)  # where each foot is held (X, Z); None: free
+        self.goals: list[Vec | None] = [None] * len(self.legs)  # where each foot is held (the model's frame); None: free
+        self.turns: list[Quat] = [(0.0, 0.0, 0.0, 1.0)] * len(self.legs)  # the turn each held foot is held at
         self._dt = 0.0
 
     def _legs(self, parents: list[int]) -> list[tuple[int, int, int, Vec, list[int]]]:
@@ -956,16 +972,16 @@ class Ground:
         self._placed = [(x + ox, y, z + oz) for x, y, z in here]
         self.offset = np.array((ox, -low, oz))
         self._dt = dt
-        return self._plant(targets, at, turn, bear, settle, positions)
+        return self._plant(targets, at, turn, bear, settle, positions, rotations)
 
     def _plant(self, targets: np.ndarray, at: dict[int, Vec], turn: dict[int, Quat], bear: list[float],
-               settle: float, positions: np.ndarray) -> np.ndarray:
+               settle: float, positions: np.ndarray, rotations: np.ndarray) -> np.ndarray:
         """``targets`` with each leg whose foot bears turned so the foot (its joint) is where it was set down, as far as
         the foot bears: the knee about its hinge to the hip's distance from there, then the hip toward it, the foot
-        keeping its turn in the model's frame. Where it was set down goes toward where the targets put it in
-        ``GROUND_SETTLE`` seconds (``settle``), as the roots' offset does."""
+        at the heading it was set down at (``turns``), its tilt the targets'. Where it was set down goes toward where the
+        targets put it in ``GROUND_SETTLE`` seconds (``settle``), as the roots' offset does."""
         out = targets
-        ox, _, oz = self.offset.tolist()
+        ox, oy, oz = self.offset.tolist()
         for n, (foot, knee, hip, axis, points) in enumerate(self.legs):
             weight = max(bear[i] for i in points)
             free = at[foot]
@@ -974,6 +990,7 @@ class Ground:
             if weight >= PLANT_ON:
                 if planted is None:  # set down where it is drawn, so the weld holding it there does not pull it
                     planted = (float(positions[foot, 0]), float(positions[foot, 2]))
+                    self._headings[n] = _quat(rotations[foot])
                 hold = 1.0
             elif weight <= 0.0 and planted is not None:
                 hold = max(hold - self._dt / PLANT_RELEASE, 0.0)
@@ -986,22 +1003,22 @@ class Ground:
                 px, pz = fx + (px - fx) * PLANT_REACH / apart, fz + (pz - fz) * PLANT_REACH / apart
             self._planted[n], self.hold[n] = (px, pz), hold
             goal = (free[0] + hold * (px - fx), free[1], free[2] + hold * (pz - fz))
-            self.goals[n] = (goal[0] + ox, goal[2] + oz)
-            if abs(goal[0] - free[0]) + abs(goal[2] - free[2]) < 1e-6:
-                continue
-            reach = _reach(at[hip], at[knee], free, _turned(turn[hip], axis), goal)
-            if reach is None:
-                continue
-            hip_turn, knee_turn = reach
-            hip_world = _times(hip_turn, turn[hip])
-            knee_world = _times(hip_turn, _times(knee_turn, turn[knee]))
+            self.goals[n] = (goal[0] + ox, goal[1] + oy, goal[2] + oz)
+            foot_turn = self.turns[n] = _headed(turn[foot], self._headings[n], hold)
+            reach = None if abs(goal[0] - free[0]) + abs(goal[2] - free[2]) < 1e-6 else \
+                _reach(at[hip], at[knee], free, _turned(turn[hip], axis), goal)
             if out is targets:
                 out = targets.copy()
             body = self.body
-            up = turn[int(body.parents[hip])] if body.parents[hip] >= 0 else (0.0, 0.0, 0.0, 1.0)
-            out[hip] = _times(_inverse(_quat(body.rest[hip])), _times(_inverse(up), hip_world))
-            out[knee] = _times(_inverse(_quat(body.rest[knee])), _times(_inverse(hip_world), knee_world))
-            out[foot] = _times(_inverse(_quat(body.rest[foot])), _times(_inverse(knee_world), turn[foot]))
+            knee_world = turn[knee]
+            if reach is not None:
+                hip_turn, knee_turn = reach
+                hip_world = _times(hip_turn, turn[hip])
+                knee_world = _times(hip_turn, _times(knee_turn, turn[knee]))
+                up = turn[int(body.parents[hip])] if body.parents[hip] >= 0 else (0.0, 0.0, 0.0, 1.0)
+                out[hip] = _times(_inverse(_quat(body.rest[hip])), _times(_inverse(up), hip_world))
+                out[knee] = _times(_inverse(_quat(body.rest[knee])), _times(_inverse(hip_world), knee_world))
+            out[foot] = _times(_inverse(_quat(body.rest[foot])), _times(_inverse(knee_world), foot_turn))
         return out
 
     def tilted(self, targets: np.ndarray, rotations: np.ndarray) -> np.ndarray:
@@ -1085,7 +1102,6 @@ class Solver:
         self.ground = Ground(body) if len(body.ground) else None
         self._plants = [] if self.ground is None else \
             [mj_name2id(self.model, mjtObj.mjOBJ_EQUALITY, f"plant{leg[0]}") for leg in self.ground.legs]
-        self._pins: list[np.ndarray | None] = [None] * len(self._plants)  # each held foot's pose (x y z, w x y z)
         self._legs = [] if self.ground is None else [self._leg(leg, joints) for leg in self.ground.legs]
         self._root_places = body.offsets[body.roots]  # the roots' rest places (the mocap bodies' with no offset)
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
@@ -1107,15 +1123,9 @@ class Solver:
             for n, (plant, goal) in enumerate(zip(self._plants, self.ground.goals)):
                 held = self.ground.hold[n] >= 1.0
                 self.data.eq_active[plant] = goal is not None and held
-                if goal is None or not held:
-                    self._pins[n] = None
-                    continue
-                pin = self._pins[n]
-                if pin is None:  # where the foot is drawn: its height and turn are held, its place follows the goal
-                    foot = self.bodies[self.ground.legs[n][0]]
-                    pin = self._pins[n] = np.concatenate((self.data.xpos[foot], self.data.xquat[foot]))
-                pin[0], pin[2] = goal
-                self.model.eq_data[plant, 3:10] = pin  # body1 is the world: the weld's relative pose is the foot's
+                if goal is not None and held:  # body1 is the world: the weld's relative pose is the foot's
+                    x, y, z, w = self.ground.turns[n]
+                    self.model.eq_data[plant, 3:10] = (*goal, w, x, y, z)
             moved_from = self.data.mocap_pos[self._mocap].copy(), self.data.mocap_quat[self._mocap].copy()
             self.data.mocap_pos[self._mocap] = self._root_places + self.ground.offset
         if self.clear is not None:

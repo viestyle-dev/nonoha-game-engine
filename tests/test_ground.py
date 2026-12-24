@@ -226,3 +226,24 @@ def test_a_foot_the_targets_lift_is_let_go():
     run(s, 1.0, targets(s.body, lift))
     assert plants(s) == {"leftFoot": False, "rightFoot": True}
     assert s.frames()[0][j, 1] - s.body.frames()[0][j, 1] > 0.05
+
+
+def test_a_held_foot_takes_the_turn_and_height_its_targets_give_it_and_the_roots_do_not_climb():
+    toes_down = {"leftFoot": about("x", 6)}  # the left foot onto its toes, the right as at rest
+    s = Solver(body(GROUND), HZ)
+    left = s.body.joint_of["leftFoot"]
+    run(s, 0.5, targets(s.body, {}))
+    run(s, 1.5, targets(s.body, toes_down))
+    assert plants(s) == {"leftFoot": True, "rightFoot": True}
+    roots = s.root()[1]
+    run(s, 1.5, targets(s.body, toes_down))
+    assert abs(s.root()[1] - roots) < 0.002, (roots, s.root()[1])  # standing: the roots' height does not creep
+    turn = quat_mul(s.frames()[1][left], s.body.rest_world[left] * CONJUGATE)  # the foot's turn in the model's frame
+    assert math.degrees(2 * math.acos(min(1.0, abs(float(np.dot(turn, toes_down["leftFoot"])))))) < 2.0
+    points = lifts(s)
+    assert abs(points.min()) < 0.003  # the lowest point (the left toes) on the floor
+    assert s.ground is not None
+    names = {j: n for n, j in s.body.joint_of.items()}
+    right = next(leg[4] for leg in s.ground.legs if names[leg[0]] == "rightFoot")  # the right foot's points
+    rise = float(points[right].min())  # the right foot goes up as far as the left toes went down below its sole
+    assert 0.003 < rise < 0.02, rise
