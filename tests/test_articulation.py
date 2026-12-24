@@ -949,6 +949,43 @@ def test_held_targets_turn_no_faster_than_the_targets_and_the_clearance_speed():
     assert bend_hand_into_trunk({"contacts": True}, sweep=1.0)[0] < CLEARANCE_BAND
 
 
+def swing_hand_behind_trunk(values: dict) -> tuple[np.ndarray, np.ndarray, float]:
+    """The left upper arm hanging, its lower arm bent level (the hand at the spine's height), the upper arm's target
+    twisted about the vertical from -60° (the hand before the spine, held out of it) to -150° (the hand 19 cm behind it)
+    over 0.8 s from 1 s, the lower arm sweeping through the trunk on the way; over 4 s: the hand's places each tick, its
+    target's at the end, and how deep the arm went in the trunk the most."""
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    solver = Solver(Body(table, BodyValues.read(values)), HZ)
+    measured = Body(table, BodyValues.read({"contacts": True}))
+    hand, deepest, aim = [], 0.0, np.zeros(3)
+    for k in range(round(4.0 * HZ)):
+        share = min(max((k / HZ - 1.0) / 0.8, 0.0), 1.0)
+        twist = -60.0 - 90.0 * share * share * (3.0 - 2.0 * share)
+        targets = np.zeros((solver.body.size, 4))
+        targets[:, 3] = 1.0
+        targets[joint["leftUpperArm"]] = quat_mul(np.array([about_y(twist)]), np.array([about_z(-90.0)]))[0]
+        targets[joint["leftLowerArm"]] = about_y(-90.0)
+        solver.advance(1.0 / HZ, targets, np.zeros((solver.body.size, 3)), 4)
+        positions, rotations = solver.frames()
+        hand.append(positions[joint["leftHand"]])
+        aim = solver.body.frames(targets)[0][joint["leftHand"]]
+        if k >= HZ:
+            deepest = max(deepest, measured.deepest_contact(positions, rotations)[0])
+    return np.array(hand), aim, deepest
+
+
+def test_a_hand_whose_target_swings_behind_the_trunk_goes_round_its_shoulders_side():
+    # the target's way goes through the spine; held out of it, the hand stayed before it (z +8 cm, 27 cm from its
+    # target); the shorter way round its back went past the far side, the arm across the chest (x -12 cm), and stayed
+    hand, aim, deepest = swing_hand_behind_trunk({"contacts": True})
+    assert aim[2] < -0.18  # the target 19 cm behind the spine
+    assert np.linalg.norm(hand[-1] - aim) < 0.02
+    start = round(HZ)
+    assert hand[start:, 0].max() > 0.12 and hand[start:, 0].min() > -0.07  # round the left (the shoulder's) side
+    assert deepest < CLEARANCE_BAND
+
+
 def test_frames_of_a_pose_carry_the_joints_below_a_turned_one():
     table = joint_table(arm_doc())
     joint = table.humanoid

@@ -77,10 +77,15 @@ smoothly, to the whole way to ``clearance`` off), by turning its chain by weight
 grows from 0 with its push, ``CLEARANCE_WEIGHT``; ``CLEARANCE_DAMPING``). The turns are carried from tick to tick, change
 at most ``CLEARANCE_SPEED`` radians per second and go back to 0 in ``CLEARANCE_RELAX`` seconds when no longer needed, so
 the held targets have no jump: a target found deep in the trunk, where the way out is not clear, is never solved at
-once. MuJoCo's contacts then push out only what goes deeper than the core of the bodies (``CONTACT_CORE`` of their
-radius): a force or the drive's lag, not every touch of a hand on a thigh. ``clearance`` is metres (default
-``DEFAULT_CLEARANCE``); null: the targets are not held, and the contacts are the whole bodies. An upper arm whose own
-target is in the chest is held back only by the core.
+once. Going back alone, a turn takes its point the way its target came, through the body, where the push holds it: a
+hand whose target swings from before the hips to behind them would stay before them. So a point the turns hold on one
+side of a body while its own target (the pose without the turns) lies clear of that body on another side (more than
+``AROUND_FROM`` turned about it) is also moved round it toward that side, a share ``dt`` / ``CLEARANCE_RELAX`` of the
+arc a tick, and its chain's turns do not go back meanwhile; round the side the top of its chain is on (the other way
+would wrap the limb round the body). MuJoCo's contacts then push out only what goes deeper than the core of the bodies
+(``CONTACT_CORE`` of their radius): a force or the drive's lag, not every touch of a hand on a thigh. ``clearance`` is
+metres (default ``DEFAULT_CLEARANCE``); null: the targets are not held, and the contacts are the whole bodies. An upper
+arm whose own target is in the chest is held back only by the core.
 
 Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
 ``JointForces`` presses dent ``k``: while the force acts, the dent's depth is driven toward ``|force| × per_newton``
@@ -213,6 +218,7 @@ CLEARANCE_RELAX = 0.5  # seconds in which a turn no longer needed goes back to 0
 CLEARANCE_POINTS = 5  # the points along a held body's line whose distances from the other body's line are held
 CLEARANCE_DAMPING = 0.05  # metres: the damping of the least squares turning them (no large turn near a singular arm)
 CLEARANCE_WEIGHT = 0.002  # metres of push at which a point's weight in the least squares is half
+AROUND_FROM = (60.0, 90.0)  # degrees about a body between a held point and its target over which it is moved around
 GROUND_BAND = 0.02  # metres above the lowest ground point within which a point bears (see the module)
 GROUND_SETTLE = 10.0  # seconds in which the root's offset across the floor goes back to 0
 PLANT_ON = 0.5  # the bearing weight (GROUND_BAND) at which a foot is set down and held where it is
@@ -705,6 +711,7 @@ class Clearance:
         self.clearance = float(body.clearance or 0.0)
         self.model = MjModel.from_xml_string(body.mjcf(1.0 / hz))
         self.data = MjData(self.model)
+        self.given = MjData(self.model)  # the frames of the targets as given (without the turns)
         held = body.held_bodies
         pairs = [(a, b) if a in held else (b, a) for a, b in body.contact_pairs if a in held or b in held]
         chains = {joint: body.contact_chains[joint] for joint in held}
@@ -713,6 +720,7 @@ class Clearance:
         self.turned = np.array(sorted({j for chain in chains.values() for j in chain}), dtype=np.int64)
         # MuJoCo's bodies of the moved, other and turned joints, and where q's rows go in its qpos
         self._moved_at, self._other_at = bodies[moved], bodies[other]
+        self._top_at = bodies[[chains[a][-1] for a in moved]]  # the top of each moved body's chain (its pivot)
         self._turned_at = bodies[self.turned]
         self._qpos = qpos.ravel()
         self._q = (np.asarray(body.moving, dtype=np.int64)[:, None] * 4 + XYZW_TO_WXYZ).ravel()
@@ -740,6 +748,7 @@ class Clearance:
         joint is put where ``pose`` has it), the turns carried from the tick before over ``dt`` seconds."""
         constrained = self.body.constrained
         dt = max(float(dt), 0.0)
+        carried = self.offset.copy()
         self.offset *= max(0.0, 1.0 - dt / CLEARANCE_RELAX)  # a turn no longer needed goes back to 0
         out = targets.copy()
         out[self.turned] = turned_by(targets[self.turned], self.offset)
@@ -763,14 +772,23 @@ class Clearance:
             return out
         self.rounds += 1
         direction = away[rows] / distance[rows, None]
+        at, need, turns = point[rows], push[rows], self._turns[rows]
+        if self.offset.any():  # the turns may hold a point on the side of a body its own target is not on
+            which, around, arc, share = self._around(targets, pose, rows, direction, distance[rows], dt)
+            if len(which):
+                # going round, a chain's turns do not also go back (through the body): kept by the share moved round
+                kept = (turns[which] * share[:, None]).max(axis=0)[:, None]
+                self.offset += kept * (carried - self.offset)
+                out[self.turned] = turned_by(targets[self.turned], self.offset)
+                at, direction = np.concatenate([at, at[which]]), np.concatenate([direction, around])
+                need, turns = np.concatenate([need, arc]), np.concatenate([turns, turns[which]])
         # a ball joint turns about its body's axes e: the point moves (R e) × (p - x), along the direction by
         # e · Rᵀ((p - x) × d); as rows: ((p - x) @ [d]×) @ R
-        lever = (point[rows][:, None, :] - xpos[self._turned_at]) @ (direction[:, SKEW_PARTS] * SKEW_SIGNS)
+        lever = (at[:, None, :] - xpos[self._turned_at]) @ (direction[:, SKEW_PARTS] * SKEW_SIGNS)
         part = (lever[:, :, None, :] @ xmat[self._turned_at].reshape(-1, 3, 3))[:, :, 0, :]
-        jac = (part * self._turns[rows][:, :, None]).reshape(len(rows), -1)
+        jac = (part * turns[:, :, None]).reshape(len(at), -1)
         # weighted least squares: a point's weight grows from 0 with its push, so a point coming into the band
         # does not hold the others where they are at once
-        need = push[rows]
         weighted = jac.T * (need / (need + CLEARANCE_WEIGHT))
         turn = np.linalg.solve(weighted @ jac + self._damping, weighted @ need).reshape(-1, 3)
         size = np.sqrt(np.einsum("ni,ni->n", turn, turn))
@@ -779,6 +797,51 @@ class Clearance:
         self.offset += turn
         out[self.turned] = turned_by(out[self.turned], turn)
         return out
+
+    def _around(self, targets: np.ndarray, pose: np.ndarray, rows: np.ndarray, direction: np.ndarray,
+                distance: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Of the held points ``rows`` (``direction``: away from the body they are held from, ``distance`` from its
+        line), those whose place in ``targets`` as given lies clear of that body on another side (``AROUND_FROM``): their
+        indices in ``rows``, the directions about the body toward that side, how far to move them this tick, and how
+        much each is moved round (0..1: from the side ``AROUND_FROM`` begins and the clear of its place)."""
+        q = targets.copy()
+        q[self.body.constrained] = pose[self.body.constrained]
+        given = self.given
+        given.qpos[self._qpos] = q.ravel()[self._q]
+        self._kinematics(self.model, given)
+        xpos, xmat = given.xpos, given.xmat
+        moved, other = self._moved_of[rows], self._other_of[rows]
+        moved_tip = (xmat[self._moved_at].reshape(-1, 3, 3) @ self._moved_tip)[:, :, 0]
+        other_tip = (xmat[self._other_at].reshape(-1, 3, 3) @ self._other_tip)[:, :, 0]
+        from_start = xpos[self._moved_at][moved] + self._along[rows] * moved_tip[moved] - xpos[self._other_at][other]
+        line = other_tip[other]
+        t = np.minimum(np.maximum(np.einsum("ni,ni->n", from_start, line) * self._line_scale[rows], 0.0), 1.0)
+        away = from_start - t[:, None] * line
+        far = np.maximum(np.sqrt(np.einsum("ni,ni->n", away, away)), 1e-12)
+        # clear of the band: 1; at the clearance or nearer: 0 (a target in the body is held where it is)
+        clear = 1.0 - np.minimum(clearance_push(far - self.apart[rows], self.clearance, CLEARANCE_BAND)
+                                 / CLEARANCE_BAND, 1.0)
+        side = away / far[:, None]
+        cos = np.einsum("ni,ni->n", side, direction)
+        near, opposite = np.cos(np.radians(AROUND_FROM))
+        share = np.minimum(np.maximum((near - cos) / (near - opposite), 0.0), 1.0)
+        share = share * share * (3.0 - 2.0 * share) * clear
+        around = side - cos[:, None] * direction  # its part across the held point's direction: about the body
+        size = np.sqrt(np.einsum("ni,ni->n", around, around))
+        angle = np.arccos(np.minimum(np.maximum(cos, -1.0), 1.0))
+        # a limb hangs from the top of its chain: the shorter way round that passes the body's side away from that top
+        # would wrap the limb round the body; it goes the other way, past the top's side
+        top = xpos[self._top_at][moved] - xpos[self._other_at][other]
+        t = np.minimum(np.maximum(np.einsum("ni,ni->n", top, line) * self._line_scale[rows], 0.0), 1.0)
+        top -= t[:, None] * line
+        top /= np.maximum(np.sqrt(np.einsum("ni,ni->n", top, top)), 1e-12)[:, None]
+        wraps = (np.einsum("ni,ni->n", around, top) < 0.0) & (cos < -np.einsum("ni,ni->n", direction, top))
+        around[wraps] *= -1.0
+        angle[wraps] = 2.0 * np.pi - angle[wraps]
+        which = np.flatnonzero((share > 0.0) & (size > 1e-6))
+        step = min(dt / CLEARANCE_RELAX, 1.0)
+        return which, around[which] / size[which, None], share[which] * distance[which] * angle[which] * step, \
+            share[which]
 
 
 Quat = tuple[float, float, float, float]
