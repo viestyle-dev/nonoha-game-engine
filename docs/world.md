@@ -179,7 +179,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `Articulated` | persist | `model`: a number of `models`. Gives `JointTargets` and `JointPose` too |
 | `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
 | `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
-| `JointGrabs` | (none: written at every tick a finger holds) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame), `ray` f32[2, 3] (the way the viewer looks) |
+| `JointGrabs` | (none: written at every tick a finger holds) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` f32[256, 3] (the capsule's end in the joint's frame), `radius` f32[256], `touch` u8[256], `count` |
 | `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
@@ -237,12 +237,15 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   so the joints hung on it (a sleeve's springs) swing with it. Constraints are solved after the ones that turn their
   source (or, for an aim, what is above it); a constraint whose source or destination is not a joint of a skin is not
   read ([`joint_constraints.py`](../nonoha_game_engine/joint_constraints.py)).
-- Grabs: a finger holds a point of a joint's body (`JointGrabs`, written at every tick it holds; taken off, it lets go)
-  and the point is drawn toward the finger in the same steps as the joints, as the property `grab` says: `pull` (a
-  soft constraint, MuJoCo's connect, its time constant 0.05 s), `spring` (a force of 150 N/m and 5 N·s/m, at most
-  80 N, each step) or `push` (that force's part along `ray`, only into the body). A finger more than 0.3 m off draws
-  the point as from 0.3 m. The joints' limits put a joint a pull takes out of its box back on its edge after each
-  step, as they do for a force; a pull against a limit can make the body unstable (it is put back at rest).
+- Grabs: a finger holds a point of a joint's body (`JointGrabs`, written at every tick it holds; taken off, it lets go).
+  The targets of the grabbed joint and of up to 4 joints above it (not a root nor a constrained joint) are turned to
+  bring the point toward the finger: a pass a tick from the grabbed joint up, each joint turning 0.6 of the way, the
+  limited joints put into their boxes after the pass; the turns are kept on the written targets from tick to tick, so
+  a motion plays on under the grab and the passes of the ticks reach the finger. The joints' springs drive the body
+  to those targets with its weight in the same steps as the rest, so a grab is a part of the targets and never drags
+  a joint out of its limits (a pull on the point, MuJoCo's connect, did against the limits and made the body
+  unstable). A finger more than 0.3 m off draws the point as from 0.3 m. Let go, the targets turn back to the written
+  ones as `max_turn` lets; with `Clearance`, a limb let go in front of the body is held out of it on its way back.
 - A force with `at` acts at its point, so it turns the body too. Slot k of `JointForces` with `at` presses dent k: its
   depth goes toward `|force| × per_newton` (at most `most`) while the force acts and back to 0 after it, a spring of
   `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. A model's entry

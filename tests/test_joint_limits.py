@@ -164,6 +164,20 @@ def test_an_elbow_turned_back_is_put_on_its_edge_and_one_turned_forward_is_left_
     assert abs(np.dot(edge, [0.0, 0.0, 0.0, 1.0])) == pytest.approx(1.0, abs=1e-9)  # straight: the rest of the forearm
 
 
+def test_a_clamp_of_some_rows_puts_them_into_their_boxes_as_a_clamp_of_all_does():
+    b = body()
+    assert b.limits is not None
+    limits = b.limits
+    q = np.random.default_rng(3).normal(size=(len(limits), 4))
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    rows = np.array([len(limits) - 1, 0, len(limits) // 2])
+    whole, out, side = limits.clamp(q)
+    some, some_out, some_side = limits.clamp_rows(q[rows], rows)
+    assert out[rows].any()  # some of them were outside
+    assert np.allclose(some, whole[rows])
+    assert np.array_equal(some_out, out[rows]) and np.array_equal(some_side, side[rows])
+
+
 def test_the_right_elbow_bends_the_other_way_round():
     b = body()
     assert b.limits is not None

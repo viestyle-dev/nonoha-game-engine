@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 EDGE = 1e-5  # radians outside a box that are left as they are
+ALL = slice(None)  # all the limited joints (``JointLimits.clamp_rows``)
 
 Range = tuple[float, float]
 Box = tuple[Range, Range, Range]  # degrees about the model's X, Y and Z at rest
@@ -203,22 +204,28 @@ class JointLimits:
     def __len__(self) -> int:
         return len(self.joints)
 
-    def _readings(self, q: np.ndarray) -> np.ndarray:
-        """The readings (twist and swing) of turns ``q`` (k × 4, relative to rest) in the model's frame at rest."""
-        model = np.concatenate([np.einsum("kij,kj->ki", self.frame, q[:, :3]), q[:, 3:4]], axis=1)
-        return readings(model, self.axis)
+    def _readings(self, q: np.ndarray, rows: np.ndarray | slice = ALL) -> np.ndarray:
+        """The readings (twist and swing) of turns ``q`` (of the limited joints ``rows``, relative to rest) in the
+        model's frame at rest."""
+        model = np.concatenate([np.einsum("kij,kj->ki", self.frame[rows], q[:, :3]), q[:, 3:4]], axis=1)
+        return readings(model, self.axis[rows])
 
     def clamp(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """``q`` (k × 4, the limited joints' turns relative to rest, x y z w) put into their boxes; which rows were
         outside (k); and on which side of each axis a row was held (k × 3: -1 low, 1 high, 0 not). A row inside (or
         less than ``EDGE`` outside) is returned as it is."""
-        r = self._readings(q)
-        side = (r > self.high + EDGE).astype(np.int8) - (r < self.low - EDGE).astype(np.int8)
+        return self.clamp_rows(q, ALL)
+
+    def clamp_rows(self, q: np.ndarray, rows: np.ndarray | slice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``clamp`` of the limited joints ``rows`` only (``q``: their turns, in the order of ``rows``)."""
+        low, high, axis, frame = self.low[rows], self.high[rows], self.axis[rows], self.frame[rows]
+        r = self._readings(q, rows)
+        side = (r > high + EDGE).astype(np.int8) - (r < low - EDGE).astype(np.int8)
         outside = np.any(side != 0, axis=1)
         out = np.array(q, dtype=np.float64, copy=True)
         if outside.any():
-            held = turns_of(np.clip(r[outside], self.low[outside], self.high[outside]), self.axis[outside])
-            local = np.einsum("kji,kj->ki", self.frame[outside], held[:, :3])  # back into the joint's frame (R^T)
+            held = turns_of(np.clip(r[outside], low[outside], high[outside]), axis[outside])
+            local = np.einsum("kji,kj->ki", frame[outside], held[:, :3])  # back into the joint's frame (R^T)
             out[outside] = np.concatenate([local, held[:, 3:4]], axis=1)
         return out, outside, side
 

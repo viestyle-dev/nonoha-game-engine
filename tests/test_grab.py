@@ -1,19 +1,19 @@
 """Grabs (``JointGrabs``): a point of a joint's body drawn toward a finger, in the same solver as the joints."""
 
-import math
-
 import numpy as np
-import pytest
-from test_articulation import HEAD, HZ, SPINE, angle, model_doc, tick, world_of  # noqa: F401  # world_of: a fixture
+from test_articulation import HEAD, HZ, SPINE, angle, arm_doc, model_doc, tick, world_of  # noqa: F401  # world_of: a fixture
 
 from nonoha_game_engine.articulation import (
     GRAB_REACH,
+    GRAB_TURNERS,
     ArticulationSystem,
     Body,
     BodyValues,
     Grabs,
     Solver,
+    quat_rotate,
 )
+from nonoha_game_engine.joint_limits import HUMAN
 from nonoha_game_engine.skeleton import joint_table
 
 POINT = np.array([0.0, 0.1, 0.0])  # 10 cm up the head's body (the head's frame)
@@ -27,43 +27,91 @@ def held_point(solver: Solver, joint: int) -> np.ndarray:
     return positions[joint] + POINT + 2.0 * np.cross(q, np.cross(q, POINT) + w * POINT)
 
 
-def grab_run(way: str, seconds: float, finger: np.ndarray | None, ray=(0.0, 0.0, -1.0),
-             solver: Solver | None = None) -> Solver:
-    """``seconds`` of ticks of a solver whose head is held at ``POINT`` by a finger at ``finger`` (None: let go)."""
+def grab_run(seconds: float, finger: np.ndarray | None, solver: Solver | None = None, joint: int = HEAD,
+             point: np.ndarray = POINT) -> Solver:
+    """``seconds`` of ticks of a solver whose ``joint`` is held at ``point`` by a finger at ``finger`` (None: let go)."""
     solver = solver or Solver(Body(joint_table(model_doc()), BodyValues.read({})), HZ)
     n = solver.body.size
-    grabs = None if finger is None else Grabs(np.array([HEAD, -1]), np.array([POINT, POINT]),
-                                              np.array([finger, finger]), np.array([ray, ray], dtype=np.float64))
+    grabs = None if finger is None else Grabs(np.array([joint, -1]), np.array([point, point]),
+                                              np.array([finger, finger]))
     for _ in range(round(seconds * HZ)):
-        solver.advance(1.0 / HZ, np.zeros((n, 4)), np.zeros((n, 3)), 4, grabs=grabs, grab=way)
+        solver.advance(1.0 / HZ, np.zeros((n, 4)), np.zeros((n, 3)), 4, grabs=grabs)
     return solver
 
 
-@pytest.mark.parametrize("way", ["pull", "spring"])
-def test_a_grab_draws_its_point_toward_the_finger_and_the_body_goes_back_when_let_go(way):
-    rest = held_point(grab_run(way, 0.5, None), HEAD)
-    finger = rest + np.array([0.08, 0.0, 0.0])
-    solver = grab_run(way, 1.5, finger)
-    assert np.linalg.norm(held_point(solver, HEAD) - finger) < (0.015 if way == "pull" else 0.04)
+def test_a_grab_draws_its_point_to_the_finger_and_the_body_goes_back_when_let_go():
+    rest = held_point(grab_run(0.5, None), HEAD)
+    finger = rest + np.array([0.08, -0.03, 0.0])  # in the reach of the spine and the head (straight, they are 2 cm short)
+    solver = grab_run(1.5, finger)
+    assert np.linalg.norm(held_point(solver, HEAD) - finger) < 0.005
     assert angle(solver.pose()[SPINE]) > 1.0  # the spine bends to bring the head there: one body
-    grab_run(way, 3.0, None, solver=solver)
+    grab_run(3.0, None, solver=solver)
     assert np.linalg.norm(held_point(solver, HEAD) - rest) < 0.005
     assert solver.resets == 0
 
 
-def test_a_push_draws_only_into_the_body_along_the_ray():
-    rest = held_point(grab_run("push", 0.5, None), HEAD)
-    toward_viewer = grab_run("push", 1.0, rest + np.array([0.0, 0.0, 0.08]))  # the viewer looks down -Z
-    assert np.linalg.norm(held_point(toward_viewer, HEAD) - rest) < 0.005  # a push does not pull
-    into = grab_run("push", 1.0, rest + np.array([0.0, 0.0, -0.08]))
-    assert held_point(into, HEAD)[2] < rest[2] - 0.03
-
-
 def test_a_finger_far_off_draws_as_from_the_reach_and_the_solver_stays_stable():
-    rest = held_point(grab_run("pull", 0.5, None), HEAD)
-    solver = grab_run("pull", 0.2, rest + np.array([5.0, 0.0, 0.0]))
+    rest = held_point(grab_run(0.5, None), HEAD)
+    way = np.array([1.0, 0.0, 0.0])
+    far, near = grab_run(0.5, None), grab_run(0.5, None)
+    grab_run(2.0 / HZ, rest + 5.0 * way, solver=far)  # the targets of a tick drive the body in the next
+    grab_run(2.0 / HZ, rest + GRAB_REACH * way, solver=near)
+    assert np.allclose(far.pose(), near.pose(), atol=1e-9)  # as a finger at the reach
+    assert np.linalg.norm(held_point(far, HEAD) - rest) > 0.005  # and it draws
+    grab_run(1.0, rest + 5.0 * way, solver=far)
+    assert far.resets == 0
+    assert np.all(np.isfinite(far.pose()))
+    assert float((held_point(far, HEAD) - rest) @ way) > 0.05  # the spine and the head lean toward it
+
+
+HAND_POINT = np.array([0.03, 0.0, 0.0])  # 3 cm out along the left hand (the arm of arm_doc lies along +X)
+
+
+def hand_at(solver: Solver, hand: int) -> np.ndarray:
+    positions, rotations = solver.frames()
+    return positions[hand] + quat_rotate(rotations[hand], HAND_POINT)
+
+
+def test_a_grab_turns_the_arm_toward_the_finger_with_the_limits_and_the_body_stays_stable():
+    body = Body(joint_table(arm_doc()), BodyValues.read({"limits": True}))
+    hand = body.joint_of["leftHand"]
+    limits = body.limits_of(dict(HUMAN))
+    solver = Solver(body, HZ)
+    rest = hand_at(grab_run(0.5, None, solver, hand, HAND_POINT), hand)
+    forward = rest + np.array([-0.1, 0.0, 0.15])  # in reach: the elbow bends and the shoulder turns
+    grab_run(1.5, forward, solver, hand, HAND_POINT)
+    assert np.linalg.norm(hand_at(solver, hand) - forward) < 0.02
+    for finger in (rest + np.array([-0.2, 0.0, -0.25]),  # behind the shoulder: the elbow would bend backward
+                   rest + np.array([-0.5, 0.0, 0.0]),  # into the chest
+                   rest + np.array([0.0, 0.3, 0.0])):  # up
+        grab_run(1.0, finger, solver, hand, HAND_POINT)
+        assert float(limits.beyond(solver.pose()[limits.joints]).max()) < 1.0  # degrees
+    grab_run(3.0, None, solver, hand, HAND_POINT)
+    assert np.linalg.norm(hand_at(solver, hand) - rest) < 0.01
     assert solver.resets == 0
-    assert np.linalg.norm(held_point(solver, HEAD) - rest) < GRAB_REACH + 0.01
+
+
+def test_a_grab_turns_only_the_joints_above_it_within_their_limits_and_its_turns_go_when_let_go():
+    body = Body(joint_table(arm_doc()), BodyValues.read({"limits": True}))
+    hand = body.joint_of["leftHand"]
+    limits = body.limits_of(dict(HUMAN))
+    solver = Solver(body, HZ)
+    targets = np.zeros((body.size, 4))
+    targets[:, 3] = 1.0
+    root = solver.root()
+    rest = solver.reach.reached(targets, root, hand, HAND_POINT)
+    for finger in (rest + np.array([-0.1, 0.0, 0.15]), rest + np.array([-0.2, 0.0, -0.25])):  # before, behind
+        out = solver.reach.aim(targets, solver.pose(), root, [(0, hand, HAND_POINT, finger)])
+        turned = np.flatnonzero(np.any(np.abs(out - targets) > 1e-9, axis=1))
+        assert 0 < len(turned) <= GRAB_TURNERS
+        assert not set(turned.tolist()) & set(body.roots.tolist())
+        assert not set(turned.tolist()) & set(body.constrained.tolist())
+        reached = solver.reach.reached(out, root, hand, HAND_POINT)
+        assert np.linalg.norm(reached - finger) < np.linalg.norm(rest - finger)  # one pass: on its way
+        assert float(limits.beyond(out[limits.joints]).max()) < 1e-3  # degrees
+        assert solver.reach.turning
+        solver.reach.aim(targets, solver.pose(), root, [])
+        assert not solver.reach.turning
 
 
 def test_the_node_takes_the_grabs_of_the_entity(world_of):  # noqa: F811  # the fixture of test_articulation
@@ -75,13 +123,6 @@ def test_the_node_takes_the_grabs_of_the_entity(world_of):  # noqa: F811  # the 
     world.add(e, "Articulated", model=0)
     tick(node, world_id, entry, 30)
     row = int(world.indices(e)[0])
-    world.add(e, "JointGrabs", joint=[HEAD, -1], point=[POINT.tolist()] * 2, to=[[0.3, 1.6, 0.0]] * 2,
-              ray=[[0.0, 0.0, -1.0]] * 2)
+    world.add(e, "JointGrabs", joint=[HEAD, -1], point=[POINT.tolist()] * 2, to=[[0.3, 1.6, 0.0]] * 2)
     tick(node, world_id, entry, 30)
     assert angle(world.col("JointPose", "rot")[row, SPINE]) > 3.0
-
-
-def test_the_node_refuses_a_way_of_grabbing_it_does_not_know():
-    with pytest.raises(ValueError, match="grab must be one of pull, spring, push"):
-        ArticulationSystem("articulation").set_properties({"grab": "drag"})
-    assert math.isfinite(GRAB_REACH)

@@ -29,7 +29,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``Articulated`` | persist; requires the two below | ``model``: a number of the resource table's list ``models`` |
 | ``JointTargets`` | persist | ``rot`` f32[MAX_JOINTS, 4]: the target rotation of each joint |
 | ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
-| ``JointGrabs`` | (none: written at every tick a finger holds it) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame; ``ray`` f32[MAX_GRABS, 3]: the way the viewer looks (``push``) |
+| ``JointGrabs`` | (none: written at every tick a finger holds it) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
 | ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``Body.touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched), ``count`` |
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
@@ -183,12 +183,12 @@ from .system_node import SystemNode
 MAX_JOINTS = 256
 MAX_FORCES = 4
 MAX_GRABS = 2
-GRAB_WAYS = ("pull", "spring", "push")  # how a grab draws its point toward the finger (``Solver.advance``)
-GRAB_TIME = 0.05  # seconds: the time constant of a pull (MuJoCo's solref; at least two steps)
 GRAB_REACH = 0.3  # metres a grab's point is drawn toward at most: a finger farther off draws it as from this far
-GRAB_STIFFNESS = 150.0  # newtons per metre of a spring's or a push's grab
-GRAB_DAMPING = 5.0  # newton seconds per metre of a spring's or a push's grab (stable on a head of 0.5 kg: 300 and 10 are not)
-GRAB_FORCE = 80.0  # newtons of a spring's or a push's grab at most
+GRAB_TURNERS = 5  # joints at most a grab turns toward its finger: the grabbed one and those above it, not a root
+GRAB_PASSES = 1  # passes of those turns in a tick: each tick goes on from the turns of the tick before
+GRAB_GIVE = 0.6  # the part of the way to the finger a pass goes: the ticks' passes reach it
+GRAB_EVEN = 0.01  # the damping of a pass's least squares, a share of its matrix's mean diagonal: no turn grows large
+# where the joints can hardly move the point
 DEFAULT_DENT = {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "hz": 4.0, "damping": 0.3}  # m, m/N, m, hz, ratio
 KINDS = ("humanoid", "spring", "other")
 DEFAULT_GAINS = {"humanoid": (4.0, 1.0), "spring": (1.5, 0.3), "other": (3.0, 0.7)}  # hz, damping ratio
@@ -235,8 +235,7 @@ JOINT_FORCES = {"command": True,
                            "at": {"dtype": "u8", "shape": [MAX_FORCES]},
                            "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]}}}
 JOINT_GRABS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_GRABS], "default": [-1] * MAX_GRABS},
-                          "point": {"dtype": "f32", "shape": [MAX_GRABS, 3]}, "to": {"dtype": "f32", "shape": [MAX_GRABS, 3]},
-                          "ray": {"dtype": "f32", "shape": [MAX_GRABS, 3]}}}
+                          "point": {"dtype": "f32", "shape": [MAX_GRABS, 3]}, "to": {"dtype": "f32", "shape": [MAX_GRABS, 3]}}}
 JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
                              "tip": {"dtype": "f32", "shape": [MAX_JOINTS, 3]},
                              "radius": {"dtype": "f32", "shape": [MAX_JOINTS]}, "touch": {"dtype": "u8", "shape": [MAX_JOINTS]},
@@ -528,6 +527,7 @@ class Body:
             gain = next((g for part, g in values.bone_gains if part in bone), None)
             if gain is not None:
                 gains[joint] = gain
+        self.carried = carried  # kg·m²: the inertia each joint carries at rest (what a grab weighs a turn by)
         self.armature = np.array([ARMATURE[KINDS[k]] for k in kind]) * carried  # kg·m², MuJoCo's joint armature
         driven = carried + self.armature  # the inertia the spring moves, for which its frequency and ratio are given
         omega = 2.0 * np.pi * gains[:, 0]
@@ -679,13 +679,10 @@ class Body:
         plants = [f'    <weld name="plant{int(top)}" body1="world" body2="b{int(top)}" '
                   f'solref="{-stiffness:.9g} {-damping:.9g}" active="false"/>'
                   for top in self.ground_tops] if planting else []  # a foot held where it was set down (Ground)
-        grabs = [f'    <connect name="grab{k}" body1="world" body2="b{int(self.roots[0])}" anchor="0 0 0" '
-                 f'solref="{max(GRAB_TIME, 2.0 * timestep):.9g} 1" active="false"/>'
-                 for k in range(MAX_GRABS)]  # a point held by a finger (Solver.advance; its body set as it is held)
         return "\n".join(['<mujoco model="articulation">', '  <compiler inertiafromgeom="false"/>',
                           f'  <option timestep="{timestep:.9g}" integrator="implicitfast" gravity="{numbers(GRAVITY)}">' + '</option>',
                           "  <worldbody>", *lines, "  </worldbody>", *contact,
-                          "  <equality>", *plants, *grabs, "  </equality>", "</mujoco>"])
+                          *(["  <equality>", *plants, "  </equality>"] if plants else []), "</mujoco>"])
 
 
 class Clearance:
@@ -1140,6 +1137,100 @@ class Ground:
         return out
 
 
+class GrabReach:
+    """Turns the targets of the joints above a grabbed joint so the point held reaches toward the finger: a pass is a
+    damped least squares step weighted by the inertia each joint carries (``Body.carried``), so a light part (a hand,
+    a forearm) turns before a heavy one (the chest) and a point near a joint moves the body above it rather than swing
+    the limb about it; the limited joints are put into their boxes after each pass. The
+    joints' springs drive the body to those targets with its weight, in the same steps as the rest: a grab is a part of
+    the targets, not a pull on the body (a pull, MuJoCo's connect, against the limits made the body unstable).
+    The turns are kept from tick to tick on top of the targets written (a motion plays on under the grab), so a few
+    passes a tick reach the finger over the ticks."""
+
+    def __init__(self, body: Body, limits: JointLimits | None):
+        self.body = body
+        self.limits = limits
+        self._rows = {} if limits is None else {j: r for r, j in enumerate(limits.joints.tolist())}
+        self._constrained = set(body.constrained.tolist())
+        self._turned = set(body.moving.tolist()) - self._constrained
+        self._chains: dict[int, tuple[list[int], list[int]]] = {}
+        self._turns: dict[tuple[int, int], np.ndarray] = {}  # (slot, joint) -> its turners' turns on the written targets
+
+    def _chain(self, joint: int) -> tuple[list[int], list[int]]:
+        """The joints from a root down to ``joint``, and the places in it of those a grab of it turns, deepest first."""
+        if joint not in self._chains:
+            path = [joint]
+            while self.body.parents[path[-1]] >= 0:
+                path.append(int(self.body.parents[path[-1]]))
+            path.reverse()
+            turners = [n for n in range(len(path) - 1, 0, -1) if path[n] in self._turned][:GRAB_TURNERS]
+            self._chains[joint] = path, turners
+        return self._chains[joint]
+
+    def _frames(self, path: list[int], targets: np.ndarray, root_at: Vec) -> tuple[list[Vec], list[Quat]]:
+        """The positions and rotations of the joints of ``path`` in ``targets`` (a constrained joint's: its pose), the
+        root ``root_at`` off its rest place."""
+        body, at, turn = self.body, [], []
+        for n, j in enumerate(path):
+            local = _times(_quat(body.rest[j]), _quat(targets[j]))
+            if n == 0:
+                at.append(_plus(_vec(body.offsets[j].tolist()), root_at))
+                turn.append(local)
+            else:
+                at.append(_plus(at[n - 1], _turned(turn[n - 1], _vec(body.offsets[j].tolist()))))
+                turn.append(_times(turn[n - 1], local))
+        return at, turn
+
+    def aim(self, targets: np.ndarray, pose: np.ndarray, root_at: np.ndarray,
+            grabs: list[tuple[int, int, np.ndarray, np.ndarray]]) -> np.ndarray:
+        """``targets`` (size × 4) with the joints above each grab (its slot, its joint, the point in the joint's frame,
+        the finger in the model's frame) turned to bring the point toward the finger; ``pose``: the constrained
+        joints'. A grab not given has let go: its turns are dropped."""
+        out = targets.copy()
+        constrained = self.body.constrained
+        out[constrained] = pose[constrained]
+        root = _vec(root_at.tolist())
+        kept: dict[tuple[int, int], np.ndarray] = {}
+        for slot, joint, point, finger in grabs:
+            path, turners = self._chain(joint)
+            turned = [path[n] for n in turners]
+            written = out[turned]
+            before = self._turns.get((slot, joint))
+            if before is not None:
+                out[turned] = quat_mul(before, written)
+            limited = [path[n] for n in turners if path[n] in self._rows]
+            rows = np.array([self._rows[j] for j in limited], dtype=np.int64)
+            held, goal = _vec(point.tolist()), _vec(finger.tolist())
+            weights = np.maximum(self.body.carried[turned], 1e-6)
+            for _ in range(GRAB_PASSES):
+                at, turn = self._frames(path, out, root)
+                p = _plus(at[-1], _turned(turn[-1], held))
+                arms = np.array([_minus(p, at[n]) for n in turners])  # the point from each joint turned
+                # the point moves by ω × arm for a turn ω (the model's frame) of a joint: J = -[arm]×, J Jᵀ = |arm|² I - arm armᵀ
+                spread = (np.einsum("k,kl,kl->", 1.0 / weights, arms, arms) * np.eye(3)
+                          - np.einsum("k,ki,kj->ij", 1.0 / weights, arms, arms))
+                spread += GRAB_EVEN * np.trace(spread) / 3.0 * np.eye(3)
+                pull = np.linalg.solve(spread, GRAB_GIVE * np.array(_minus(goal, p)))
+                omegas = np.cross(arms, pull) / weights[:, None]  # Jᵀ W⁻¹: each joint's turn, the model's frame
+                local = np.array([_turned(_inverse(turn[n]), _vec(w.tolist())) for n, w in zip(turners, omegas)])
+                out[turned] = quat_mul(out[turned], rotation_of(local))  # the turn in the joint's own frame, after it
+                if limited and self.limits is not None:
+                    out[limited] = self.limits.clamp_rows(out[limited], rows)[0]
+            kept[(slot, joint)] = quat_mul(out[turned], written * CONJUGATE)
+        self._turns = kept
+        return out
+
+    @property
+    def turning(self) -> bool:
+        """A grab's turns are kept (it held in the tick before)."""
+        return bool(self._turns)
+
+    def reached(self, targets: np.ndarray, root_at: np.ndarray, joint: int, point: np.ndarray) -> np.ndarray:
+        """Where ``point`` (in ``joint``'s frame) is in the model's frame with the joints at ``targets``."""
+        at, turn = self._frames(self._chain(joint)[0], targets, _vec(root_at.tolist()))
+        return np.array(_plus(at[-1], _turned(turn[-1], _vec(point.tolist()))))
+
+
 class MujocoLeg(NamedTuple):
     """A leg of ``Ground.legs`` as ``Solver`` turns it in MuJoCo's arrays."""
     root: int  # the row of the leg's root in the mocap bodies
@@ -1158,11 +1249,10 @@ class MujocoLeg(NamedTuple):
 
 class Grabs(NamedTuple):
     """An entity's grabs (``JointGrabs``), slot by slot: the joint (-1: none), the point held (metres in the joint's
-    frame), where the finger holding it is (the model's frame) and the way the viewer looks."""
+    frame) and where the finger holding it is (the model's frame)."""
     joints: np.ndarray
     points: np.ndarray
     to: np.ndarray
-    rays: np.ndarray
 
 
 class Solver:
@@ -1177,15 +1267,12 @@ class Solver:
             mj_forward,  # pyright: ignore[reportAttributeAccessIssue]
             mj_kinematics,  # pyright: ignore[reportAttributeAccessIssue]
             mj_name2id,  # pyright: ignore[reportAttributeAccessIssue]
-            mj_objectVelocity,  # pyright: ignore[reportAttributeAccessIssue]
             mj_step,  # pyright: ignore[reportAttributeAccessIssue]
             mjtObj,  # pyright: ignore[reportAttributeAccessIssue]
         )
 
         self._mj_step = mj_step
         self._mj_kinematics = mj_kinematics
-        self._mj_object_velocity = mj_objectVelocity
-        self._body_type = mjtObj.mjOBJ_BODY
         self.body = body
         self.model = MjModel.from_xml_string(body.mjcf(1.0 / hz))
         self.h = float(self.model.opt.timestep)  # the step as the model has it (its MJCF writes 9 digits)
@@ -1215,25 +1302,21 @@ class Solver:
         self._plants = [] if self.ground is None else \
             [mj_name2id(self.model, mjtObj.mjOBJ_EQUALITY, f"plant{leg[0]}") for leg in self.ground.legs]
         self._legs = [] if self.ground is None else [self._leg(leg, joints) for leg in self.ground.legs]
-        self._grabs = [mj_name2id(self.model, mjtObj.mjOBJ_EQUALITY, f"grab{k}") for k in range(MAX_GRABS)]
-        self._velocity = np.zeros(6)  # a body's angular and linear velocity (mj_objectVelocity writes it)
+        self.reach = GrabReach(body, self.limits)
         self._root_places = body.offsets[body.roots]  # the roots' rest places (the mocap bodies' with no offset)
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
         self._pose = self._solved()
 
     def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int,
-                torques: np.ndarray | None = None, max_turn: float = 0.0, grabs: Grabs | None = None,
-                grab: str = "pull") -> int:
+                torques: np.ndarray | None = None, max_turn: float = 0.0, grabs: Grabs | None = None) -> int:
         """Solve ``dt`` seconds toward ``targets`` (size × 4), pushed by ``forces`` and turned by
-        ``torques`` (size × 3, about each body's center), the points of ``grabs`` drawn toward their fingers. Returns
+        ``torques`` (size × 3, about each body's center), the points of ``grabs`` brought toward their fingers. Returns
         the steps taken. The joints are driven toward
         ``targets`` turned to at most ``max_turn`` radians per second (0: at once). A constrained joint's body is driven
         toward its last constrained rotation instead. With ``Clearance``, the targets are first held out of the bodies
-        they are paired with. ``grab`` is how a grab draws its point (``GRAB_WAYS``): ``pull``, a soft constraint
-        (MuJoCo's connect, its time constant ``GRAB_TIME``) toward the finger, solved with the springs; ``spring``, a
-        force of ``GRAB_STIFFNESS`` and ``GRAB_DAMPING`` toward it, each step, at most ``GRAB_FORCE``; ``push``, that
-        force's part along the ray, only into the body. The finger is taken at most ``GRAB_REACH`` from the point."""
+        they are paired with. A grab turns the targets of the joints above it toward its finger (``GrabReach``)
+        before that. The finger is taken at most ``GRAB_REACH`` from the point."""
         targets = unit_rotations(targets)
         moved_from: tuple[np.ndarray, np.ndarray] | None = None  # the roots' places and turns before this tick's
         if self.ground is not None:
@@ -1247,6 +1330,9 @@ class Solver:
                     self.model.eq_data[plant, 3:10] = (*goal, w, x, y, z)
             moved_from = self.data.mocap_pos[self._mocap].copy(), self.data.mocap_quat[self._mocap].copy()
             self.data.mocap_pos[self._mocap] = self._root_places + self.ground.offset
+        held = self._held(grabs)
+        if held or self.reach.turning:
+            targets = self.reach.aim(targets, self._pose, self.root(), held)
         if self.clear is not None:
             targets = self.clear.hold(targets, self._pose, dt)
         if max_turn > 0.0:
@@ -1262,11 +1348,6 @@ class Solver:
         if torques is not None or self._torqued:  # the torques of the tick before are taken off
             self.data.xfrc_applied[self.bodies, 3:] = 0.0 if torques is None else torques
             self._torqued = torques is not None
-        held = self._held(grabs)
-        self._pull(held if grab == "pull" else [])
-        pressed = held if grab != "pull" else []
-        applied = self.data.xfrc_applied[self.bodies].copy() if pressed else None
-        self._torqued = self._torqued or bool(pressed)
         # the tick's time in equal steps of at most h: in steps of h with the rest carried on, a world that ticks
         # slower than hz solved one step in one tick and two in the next, and the solved body, given the tick's time,
         # moved by one step's time or two
@@ -1280,8 +1361,6 @@ class Solver:
             self._keep_held_feet(*moved_from)
         until = self.data.time + (steps - 0.5) * step
         for _ in range(steps):
-            if applied is not None:
-                self._press(pressed, applied, grab == "push")
             self._mj_step(self.model, self.data)
             if self.limits is not None:
                 self._hold_limits(self.limits)
@@ -1291,12 +1370,16 @@ class Solver:
             self._pose = self._solved()
         return steps
 
-    def _held(self, grabs: Grabs | None) -> list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]]:
-        """The grabs of joints of the body: (slot, MuJoCo's body, point in its frame, finger, ray)."""
+    def _held(self, grabs: Grabs | None) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
+        """The grabs of joints of the body: (slot, joint, point in its frame, finger within reach)."""
+        held: list[tuple[int, int, np.ndarray, np.ndarray]] = []
         if grabs is None:
-            return []
-        return [(slot, int(self.bodies[joint]), grabs.points[slot], grabs.to[slot], grabs.rays[slot])
-                for slot, joint in enumerate(grabs.joints[:MAX_GRABS].tolist()) if 0 <= joint < self.body.size]
+            return held
+        for slot, joint in enumerate(grabs.joints[:MAX_GRABS].tolist()):
+            if 0 <= joint < self.body.size:
+                point = grabs.points[slot]
+                held.append((slot, joint, point, self._finger(int(self.bodies[joint]), point, grabs.to[slot])))
+        return held
 
     def _point(self, body: int, point: np.ndarray) -> np.ndarray:
         """Where ``point`` (in MuJoCo's ``body``'s frame) is in the model's frame."""
@@ -1308,36 +1391,6 @@ class Solver:
         way = to - at
         far = float(np.linalg.norm(way))
         return to if far <= GRAB_REACH else at + way * (GRAB_REACH / far)
-
-    def _pull(self, held: list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]]) -> None:
-        """Hold each grab's point to its finger with its connect (``grab``: pull); let the others go."""
-        on = {slot for slot, *_ in held}
-        for slot, equality in enumerate(self._grabs):
-            self.data.eq_active[equality] = slot in on
-        for slot, body, point, to, _ in held:
-            equality = self._grabs[slot]
-            self.model.eq_obj2id[equality] = body
-            self.model.eq_data[equality, 0:3] = self._finger(body, point, to)
-            self.model.eq_data[equality, 3:6] = point
-
-    def _press(self, held: list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]], applied: np.ndarray,
-               along_ray: bool) -> None:
-        """Set the step's forces: ``applied`` (the tick's, MuJoCo's bodies in ``self.bodies`` order) and each grab's
-        spring toward its finger (``along_ray``: its part along the ray, only into the body)."""
-        self.data.xfrc_applied[self.bodies] = applied
-        for _, body, point, to, ray in held:
-            at = self._point(body, point)
-            self._mj_object_velocity(self.model, self.data, self._body_type, body, self._velocity, 0)
-            speed = self._velocity[3:] + np.cross(self._velocity[:3], at - self.data.xpos[body])
-            force = GRAB_STIFFNESS * (self._finger(body, point, to) - at) - GRAB_DAMPING * speed
-            if along_ray:
-                way = ray / max(float(np.linalg.norm(ray)), 1e-9)
-                force = max(float(force @ way), 0.0) * way
-            size = float(np.linalg.norm(force))
-            if size > GRAB_FORCE:
-                force = force * (GRAB_FORCE / size)
-            self.data.xfrc_applied[body, :3] += force
-            self.data.xfrc_applied[body, 3:] += np.cross(at - self.data.xipos[body], force)
 
     def _leg(self, leg: tuple[int, int, int, Vec, list[int]], joints: list[int]) -> MujocoLeg:
         """A leg of ``Ground.legs`` (``joints``: MuJoCo's joint of each of ``Body.moving``)."""
@@ -1470,9 +1523,6 @@ class ArticulationSystem(SystemNode):
                                     "scaled down to it (0: as given)", "data_type": "f64", "default_value": 0.5},
         "fade": {"description": "Seconds the joint targets fade from the clip played before when an Animator changes "
                                 "its clip or t0 (0: at once)", "data_type": "f64", "default_value": 0.0},
-        "grab": {"description": "How a grab (JointGrabs) draws its point toward the finger: pull (a soft constraint "
-                                "solved with the joints), spring (a force) or push (a force along the ray, only into "
-                                "the body)", "data_type": "str", "default_value": "pull"},
     }
 
     def __init__(self, name: str):
@@ -1482,7 +1532,6 @@ class ArticulationSystem(SystemNode):
         self.max_turn = 4.0
         self.max_bend = 0.5
         self.fade = 0.0
-        self.grab = "pull"
         self._solvers: dict[tuple[int, int, int], tuple[int, Solver]] = {}  # (world, epoch, id) -> (model, solver)
         self._playing: dict[tuple[int, int, int], Playing] = {}  # (world, epoch, id) -> the clip its Animator plays
         self._bodies: dict[tuple[int, int], Body | None] = {}  # (world, model) -> its body; None: it cannot be read
@@ -1494,16 +1543,12 @@ class ArticulationSystem(SystemNode):
         max_turn = float(properties.get("max_turn", self.max_turn))  # type: ignore[arg-type]  # data_type f64
         max_bend = float(properties.get("max_bend", self.max_bend))  # type: ignore[arg-type]  # data_type f64
         fade = float(properties.get("fade", self.fade))  # type: ignore[arg-type]  # data_type f64
-        grab = str(properties.get("grab", self.grab))
         if not (hz > 0 and max_steps >= 1 and max_turn >= 0 and max_bend >= 0 and fade >= 0):
             raise ValueError("hz must be above 0, max_steps 1 or more, max_turn, max_bend and fade 0 or more")
-        if grab not in GRAB_WAYS:
-            raise ValueError(f"grab must be one of {', '.join(GRAB_WAYS)}")
         self.properties.update(properties)
         if hz != self.hz:
             self._solvers.clear()  # their step length changes
         self.hz, self.max_steps, self.max_turn, self.max_bend, self.fade = hz, max_steps, max_turn, max_bend, fade
-        self.grab = grab
         if self.parent_graph is not None:
             self.parent_graph.notify_properties_changed(self)
 
@@ -1590,9 +1635,8 @@ class ArticulationSystem(SystemNode):
             resets = solver.resets
             grabs = Grabs(world.col("JointGrabs", "joint")[row].astype(np.int64),
                           world.col("JointGrabs", "point")[row].astype(np.float64),
-                          world.col("JointGrabs", "to")[row].astype(np.float64),
-                          world.col("JointGrabs", "ray")[row].astype(np.float64)) if grabbed[row] else None
-            steps = solver.advance(ctx.dt, goal, forces, self.max_steps, torques, self.max_turn, grabs, self.grab)
+                          world.col("JointGrabs", "to")[row].astype(np.float64)) if grabbed[row] else None
+            steps = solver.advance(ctx.dt, goal, forces, self.max_steps, torques, self.max_turn, grabs)
             if solver.resets != resets and solver.resets & (solver.resets - 1) == 0:  # 1, 2, 4, 8, ...
                 self._warn_once(f"resets {key} {solver.resets}", "the body of entity %d went unstable and was put "
                                 "back at rest (%d times)", entity, solver.resets)
