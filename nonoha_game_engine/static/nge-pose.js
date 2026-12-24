@@ -1,0 +1,211 @@
+// The poses of the PoseBundle node (pose_bundle.py) on a page: read a bundle, keep the last ones by engine time, take
+// the pose at a time between two of them, and write it on the bones of the same model. It imports nothing: a page
+// gives it the bones of the model it loaded with its own three.js (GLTFLoader).
+//
+// The bundle (little endian): a head of 16 bytes (tick u32, format u16, rows u16, time f64: seconds since the world's
+// first tick, the time of the signals), then each row: entity id u32, model u16, joints u16, and per joint its
+// rotation relative to the rest rotation as i16 x, y, z, w in steps of 1/32767; then the row's surface: expressions u8,
+// dents u8, wetness u16 (1/65535), each expression's weight u8 (1/255), each dent (joint u16, point i16 x y z in mm of
+// the joint's frame, radius u16 mm, depth i16 in 0.1 mm), and zeros to a multiple of 8 bytes.
+
+export const POSE_FORMAT = 2;
+export const POSE_HEAD_BYTES = 16;
+export const POSE_ROW_BYTES = 8;
+export const POSE_SURFACE_BYTES = 4;
+export const POSE_DENT_BYTES = 12;
+export const POSE_ROT_STEP = 1 / 32767;
+
+/** One bundle: { tick, time, rows: Map(id -> { model, count, rot: Float32Array(count * 4), expressions:
+ * Float32Array, wet, dents: [{ joint, point: [x, y, z], radius, depth }] }) } (metres). Throws on another format or a
+ * length that does not match the rows. */
+export function readPoseBundle(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.byteLength < POSE_HEAD_BYTES) throw new Error(`a pose bundle is ${POSE_HEAD_BYTES} bytes or more`);
+  const format = view.getUint16(4, true);
+  if (format !== POSE_FORMAT) throw new Error(`pose bundle format ${format} (this page reads ${POSE_FORMAT})`);
+  const tick = view.getUint32(0, true);
+  const count = view.getUint16(6, true);
+  const time = view.getFloat64(8, true);
+  const rows = new Map();
+  let at = POSE_HEAD_BYTES;
+  for (let r = 0; r < count; r++) {
+    if (at + POSE_ROW_BYTES > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
+    const id = view.getUint32(at, true);
+    const model = view.getUint16(at + 4, true);
+    const joints = view.getUint16(at + 6, true);
+    at += POSE_ROW_BYTES;
+    if (at + joints * 8 > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
+    const rot = new Float32Array(joints * 4);
+    for (let i = 0; i < joints * 4; i++) rot[i] = view.getInt16(at + i * 2, true) * POSE_ROT_STEP;
+    at += joints * 8;
+    if (at + POSE_SURFACE_BYTES > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
+    const nExpressions = view.getUint8(at);
+    const nDents = view.getUint8(at + 1);
+    const wet = view.getUint16(at + 2, true) / 65535;
+    const size = POSE_SURFACE_BYTES + nExpressions + nDents * POSE_DENT_BYTES;
+    const padded = size + ((8 - (size % 8)) % 8);
+    if (at + padded > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
+    const expressions = new Float32Array(nExpressions);
+    for (let i = 0; i < nExpressions; i++) expressions[i] = view.getUint8(at + POSE_SURFACE_BYTES + i) / 255;
+    const dents = [];
+    for (let i = 0, d = at + POSE_SURFACE_BYTES + nExpressions; i < nDents; i++, d += POSE_DENT_BYTES) {
+      dents.push({
+        joint: view.getUint16(d, true),
+        point: [view.getInt16(d + 2, true) / 1000, view.getInt16(d + 4, true) / 1000, view.getInt16(d + 6, true) / 1000],
+        radius: view.getUint16(d + 8, true) / 1000,
+        depth: view.getInt16(d + 10, true) / 10000,
+      });
+    }
+    at += padded;
+    rows.set(id, { model, count: joints, rot, expressions, wet, dents });
+  }
+  if (at !== bytes.byteLength) throw new Error('the pose bundle has bytes after its rows');
+  return { tick, time, rows };
+}
+
+/** Whether the model of a glTF JSON faces -Z (VRM 0.x; skeleton.faces_back). The engine's joint table turns such a
+ * model half round about Y, to the model's frame that faces +Z: a page turns its scene the same way
+ * (scene.rotation.y = Math.PI) before it draws the poses. */
+export function facesBack(json) {
+  const extensions = json?.extensions ?? {};
+  return 'VRM' in extensions && !('VRMC_vrm' in extensions);
+}
+
+/** The node numbers of a glTF's joints in the order of the engine's joint table (skeleton.joint_table): every joint of
+ * every skin, parents before children (by the number of joints above), then by node number. */
+export function jointOrder(gltf) {
+  const nodes = gltf.nodes ?? [];
+  const joints = [...new Set((gltf.skins ?? []).flatMap((skin) => skin.joints))].sort((a, b) => a - b);
+  const isJoint = new Set(joints);
+  const parentOf = new Map();
+  nodes.forEach((node, index) => (node.children ?? []).forEach((child) => parentOf.set(child, index)));
+  const jointAbove = (node) => {
+    let up = parentOf.get(node) ?? -1;
+    while (up !== -1 && !isJoint.has(up)) up = parentOf.get(up) ?? -1;
+    return up;
+  };
+  const depth = new Map();
+  const depthOf = (node) => {
+    if (!depth.has(node)) {
+      const up = jointAbove(node);
+      depth.set(node, up === -1 ? 0 : depthOf(up) + 1);
+    }
+    return depth.get(node);
+  };
+  return joints.map((node) => [depthOf(node), node]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([, node]) => node);
+}
+
+/** out[o..o+4) = the normalized lerp from a[i..] to b[i..] by t, along the shorter way. */
+function nlerpInto(out, o, a, b, i, t) {
+  const s = a[i] * b[i] + a[i + 1] * b[i + 1] + a[i + 2] * b[i + 2] + a[i + 3] * b[i + 3] < 0 ? -1 : 1;
+  let x = a[i] + (s * b[i] - a[i]) * t;
+  let y = a[i + 1] + (s * b[i + 1] - a[i + 1]) * t;
+  let z = a[i + 2] + (s * b[i + 2] - a[i + 2]) * t;
+  let w = a[i + 3] + (s * b[i + 3] - a[i + 3]) * t;
+  const n = Math.hypot(x, y, z, w) || 1;
+  out[o] = x / n; out[o + 1] = y / n; out[o + 2] = z / n; out[o + 3] = w / n;
+}
+
+/** The last bundles by engine time, and the pose of an entity at a time between two of them. */
+export class PoseTrack {
+  constructor({ keep = 16 } = {}) {
+    this.keep = keep;
+    this.bundles = [];
+  }
+
+  /** Keep a bundle (from readPoseBundle). A time before the last one's is a new run of the world: the rest goes. */
+  push(bundle) {
+    const last = this.bundles[this.bundles.length - 1];
+    if (last && bundle.time < last.time) this.bundles = [];
+    this.bundles.push(bundle);
+    if (this.bundles.length > this.keep) this.bundles.splice(0, this.bundles.length - this.keep);
+    return this;
+  }
+
+  /** Write the pose of entity `id` at engine time `time` into `out` (Float32Array, 4 per joint): between the two
+   * bundles around it, the first before them, the last after them. Returns its joints (0: no bundle has the id). */
+  sample(id, time, out) {
+    let before = null;
+    let after = null;
+    for (const bundle of this.bundles) {
+      const row = bundle.rows.get(id);
+      if (!row) continue;
+      if (bundle.time <= time) before = { time: bundle.time, row };
+      else { after = { time: bundle.time, row }; break; }
+    }
+    const a = before ?? after;
+    if (!a) return 0;
+    const b = after && before && after.row.count === before.row.count ? after : a;
+    const t = b === a ? 0 : (time - a.time) / (b.time - a.time);
+    const count = Math.min(a.row.count, out.length >> 2);
+    for (let j = 0; j < count; j++) nlerpInto(out, j * 4, a.row.rot, b.row.rot, j * 4, t);
+    return count;
+  }
+
+  /** The surface of entity `id` at engine time `time`, between the two bundles around it as sample() takes them:
+   * { expressions: Float32Array, wet, dents } (a dent of the earlier bundle, its depth toward the later one's on the
+   * same joint), or null when no bundle has the id. */
+  surface(id, time) {
+    let before = null;
+    let after = null;
+    for (const bundle of this.bundles) {
+      const row = bundle.rows.get(id);
+      if (!row) continue;
+      if (bundle.time <= time) before = { time: bundle.time, row };
+      else { after = { time: bundle.time, row }; break; }
+    }
+    const a = before ?? after;
+    if (!a) return null;
+    const b = after && before ? after : a;
+    const t = b === a ? 0 : (time - a.time) / (b.time - a.time);
+    const mix = (x, y) => x + (y - x) * t;
+    const expressions = Float32Array.from(a.row.expressions, (w, i) => mix(w, b.row.expressions[i] ?? w));
+    const dents = a.row.dents.map((dent) => {
+      const next = b.row.dents.find((d) => d.joint === dent.joint);
+      return { ...dent, depth: next ? mix(dent.depth, next.depth) : dent.depth };
+    });
+    return { expressions, wet: mix(a.row.wet, b.row.wet), dents };
+  }
+}
+
+/** The bones of a model in the joint table's order, and their rest rotations: a pose (relative to rest) is written as
+ * bone.quaternion = rest × pose. A bone is anything with quaternion { x, y, z, w, set(x, y, z, w) }. */
+export class PoseRig {
+  constructor(bones) {
+    this.bones = bones;
+    this.rest = new Float64Array(bones.length * 4);
+    bones.forEach((bone, i) => {
+      const q = bone.quaternion;
+      this.rest.set([q.x, q.y, q.z, q.w], i * 4);
+    });
+  }
+
+  /** The rig of a model GLTFLoader loaded: its joints' nodes in the joint table's order. */
+  static async fromGltf(gltf) {
+    const order = jointOrder(gltf.parser.json);
+    return new PoseRig(await Promise.all(order.map((index) => gltf.parser.getDependency('node', index))));
+  }
+
+  /** Write `count` joints of `rot` (4 per joint, relative to rest); a joint the rig does not have is passed over. */
+  apply(rot, count = rot.length >> 2) {
+    const n = Math.min(count, this.bones.length);
+    const r = this.rest;
+    for (let j = 0; j < n; j++) {
+      const i = j * 4;
+      const [rx, ry, rz, rw] = [r[i], r[i + 1], r[i + 2], r[i + 3]];
+      const [qx, qy, qz, qw] = [rot[i], rot[i + 1], rot[i + 2], rot[i + 3]];
+      this.bones[j].quaternion.set(
+        rw * qx + rx * qw + ry * qz - rz * qy,
+        rw * qy - rx * qz + ry * qw + rz * qx,
+        rw * qz + rx * qy - ry * qx + rz * qw,
+        rw * qw - rx * qx - ry * qy - rz * qz,
+      );
+    }
+    return n;
+  }
+
+  /** Put every bone back to its rest rotation. */
+  reset() {
+    this.bones.forEach((bone, j) => bone.quaternion.set(...this.rest.subarray(j * 4, j * 4 + 4)));
+  }
+}

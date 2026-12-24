@@ -42,6 +42,7 @@ import numpy as np
 from . import anim, datafiles, scene, schema
 from .ecs import World, id_index
 from .history import SHARED
+from .skeleton import MODEL_SUFFIXES, model_table
 from .sound import sound_table
 from .systems import Context
 
@@ -697,11 +698,22 @@ def _forget_files(ctx: Context):
     anim_table(ctx).forget(ctx)
 
 
+def _present(ctx: Context, path: str) -> bool:
+    """Whether ``path`` is a model file in the data folder (a path that is not one is not present)."""
+    if ctx.data_dir is None:
+        return False
+    try:
+        return datafiles.resolve(ctx.data_dir, path, MODEL_SUFFIXES).is_file()
+    except ValueError:
+        return False
+
+
 def load_resources(ctx: Context) -> str | None:
     """Read the resource table ``ctx.resources_path`` of the data folder into ``ctx.resources`` (+1 to
     ``ctx.resources_rev``) and list the prefab and clip files again (``NamedFiles.list_files``). The table is ``{"format": 1, "kinds": [...], ...}``; its keys are
     passed on to the catalog as they are, but ``sounds`` (a name or ``{"name", "hz" or "file"}`` per clip) goes out as the
-    names and, beside them, ``sound_defs`` (``sound.sound_table``). Without a data folder the table is the empty one, quietly; a file that is
+    names and, beside them, ``sound_defs`` (``sound.sound_table``), and ``models`` (``{"name", "file", ...}`` per model)
+    as the names and ``model_defs`` (``skeleton.model_table``). Without a data folder the table is the empty one, quietly; a file that is
     missing or not a table gives the empty one too, and the text of what is wrong is returned (None when it was read)."""
     problem = None
     table = {"kinds": ["none"]}
@@ -718,6 +730,11 @@ def load_resources(ctx: Context) -> str | None:
             if "sounds" in doc:  # names by clip number, and what each sounds like (one place: sound.sound_table)
                 try:
                     read["sounds"], read["sound_defs"] = sound_table(doc["sounds"])
+                except ValueError as e:
+                    raise Refused(f"resources: {e} ({ctx.resources_path!r})") from None
+            if "models" in doc:  # names by model number, and each model's file and values (skeleton.model_table)
+                try:
+                    read["models"], read["model_defs"] = model_table(doc["models"], lambda path: _present(ctx, path))
                 except ValueError as e:
                     raise Refused(f"resources: {e} ({ctx.resources_path!r})") from None
             table = read

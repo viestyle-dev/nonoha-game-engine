@@ -1,0 +1,144 @@
+{
+ "gltf": {
+  "asset": {
+   "version": "2.0"
+  },
+  "nodes": [
+   {
+    "name": "Armature",
+    "children": [
+     1
+    ]
+   },
+   {
+    "name": "Hips",
+    "translation": [
+     0,
+     1,
+     0
+    ],
+    "children": [
+     2
+    ]
+   },
+   {
+    "name": "Spine",
+    "translation": [
+     0,
+     0.2,
+     0
+    ],
+    "children": [
+     3
+    ]
+   },
+   {
+    "name": "Head",
+    "translation": [
+     0,
+     0.3,
+     0
+    ],
+    "children": [
+     4,
+     5
+    ]
+   },
+   {
+    "name": "Hair",
+    "translation": [
+     0,
+     0.1,
+     -0.05
+    ],
+    "children": [
+     6
+    ]
+   },
+   {
+    "name": "Extra",
+    "translation": [
+     0,
+     0.05,
+     0
+    ],
+    "children": [
+     7
+    ]
+   },
+   {
+    "name": "HairTip",
+    "translation": [
+     0,
+     -0.1,
+     0
+    ]
+   },
+   {
+    "name": "Ribbon",
+    "translation": [
+     0.02,
+     0,
+     0
+    ],
+    "rotation": [
+     0,
+     0,
+     0.24740395925452294,
+     0.9689124217106447
+    ]
+   }
+  ],
+  "skins": [
+   {
+    "joints": [
+     7,
+     6,
+     4,
+     3,
+     2,
+     1
+    ]
+   }
+  ],
+  "extensions": {
+   "VRMC_vrm": {
+    "humanoid": {
+     "humanBones": {
+      "hips": {
+       "node": 1
+      },
+      "spine": {
+       "node": 2
+      },
+      "head": {
+       "node": 3
+      }
+     }
+    }
+   },
+   "VRMC_springBone": {
+    "springs": [
+     {
+      "joints": [
+       {
+        "node": 4
+       },
+       {
+        "node": 6
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "order": [
+  1,
+  2,
+  3,
+  4,
+  7,
+  6
+ ]
+}

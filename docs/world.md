@@ -45,6 +45,11 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `TimedSystem` | update | Turns `Start` into `Timed`, and `Lifetime` when it has a duration |
 | `LifetimeSystem` | update | Destroys entities whose time is over or whose parent is gone |
 | `AnimationSystem` | update | Plays clips on entities with `Animator` |
+| `Articulation` | update | Solves the joints of entities with `Articulated` as one body ([below](#articulation)) |
+| `PoseBundle` | publish | Sends the `JointPose` of the `Articulated` entities as one bundle ([delivery.md](delivery.md#pose)) |
+| `Viewers` | update | Keeps an entity per viewer of the pages (the input `viewer`) ([below](#viewers-and-touches)) |
+| `RayHit` | update | Touches the `Articulated` entities with the pressing viewers' lines ([below](#viewers-and-touches)) |
+| `Gaze` | update | Turns the neck, head and eyes of the `Articulated` entities with `Gaze` toward a viewer ([below](#gaze)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -127,6 +132,126 @@ Put your own nodes between a `Query` and a `Write` to compute on the world witho
 - `input_types` accepts data in another number type of the same kind, for example `f64[3]` into an `f32[3]` column.
 
 Connect `Query.step` to `Write.step` so that the write comes after the data in the same tick.
+
+## Articulation
+
+`Articulation` solves the joints of a skinned model (glTF, glb, VRM) as one physical body with MuJoCo: each joint is a
+ball joint with a spring toward its target rotation and a damper, and forces push on the joints' bodies. Targets,
+forces and the swing of a model's secondary motion (hair, cloth) are integrated in the same step, so a push on one
+body moves the bodies hung on it. It needs the extra `physics` (`pip install nonoha-game-engine[physics]`, which
+installs `mujoco-core`); without it the node warns once and does nothing. A nonoha Hub workspace lists `mujoco-core`
+in its own dependencies, as Hub does not keep a plugin's extras.
+
+The model is an entry of the resource table's list `models`:
+
+```json
+{"format": 1, "kinds": ["none"],
+ "models": [{"name": "body", "file": "models/body.vrm", "springs": ["Skirt"],
+             "gains": {"humanoid": [4, 1], "spring": [1.5, 0.3], "other": [3, 0.7]},
+             "radii": {"humanoid": 0.035, "spring": 0.008, "other": 0.01},
+             "gravity": {"spring": 0.2}}]}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `file` | The model, a path in the data folder (`.glb`, `.gltf`, `.vrm`), or a list of paths: the first one that is in the data folder when the table is read, else the last (`["models/own.vrm", "models/body.vrm"]`: a file a user puts, then the one shipped) |
+| `springs` | Parts of joint names that swing as springs, beside the joints the VRM lists for its secondary motion |
+| `gains` | By kind (`humanoid`: a VRM humanoid bone, `spring`, `other`): the natural frequency (Hz) and damping ratio of a joint's spring, for the inertia of the bodies it carries |
+| `radii` | By kind: the radius (metres) of the capsule from a joint to its children (density 1000 kg/m³) |
+| `gravity` | By kind: the part of gravity (0 to 1) the bodies feel. Not written: 0, and a joint holds its target |
+
+The kinds not written take the values above (`radii`, `gains`) and no gravity. The catalog carries `models` (the
+names) and `model_defs` (the rest of each entry, with the one `file` taken), so a page loads the same file. The table is
+read at the start and again on the request `reload`.
+
+The model's frame faces +Z and its left is +X (VRM 1.0, glTF). A VRM 0.x model faces -Z: its root joints are turned half
+round about Y when its joints are read, so clips (the VRM animation form), forces, capsules and gazes are in one frame
+for every model. A page turns the scene of such a model the same way (`facesBack` of `nge-pose.js`).
+
+| Type | Marks | Fields |
+| --- | --- | --- |
+| `Articulated` | persist | `model`: a number of `models`. Gives `JointTargets` and `JointPose` too |
+| `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
+| `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
+| `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `count`: the joints of the model |
+| `JointCapsules` | (none: written every tick) | the bodies after the tick in the model's frame: `a`, `b` f32[256, 3], `radius` f32[256], `touch` u8[256], `count` |
+| `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
+
+- A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
+  read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
+  before children, then by node number (`skeleton.joint_table`). A root joint is fixed to the entity.
+- Write `JointTargets` and `JointForces` between a `Query` and a `Write` (or from a clip), before `Articulation` in the
+  update chain.
+- A clip's joint tracks (`{"joint": "leftUpperArm", "interp": "nlerp", ...}`, see [`anim.py`](../nonoha_game_engine/anim.py))
+  name a joint by its VRM humanoid bone or its node name, with rotations in the model's frame. `Articulation` writes
+  them to the targets of an entity whose `Animator` plays the clip, made relative to each joint's rest rotation, so one
+  clip plays on any model with those joints. The other joints keep their targets.
+- Constraints: a model's joints with a VRM node constraint (`VRMC_node_constraint` 1.0: `roll`, `aim`, `rotation`; a
+  twist bone, a sleeve or a shoulder that follows the arm) are given their rotation by it, from the solved pose, in the
+  `JointPose` the node writes; their targets are not read. A constrained joint's body is driven toward that rotation,
+  so the joints hung on it (a sleeve's springs) swing with it. Constraints are solved after the ones that turn their
+  source (or, for an aim, what is above it); a constraint whose source or destination is not a joint of a skin is not
+  read ([`joint_constraints.py`](../nonoha_game_engine/joint_constraints.py)).
+- A force with `at` acts at its point, so it turns the body too. Slot k of `JointForces` with `at` presses dent k: its
+  depth goes toward `|force| × per_newton` (at most `most`) while the force acts and back to 0 after it, a spring of
+  `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. A model's entry
+  gives `"dent": {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "hz": 4, "damping": 0.3}` (these are the
+  defaults) and `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM
+  humanoid bone name; without it, every joint).
+- Time: the tick's `dt` is solved in steps of `1 / hz` seconds (property `hz`, 60), the rest going on to the next
+  tick; at most `max_steps` (4) steps are taken in one tick and the time beyond is dropped.
+- Turning speed: the targets the joints are driven toward turn toward the ones written (a clip, a gaze) at most
+  `max_turn` radians per second (property `max_turn`, 4; 0: at once), starting from the rest pose. A clip that changes
+  or a gaze that moves to another viewer then does not jerk the body: with targets that jump, the hair of a VRM
+  character swung 160° to 177° and the solver went unstable; with 4 rad/s it swings 40° to 50° and a clip's own motion
+  (a wave) is followed as before.
+- End joints: a joint with no child joint that no vertex of the model follows (the `_end` bones at the ends of a VRM's
+  chains: `JointTable.undrawn`, read from the skinned meshes' `JOINTS_n` and `WEIGHTS_n`) has no joint in the solver.
+  Its body is fixed to its parent's and its rotation stays the rest (or its constraint's): its turn would not be seen,
+  and the light body at the end of a chain swung out of control. A file with no skinned mesh has every joint solved.
+- Forces on light bodies: a force (`JointForces`) is scaled down so that its torque on the joint it pushes, and on each
+  joint above it, holds that joint at most `max_bend` radians from its target (property `max_bend`, 0.5; 0: as given).
+  A touch of 12 N on a strand of a VRM character's hair (10 to 20 g) went unstable in 31 of its 67 touchable joints;
+  with 0.5 none does, and a joint that carries the head or an arm takes the push as given.
+- Unstable steps: when MuJoCo finds a bad acceleration it puts the body back at rest. The node counts these per entity
+  and says so when the count reaches 1, 2, 4, 8, ... (MuJoCo's own log says it once a run).
+- `PoseBundle` (publish) sends the poses to the pages as one small value ([delivery.md](delivery.md#pose)); a page
+  writes them on the bones of the same model with `static/nge-pose.js`.
+- A model has 1 to 256 joints. The columns hold 256 joints for every row of the world (about 8 KB per row for the two
+  `rot` fields), so a world that uses `Articulation` keeps its `capacity` to what it needs.
+
+### Viewers and touches
+
+A page sends what the person in front of it does; the world turns it into contacts and forces, so every page draws the
+same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
+
+- `Viewers` (update) takes on its input `viewer` (f32[12], a row per viewer, in the world's frame): number, eye x y z,
+  touch (1 while a finger presses), the line under the finger (origin x y z, direction x y z), 0. Each viewer is an
+  entity with `Viewer` (`number`, `touch`, `origin`, `dir`, `seen`) and `LocalTransform` at the eye, and `Renderable`
+  of the kind named by the property `kind` (`viewer`) when the resource table has it. A viewer silent for `timeout`
+  (2) seconds is taken out. These entities belong to a run: `Viewer` is not persist.
+- `RayHit` (update, before `Articulation`) tests each pressing line against the `JointCapsules` of the `Articulated`
+  entities (the pose of the tick before), each as wide as its radius plus `reach` (0.02 m), only the joints the model
+  lets be touched. The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
+  f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
+  along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
+- A system reacts to a new touch by its `since` (read `Contacts` with a `Query`).
+
+### Gaze
+
+An entity looks at a viewer by turns on top of its targets, solved with the rest ([`gaze.py`](../nonoha_game_engine/gaze.py)).
+
+- `Gaze` (update, after `Viewers`, before `Articulation`) reads the entity's `Gaze` (`viewer` i32: a viewer's number,
+  -1 for the nearest; `weight` f32 0..1, 1 by default) and writes `JointTurns` (`rot` f32[256, 4], relative to each
+  joint's rest rotation). `Articulation` solves each joint toward its target × its turn, so a clip's head and a gaze
+  add up.
+- The line from between the eyes (the VRM humanoid `leftEye` and `rightEye`, else `head`) to the viewer's eye, read
+  with the turn of the joint above the neck taken off, gives a yaw and a pitch; the head turns that far, at most `yaw`
+  (60) and `pitch` (30) degrees, the neck taking the part `neck` (0.4). The eyes take what is left by the model's VRM
+  look-at range maps (type `bone`), read in the head's frame of the tick before.
+- The turns are in the model's frame ([Articulation](#articulation)). A model without a humanoid `head` does not look
+  (said once).
+- Choose whom to look at between a `Query` and a `Write` (for example the viewer of a contact), before `Gaze`.
 
 ## Files: scenes, prefabs, clips and the resource table
 

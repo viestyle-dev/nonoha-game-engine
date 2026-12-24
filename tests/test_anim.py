@@ -249,3 +249,21 @@ def test_the_clip_plays_again_in_the_second_run_after_edit(animated):
     first = _col(chain, eid, "LocalTransform", "pos")
     _tick(chain, 0.5)
     assert _col(chain, eid, "LocalTransform", "pos") != first  # the clip moves it in the second run
+
+
+def test_a_joint_track_names_a_joint_and_is_passed_over_by_the_fields():
+    doc = {"format": 1, "duration": 1.0, "tracks": [
+        {"joint": "leftUpperArm", "interp": "nlerp", "times": [0, 1], "values": [[0, 0, 0, 1], [0, 0, 0.7071, 0.7071]]}]}
+    clip = anim.read_clip(doc)
+    assert clip.tracks[0].joint == "leftUpperArm"
+    assert (clip.tracks[0].path, clip.tracks[0].type, clip.tracks[0].field) == ("", "", "")
+    anim.fit(clip, None)  # a joint track is not a field of the world: nothing to look up
+    for track, message in [
+        ({"joint": "", "interp": "nlerp"}, "'joint' is a joint's name"),
+        ({"joint": "head", "interp": "linear"}, "a joint track is 'nlerp'"),
+        ({"joint": "head", "path": "", "interp": "nlerp"}, "no 'path', 'type' or 'field'"),
+        ({"joint": "head", "interp": "nlerp", "times": [0], "values": [[0, 0, 1]]}, "rows of 4"),
+    ]:
+        with pytest.raises(anim.ClipError, match=message):
+            anim.read_clip({"format": 1, "duration": 1.0,
+                            "tracks": [{"times": [0], "values": [[0, 0, 0, 1]], **track}]})
