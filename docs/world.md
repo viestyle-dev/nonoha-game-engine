@@ -309,9 +309,13 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   behind them (a motion changing from hands at the sides to hands behind the back) stayed 10 cm before them. So a
   held point whose own target (the pose without the turns) lies clear of the body more than 60° round it (wholly from
   90°) is also moved round the body toward that side, a share of the arc a tick (the arc in 0.5 s), and its chain's
-  turns do not go back meanwhile; the way round is the one that does not pass the body's side away from the top of
-  its chain (the arm's shoulder: the arm would wrap round the body). The hand comes round the hips' side and behind
-  them in about 1.8 s. MuJoCo's contacts then push out only what goes
+  turns do not go back meanwhile, for 2 s at most; the way round is the one that does not pass the body's side away
+  from the top of its chain (the arm's shoulder: the arm would wrap round the body). Which points go round is found
+  where the carried turns hold them, before any turn goes back, and the pushes where the turns have gone back. The
+  hand comes round the hips' side and behind them in about 1.8 s. Where the bodies about a point push it against its
+  way round (a hand at the waist's side between the hips below and the spine and chest beside it, its target behind
+  the hips), the kept turns would hold it there for the whole motion: after 2 s they go back again (in 0.5 s), and the
+  hand comes down out of that corner. MuJoCo's contacts then push out only what goes
   deeper than half the bodies' radii: a push, not each touch of a hand on a thigh. The upper arm (its contacts at its
   own pivot) is not held: what its own target puts into the chest is held back only by that core. With the motions
   of a model whose captured arms lie in its trunk, no body went more than 1 cm in, and the arms' and fingers' angular

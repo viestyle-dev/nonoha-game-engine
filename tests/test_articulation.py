@@ -19,7 +19,9 @@ from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.anim import FLAG_LOOP, AnimationSystem
 from nonoha_game_engine.articulation import (
     ARMATURE,
+    AROUND_KEEP,
     CLEARANCE_BAND,
+    CLEARANCE_RELAX,
     CLEARANCE_SPEED,
     CONTACT_CORE,
     DEFAULT_CLEARANCE,
@@ -33,6 +35,7 @@ from nonoha_game_engine.articulation import (
     blend_rotations,
     capsules_apart,
     clearance_push,
+    kept_while_round,
     model_to_rest,
     quat_mul,
     quat_rotate,
@@ -984,6 +987,31 @@ def test_a_hand_whose_target_swings_behind_the_trunk_goes_round_its_shoulders_si
     start = round(HZ)
     assert hand[start:, 0].max() > 0.12 and hand[start:, 0].min() > -0.07  # round the left (the shoulder's) side
     assert deepest < CLEARANCE_BAND
+
+
+def test_a_turn_is_kept_while_its_point_goes_round_for_a_while_and_then_goes_back():
+    # a hand caught at the waist's side (the hips below it, the spine and chest beside it, its target behind the hips)
+    # went round every tick of a 6 s motion: its kept turns held it there, 1.2 rad, the whole motion
+    dt = 1.0 / HZ
+    kept_for = np.zeros((2, 1))
+    rounding = np.array([[1.0], [0.0]])  # the hand's chain goes round, another joint does not
+    kept_over = []
+    for _ in range(round(3.0 * HZ)):
+        kept, kept_for = kept_while_round(rounding, kept_for, dt)
+        kept_over.append(kept[:, 0].copy())
+    kept_over = np.array(kept_over)
+    whole = round(AROUND_KEEP * HZ)
+    assert np.all(kept_over[:whole, 0] == 1.0)  # kept whole for AROUND_KEEP seconds
+    assert np.all(np.diff(kept_over[whole:, 0]) <= 0.0)  # then less
+    assert np.all(kept_over[round((AROUND_KEEP + CLEARANCE_RELAX) * HZ) + 1:, 0] == 0.0)  # and none, going back
+    assert np.all(kept_over[:, 1] == 0.0) and kept_for[1, 0] == 0.0  # a joint not going round is not kept
+    assert kept_for[0, 0] == pytest.approx(AROUND_KEEP + CLEARANCE_RELAX)  # counted no further
+    for _ in range(round((AROUND_KEEP + CLEARANCE_RELAX) * HZ)):  # not going round, the seconds count down
+        kept, kept_for = kept_while_round(np.zeros((2, 1)), kept_for, dt)
+        assert np.all(kept == 0.0)
+    assert kept_for[0, 0] == pytest.approx(0.0, abs=1e-9)
+    kept, _ = kept_while_round(np.array([[0.5], [0.0]]), kept_for, dt)
+    assert kept[0, 0] == 0.5  # going round again: kept by its share at once
 
 
 def test_frames_of_a_pose_carry_the_joints_below_a_turned_one():

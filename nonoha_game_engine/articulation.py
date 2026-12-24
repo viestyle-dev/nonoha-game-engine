@@ -81,9 +81,12 @@ once. Going back alone, a turn takes its point the way its target came, through 
 hand whose target swings from before the hips to behind them would stay before them. So a point the turns hold on one
 side of a body while its own target (the pose without the turns) lies clear of that body on another side (more than
 ``AROUND_FROM`` turned about it) is also moved round it toward that side, a share ``dt`` / ``CLEARANCE_RELAX`` of the
-arc a tick, and its chain's turns do not go back meanwhile; round the side the top of its chain is on (the other way
-would wrap the limb round the body). MuJoCo's contacts then push out only what goes deeper than the core of the bodies
-(``CONTACT_CORE`` of their radius): a force or the drive's lag, not every touch of a hand on a thigh. ``clearance`` is
+arc a tick, and its chain's turns do not go back meanwhile (for ``AROUND_KEEP`` seconds at most: where the pushes of
+the bodies about it hold the point against its way round, they would hold it there for good); round the side the top
+of its chain is on (the other way would wrap the limb round the body). Which points go round is found where the turns
+carried hold them, before any goes back; the pushes, where the turns not kept have gone back. MuJoCo's contacts then
+push out only what goes deeper than the core of the bodies (``CONTACT_CORE`` of their radius): a force or the drive's
+lag, not every touch of a hand on a thigh. ``clearance`` is
 metres (default ``DEFAULT_CLEARANCE``); null: the targets are not held, and the contacts are the whole bodies. An upper
 arm whose own target is in the chest is held back only by the core.
 
@@ -219,6 +222,7 @@ CLEARANCE_POINTS = 5  # the points along a held body's line whose distances from
 CLEARANCE_DAMPING = 0.05  # metres: the damping of the least squares turning them (no large turn near a singular arm)
 CLEARANCE_WEIGHT = 0.002  # metres of push at which a point's weight in the least squares is half
 AROUND_FROM = (60.0, 90.0)  # degrees about a body between a held point and its target over which it is moved around
+AROUND_KEEP = 2.0  # seconds a turn may be kept while its point goes round before it goes back again (CLEARANCE_RELAX)
 GROUND_BAND = 0.02  # metres above the lowest ground point within which a point bears (see the module)
 GROUND_SETTLE = 10.0  # seconds in which the root's offset across the floor goes back to 0
 PLANT_ON = 0.5  # the bearing weight (GROUND_BAND) at which a foot is set down and held where it is
@@ -345,6 +349,17 @@ def capsules_apart(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarra
     t = np.linspace(0.0, 1.0, 17)[:, None]
     return float(min(segment_distance(a0 + t * (a1 - a0), b0, b1).min(),
                      segment_distance(b0 + t * (b1 - b0), a0, a1).min()))
+
+
+def kept_while_round(rounding: np.ndarray, kept_for: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
+    """How much of each clearance turn is kept this tick (0..1; it does not go back to 0 by that share) while its point
+    goes round a body (``rounding``: the share it goes round, 0 not), and the seconds each has been kept (``kept_for``,
+    the tick before) after this tick: whole until it has been kept ``AROUND_KEEP`` seconds, then less to none in
+    ``CLEARANCE_RELAX`` more; the seconds count down as fast while it does not go round (at most
+    ``AROUND_KEEP`` + ``CLEARANCE_RELAX``, so one held long is kept again as soon)."""
+    kept = rounding * np.minimum(np.maximum(1.0 - (kept_for - AROUND_KEEP) / CLEARANCE_RELAX, 0.0), 1.0)
+    counted = np.where(rounding > 0.0, kept_for + dt, np.maximum(kept_for - dt, 0.0))
+    return kept, np.minimum(counted, AROUND_KEEP + CLEARANCE_RELAX)
 
 
 def rotation_of(v: np.ndarray) -> np.ndarray:
@@ -741,47 +756,45 @@ class Clearance:
             self._turns[k * count:(k + 1) * count, [slot[j] for j in chains[a]]] = 1.0
         self._damping = CLEARANCE_DAMPING**2 * np.eye(3 * len(self.turned))
         self.offset = np.zeros((len(self.turned), 3))  # each turned joint's turn on top of its target (rotation vector)
+        self.kept_for = np.zeros((len(self.turned), 1))  # seconds each turn has been kept (less the seconds since)
         self.rounds = 0  # the ticks that found a point within the band (since made)
 
     def hold(self, targets: np.ndarray, pose: np.ndarray, dt: float) -> np.ndarray:
         """``targets`` (size × 4, unit) with the joints of the chains turned so their bodies are held out (a constrained
         joint is put where ``pose`` has it), the turns carried from the tick before over ``dt`` seconds."""
-        constrained = self.body.constrained
         dt = max(float(dt), 0.0)
-        carried = self.offset.copy()
-        self.offset *= max(0.0, 1.0 - dt / CLEARANCE_RELAX)  # a turn no longer needed goes back to 0
-        out = targets.copy()
-        out[self.turned] = turned_by(targets[self.turned], self.offset)
-        q = out.copy()
-        q[constrained] = pose[constrained]
-        data = self.data
-        data.qpos[self._qpos] = q.ravel()[self._q]
-        self._kinematics(self.model, data)
-        xpos, xmat = data.xpos, data.xmat
-        moved_tip = (xmat[self._moved_at].reshape(-1, 3, 3) @ self._moved_tip)[:, :, 0]
-        other_tip = (xmat[self._other_at].reshape(-1, 3, 3) @ self._other_tip)[:, :, 0]
-        point = xpos[self._moved_at][self._moved_of] + self._along * moved_tip[self._moved_of]
-        from_start = point - xpos[self._other_at][self._other_of]
-        line = other_tip[self._other_of]
-        t = np.minimum(np.maximum(np.einsum("ni,ni->n", from_start, line) * self._line_scale, 0.0), 1.0)
-        away = from_start - t[:, None] * line
-        distance = np.sqrt(np.einsum("ni,ni->n", away, away))
-        push = clearance_push(distance - self.apart, self.clearance, CLEARANCE_BAND)
+        back = min(dt / CLEARANCE_RELAX, 1.0)  # the share of a turn going back to 0
+        arcs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        rounding = np.zeros_like(self.kept_for)
+        if self.offset.any():  # the turns may hold a point on the side of a body its own target is not on
+            # decided where the turns carried hold the points, before any goes back: pushes found after a kept turn
+            # went back would push the point out from where it no longer is
+            _, _, away, distance, push = self._points(targets, pose)
+            rows = np.flatnonzero((push > 0.0) & (distance > 1e-9))
+            if len(rows):
+                which, around, arc, share = self._around(targets, pose, rows, away[rows] / distance[rows, None],
+                                                         distance[rows], dt)
+                if len(which):
+                    # going round, a chain's turns do not also go back (through the body): kept by the share moved
+                    # round, for AROUND_KEEP seconds at most (where the pushes of the bodies about a point hold it
+                    # against its way round, the turns would hold it there for good)
+                    rounding = (self._turns[rows[which]] * share[:, None]).max(axis=0)[:, None]
+                    arcs = rows[which], around, arc
+        kept, self.kept_for = kept_while_round(rounding, self.kept_for, dt)
+        self.offset *= 1.0 - back * (1.0 - kept)  # a turn no longer needed goes back to 0
+        out, point, away, distance, push = self._points(targets, pose)
         rows = np.flatnonzero((push > 0.0) & (distance > 1e-9))
-        if not len(rows):
+        if not len(rows) and arcs is None:
             return out
-        self.rounds += 1
+        if len(rows):
+            self.rounds += 1
         direction = away[rows] / distance[rows, None]
         at, need, turns = point[rows], push[rows], self._turns[rows]
-        if self.offset.any():  # the turns may hold a point on the side of a body its own target is not on
-            which, around, arc, share = self._around(targets, pose, rows, direction, distance[rows], dt)
-            if len(which):
-                # going round, a chain's turns do not also go back (through the body): kept by the share moved round
-                kept = (turns[which] * share[:, None]).max(axis=0)[:, None]
-                self.offset += kept * (carried - self.offset)
-                out[self.turned] = turned_by(targets[self.turned], self.offset)
-                at, direction = np.concatenate([at, at[which]]), np.concatenate([direction, around])
-                need, turns = np.concatenate([need, arc]), np.concatenate([turns, turns[which]])
+        if arcs is not None:
+            moved, around, arc = arcs
+            at, direction = np.concatenate([at, point[moved]]), np.concatenate([direction, around])
+            need, turns = np.concatenate([need, arc]), np.concatenate([turns, self._turns[moved]])
+        xpos, xmat = self.data.xpos, self.data.xmat
         # a ball joint turns about its body's axes e: the point moves (R e) × (p - x), along the direction by
         # e · Rᵀ((p - x) × d); as rows: ((p - x) @ [d]×) @ R
         lever = (at[:, None, :] - xpos[self._turned_at]) @ (direction[:, SKEW_PARTS] * SKEW_SIGNS)
@@ -797,6 +810,28 @@ class Clearance:
         self.offset += turn
         out[self.turned] = turned_by(out[self.turned], turn)
         return out
+
+    def _points(self, targets: np.ndarray, pose: np.ndarray) -> tuple[np.ndarray, ...]:
+        """``targets`` with the chains turned by the turns now (``offset``; a constrained joint where ``pose`` has it
+        for the frames), and of each held point there: its place, its way out from the other body's line, its distance
+        from that line and the push it needs (``data`` left with those frames)."""
+        out = targets.copy()
+        out[self.turned] = turned_by(targets[self.turned], self.offset)
+        q = out.copy()
+        q[self.body.constrained] = pose[self.body.constrained]
+        data = self.data
+        data.qpos[self._qpos] = q.ravel()[self._q]
+        self._kinematics(self.model, data)
+        xpos, xmat = data.xpos, data.xmat
+        moved_tip = (xmat[self._moved_at].reshape(-1, 3, 3) @ self._moved_tip)[:, :, 0]
+        other_tip = (xmat[self._other_at].reshape(-1, 3, 3) @ self._other_tip)[:, :, 0]
+        point = xpos[self._moved_at][self._moved_of] + self._along * moved_tip[self._moved_of]
+        from_start = point - xpos[self._other_at][self._other_of]
+        line = other_tip[self._other_of]
+        t = np.minimum(np.maximum(np.einsum("ni,ni->n", from_start, line) * self._line_scale, 0.0), 1.0)
+        away = from_start - t[:, None] * line
+        distance = np.sqrt(np.einsum("ni,ni->n", away, away))
+        return out, point, away, distance, clearance_push(distance - self.apart, self.clearance, CLEARANCE_BAND)
 
     def _around(self, targets: np.ndarray, pose: np.ndarray, rows: np.ndarray, direction: np.ndarray,
                 distance: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
