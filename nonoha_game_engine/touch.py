@@ -9,7 +9,8 @@ a row of the scene) when the resource table has it (so a page can show where the
 ``RayHit`` tests the line of each pressing viewer against the capsules of the ``Articulated`` entities
 (``JointCapsules``, written by ``Articulation`` after its tick, so the test is on the pose of the tick before: each
 joint's touch body, fitted to the model's skin where the joint has skin), as wide as their radius and ``reach`` (0: the
-skin), and only the joints the model's entry lets be touched. The nearest capsule along
+skin), and only the joints the model's entry lets be touched (a line that passes through one of the others before
+does not touch what is behind it). The nearest capsule along
 the line is the viewer's contact: it is written to the entity's ``Contacts`` and pushes the joint's body with ``push``
 newtons along the line, at the point hit (``JointForces`` with ``at``), so ``Articulation`` moves the body and dents
 the surface there in the same solver.
@@ -144,6 +145,14 @@ def line_capsules(origin: np.ndarray, direction: np.ndarray, a: np.ndarray, b: n
                   radius: np.ndarray) -> np.ndarray:
     """How far along the line (``origin``, unit ``direction``) it enters each capsule (a, b: n × 3, radius: n); inf
     where it misses, or the capsule is behind it."""
+    return line_capsule_spans(origin, direction, a, b, radius)[0]
+
+
+def line_capsule_spans(origin: np.ndarray, direction: np.ndarray, a: np.ndarray, b: np.ndarray,
+                       radius: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """How far along the line (``origin``, unit ``direction``) it enters and leaves each capsule (a, b: n × 3,
+    radius: n), about the line's nearest point to the capsule's segment; inf where it misses, or the capsule is
+    behind it."""
     v, w = b - a, origin - a
     c, bb = np.einsum("ij,ij->i", v, v), v @ direction
     d, e = w @ direction, np.einsum("ij,ij->i", v, w)
@@ -153,9 +162,9 @@ def line_capsules(origin: np.ndarray, direction: np.ndarray, a: np.ndarray, b: n
     t = np.clip(np.where(c > 1e-12, (s * bb + e) / np.maximum(c, 1e-12), 0.0), 0.0, 1.0)
     s = np.clip(t * bb - d, 0.0, FAR)  # the nearest point of the line to the point of the segment
     gap = np.linalg.norm(origin + s[:, None] * direction - (a + t[:, None] * v), axis=1)
-    inside = gap <= radius
-    enter = s - np.sqrt(np.maximum(radius**2 - gap**2, 0.0))
-    return np.where(inside & (s > 0.0), np.maximum(enter, 0.0), np.inf)
+    inside = (gap <= radius) & (s > 0.0)
+    half = np.sqrt(np.maximum(radius**2 - gap**2, 0.0))
+    return np.where(inside, np.maximum(s - half, 0.0), np.inf), np.where(inside, s + half, np.inf)
 
 
 class RayHitSystem(SystemNode):
@@ -292,11 +301,13 @@ class RayHitSystem(SystemNode):
 
     def _nearest(self, world: World, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray):
         """(row, joint, point and direction in the model's frame, metres along the line in the world's frame) of the
-        capsule the line enters first, or None."""
+        capsule the line enters first of the joints that may be touched, or None. A joint the model does not let be
+        touched that the line passes through before it stops the line (what is behind a body is not touched through
+        it); one the line is still in where it enters (two bodies that meet at a joint) does not."""
         size = float(np.linalg.norm(direction))
         if size < 1e-9:
             return None
-        best, found = np.inf, None
+        best, found, shield = np.inf, None, np.inf  # shield: where the line has left a joint not to be touched
         pos, rot = world.col("LocalToWorld", "pos"), world.col("LocalToWorld", "rot")
         scale = world.col("LocalToWorld", "scale")
         a, turn, tip = world.col("JointCapsules", "a"), world.col("JointCapsules", "rot"), world.col("JointCapsules", "tip")
@@ -310,14 +321,17 @@ class RayHitSystem(SystemNode):
             s = max(float(scale[row, 0]), 1e-9)  # a uniform scale
             o = quat_rotate(inverse, origin - pos[row]) / s
             d = quat_rotate(inverse, direction / size)
-            reach = np.where(touch[row, :n] > 0, radius[row, :n] + self.reach / s, -1.0)
+            touchable = touch[row, :n] > 0
+            reach = radius[row, :n] + np.where(touchable, self.reach / s, 0.0)
             start = a[row, :n].astype(np.float64)
             end = start + quat_rotate(turn[row, :n].astype(np.float64), tip[row, :n].astype(np.float64))
-            enter = line_capsules(o, d, start, end, reach)
+            enter, leave = line_capsule_spans(o, d, start, end, reach)
+            shield = min(shield, float(np.where(touchable, np.inf, leave).min()) * s)
+            enter = np.where(touchable, enter, np.inf)
             j = int(np.argmin(enter))
             if enter[j] * s < best:
                 best, found = enter[j] * s, (row, j, o + enter[j] * d, d, enter[j] * s)
-        return found
+        return found if found is not None and shield > best else None
 
     @staticmethod
     def _push(world: World, entity: int, joint: int, at: np.ndarray, force: np.ndarray) -> None:

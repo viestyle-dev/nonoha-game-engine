@@ -333,7 +333,9 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   lets be touched. A joint's touch body is its contact body where `contacts` fits that to the skin (a hand's covers its
   fingers), else a capsule along its body whose radius is the `fit` quantile of the distance of the vertices it follows
   most from its line (when at least 12 follow it), else its body (`radii`): a touch is taken on the drawn skin, where
-  the page draws the dent. The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
+  the page draws the dent. A joint the model does not let be touched stops a line that passes through it: a press
+  on the chest does not touch the hair hanging behind it (a joint the line is still in where it enters the touched
+  one, as where two bodies meet, does not). The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
   f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
 - A grabbing line (touch 2) holds, where the grab begins, the point the viewer pressed in the tick before (a press

@@ -350,3 +350,25 @@ def test_two_viewers_grab_in_two_slots_and_a_third_holds_nothing(world_of):
     assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, HEAD]
     assert sorted(world.col("Contacts", "viewer")[row, :2].tolist()) == [1, 2]  # by number
     assert world.col("Contacts", "joint")[row, 2] == -1
+
+
+def test_a_body_that_may_not_be_touched_hides_what_is_behind_it_but_not_where_bodies_meet(world_of):
+    world_id, entry = world_of(touch=["Hair"])  # the head may not be touched; its hair, which meets it, may
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, behind = character(entry)
+    front, _ = character(entry)
+    world = entry.world
+    front = int(world.indices(front)[0])
+    chain.tick()
+    world.col("LocalToWorld", "pos")[front] = [0.0, 0.0, 0.5]  # a second body in front of it (as the hierarchy puts it),
+    world.col("LocalToWorld", "rot")[front] = [0.0, math.sin(math.pi / 4), 0.0, math.cos(math.pi / 4)]  # its hair aside
+    chain.tick(30)
+    for touch in (True, GRAB):  # through the front body's head, which may not be touched, to the hair behind it
+        chain.tick(row=viewer_row(1, (0, 1.55, 2), touch=touch, origin=(0, 1.55, 2), direction=(0, 0, -1)))
+        assert world.col("Contacts", "joint")[[front, behind], 0].tolist() == [-1, -1]  # no press, no grab
+        assert world.col("JointGrabs", "joint")[[front, behind], 0].tolist() == [-1, -1]
+        chain.tick(row=viewer_row(1, (0, 1.55, 2)))
+    chain.tick(row=viewer_row(1, (0, 1.55, -1), touch=True, origin=(0, 1.55, -1), direction=(0, 0, 1)))
+    assert world.col("Contacts", "joint")[behind, 0] == HAIR  # from behind: the hair, though the line is still in
+    # the head that it meets when it enters the hair
