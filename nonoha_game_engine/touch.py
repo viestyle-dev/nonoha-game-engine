@@ -14,8 +14,9 @@ the line is the viewer's contact: it is written to the entity's ``Contacts`` and
 newtons along the line, at the point hit (``JointForces`` with ``at``), so ``Articulation`` moves the body and dents
 the surface there in the same solver.
 
-A grabbing viewer (``touch`` 2) holds the point its line first enters, where the grab begins (``ViewerHold``: the
-joint, the point in the joint's frame and how far along the line it was); at each tick after, the finger is that far
+A grabbing viewer (``touch`` 2) holds, where the grab begins, the point it pressed in the tick before (a press that
+goes on as a grab: the press has pushed the body off the line) or else the point its line first enters
+(``ViewerHold``: the joint, the point in the joint's frame and how far along the line it was); at each tick after, the finger is that far
 along the line, wherever the line has gone, and ``RayHit`` writes it to the entity's ``JointGrabs`` (``Articulation``
 turns the targets above the joint to bring the point there) and to its ``Contacts`` (the point where it is now), with
 no push. A grab that begins off the bodies holds nothing until the finger is lifted; letting go (``touch`` 0 or 1)
@@ -194,8 +195,13 @@ class RayHitSystem(SystemNode):
                 world.add(lacking, name)
         joint, point = world.col("Contacts", "joint"), world.col("Contacts", "point")
         viewer, since = world.col("Contacts", "viewer"), world.col("Contacts", "since")
-        before = {(int(row), int(viewer[row, k])): float(since[row, k])
-                  for row in bodies.tolist() for k in range(MAX_FORCES) if joint[row, k] >= 0}
+        before: dict[tuple[int, int], float] = {}  # (row, viewer) -> when its touch began
+        touched: dict[int, tuple[int, int, np.ndarray]] = {}  # viewer -> the row, joint and point it touched
+        for i, k in zip(*(n.tolist() for n in np.nonzero(joint[bodies] >= 0)), strict=True):
+            row = int(bodies[i])
+            number = int(viewer[row, k])
+            before[(row, number)] = float(since[row, k])
+            touched[number] = (row, int(joint[row, k]), point[row, k].astype(np.float64))
         joint[bodies] = -1
         world.col("JointGrabs", "joint")[bodies] = -1
         viewers = world.view("Viewer")
@@ -204,6 +210,8 @@ class RayHitSystem(SystemNode):
         if len(let_go):
             world.remove(world.ids(let_go), "ViewerHold")
         touching = viewers[touch > 0]
+        if not len(touching):
+            return
         touching = touching[np.argsort(world.col("Viewer", "number")[touching], kind="stable")]
         row_of = dict(zip(ids.tolist(), bodies.tolist()))
         filled = dict.fromkeys(bodies.tolist(), 0)
@@ -213,7 +221,7 @@ class RayHitSystem(SystemNode):
             direction = world.col("Viewer", "dir")[v].astype(np.float64)
             number = int(world.col("Viewer", "number")[v])
             if world.col("Viewer", "touch")[v] == GRAB:
-                held = self._held(world, v, bodies, origin, direction, row_of)
+                held = self._held(world, v, bodies, origin, direction, row_of, touched.get(number))
                 if held is None or grabs[held[0]] >= MAX_GRABS or filled[held[0]] >= MAX_FORCES:
                     continue
                 row, j, at, in_joint, finger = held
@@ -234,17 +242,24 @@ class RayHitSystem(SystemNode):
             since[row, k] = before.get((row, number), ctx.now)
 
     def _held(self, world: World, v: int, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray,
-              row_of: dict[int, int]) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None:
+              row_of: dict[int, int], pressed: tuple[int, int, np.ndarray] | None
+              ) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None:
         """What grabbing viewer ``v`` holds: the entity's row, the joint, the point (where it is now, the model's
         frame; and in the joint's frame) and the finger (the model's frame); or None (it holds nothing). The hold is
-        taken where the grab begins."""
+        taken where the grab begins: the point the viewer pressed in the tick before (``pressed``: row, joint, point in
+        the model's frame; a press pushes the body off its line), else the point its line enters first."""
         viewer_id = int(world.ids(np.array([v]))[0])
         if not world.has("ViewerHold")[v]:
-            hit = self._nearest(world, bodies, origin, direction)
-            if hit is None:
-                world.add(viewer_id, "ViewerHold")  # began off the bodies: holds nothing till the finger is lifted
-                return None
-            row, j, at, _, distance = hit
+            if pressed is not None:
+                row, j, at = pressed
+                size = max(float(np.linalg.norm(direction)), 1e-9)
+                distance = max(float((self._to_world(world, row, at) - origin) @ direction) / size, 0.0)
+            else:
+                hit = self._nearest(world, bodies, origin, direction)
+                if hit is None:
+                    world.add(viewer_id, "ViewerHold")  # began off the bodies: holds nothing till the finger is lifted
+                    return None
+                row, j, at, _, distance = hit
             a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
             turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
             world.add(viewer_id, "ViewerHold", entity=int(world.ids(np.array([row]))[0]), joint=j,
@@ -260,6 +275,13 @@ class RayHitSystem(SystemNode):
         a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
         turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
         return row, j, a + quat_rotate(turn, held), held, self._to_model(world, row, finger)
+
+    @staticmethod
+    def _to_world(world: World, row: int, at: np.ndarray) -> np.ndarray:
+        """``at`` (the frame of the model of ``row``) in the world's frame."""
+        rot = world.col("LocalToWorld", "rot")[row].astype(np.float64)
+        s = float(world.col("LocalToWorld", "scale")[row, 0])
+        return world.col("LocalToWorld", "pos")[row] + quat_rotate(rot, at * s)
 
     @staticmethod
     def _to_model(world: World, row: int, at: np.ndarray) -> np.ndarray:

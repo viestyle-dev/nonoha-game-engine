@@ -310,9 +310,14 @@ def test_a_press_that_goes_on_as_a_grab_is_one_touch(world_of):
     eye = (0, 1.53, 1)
     chain.tick(18, row=viewer_row(5, eye, touch=True, origin=eye))  # a page's long press begins as a press
     began = float(world.col("Contacts", "since")[row, 0])
-    chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=eye))
-    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]
+    pressed = held_at(world, row)
+    off = (0.5, 1.53, 1)  # the push has moved the body off the line (here: the line is off it)
+    chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=off))
+    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]  # it holds what it pressed
     assert world.col("Contacts", "since")[row, 0] == pytest.approx(began)  # the face does not startle again
+    viewer = int(world.view("Viewer")[0])
+    assert float(world.col("ViewerHold", "distance")[viewer]) == pytest.approx(1.0 - pressed[2], abs=0.01)
+    assert world.col("JointGrabs", "to")[row, 0].tolist() == pytest.approx([0.5, 1.53, pressed[2]], abs=0.01)
 
 
 def test_a_grab_that_begins_off_the_bodies_holds_nothing_till_the_finger_is_lifted(world_of):
