@@ -1147,8 +1147,8 @@ class Solver:
         self._mj_step = mj_step
         self._mj_kinematics = mj_kinematics
         self.body = body
-        self.h = 1.0 / hz
-        self.model = MjModel.from_xml_string(body.mjcf(self.h))
+        self.model = MjModel.from_xml_string(body.mjcf(1.0 / hz))
+        self.h = float(self.model.opt.timestep)  # the step as the model has it (its MJCF writes 9 digits)
         self.data = MjData(self.model)
         mj_forward(self.model, self.data)  # the frames at rest, before the first step (where a force acts)
         joints = [mj_name2id(self.model, mjtObj.mjOBJ_JOINT, f"j{i}") for i in body.moving]
@@ -1220,7 +1220,9 @@ class Solver:
         # moved by one step's time or two
         seconds = max(float(dt), 0.0)
         steps = min(int(np.ceil(seconds / self.h - 1e-9)), max_steps) if seconds > 0.0 else 0
-        step = min(seconds / steps, self.h) if steps else self.h
+        step = seconds / steps if steps else self.h
+        if step > self.h * (1.0 - 1e-6):  # a tick of about 1 / hz: the model's own step, as it was built
+            step = self.h
         self.model.opt.timestep = step
         if steps and moved_from is not None:
             self._keep_held_feet(*moved_from)

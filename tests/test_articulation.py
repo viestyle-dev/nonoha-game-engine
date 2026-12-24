@@ -462,7 +462,7 @@ def test_a_force_is_scaled_so_no_joint_from_it_up_is_held_more_than_max_bend(sol
 
 def test_a_tick_is_solved_whole_in_equal_steps_and_the_time_beyond_the_limit_is_dropped(solver):
     targets, forces = np.zeros((solver.body.size, 4)), np.zeros((solver.body.size, 3))
-    solved = lambda dt: (solver.data.time, solver.advance(dt, targets, forces, 4), solver.data.time)  # noqa: E731
+    solved = lambda dt: (solver.data.time, solver.advance(dt, targets, forces, 4), solver.data.time)
     before, steps, after = solved(0.05)
     assert steps == 3 and after - before == pytest.approx(0.05)  # three steps of 1/60 s
     before, steps, after = solved(1 / 60)
