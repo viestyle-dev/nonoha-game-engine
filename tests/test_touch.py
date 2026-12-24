@@ -19,6 +19,7 @@ from nonoha_game_engine.schema import SCHEMA
 from nonoha_game_engine.snapshot import SCENE_FORM, form_components
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
 from nonoha_game_engine.touch import (
+    GRAB,
     VIEWER_VALUES,
     RayHitSystem,
     ViewersSystem,
@@ -28,9 +29,10 @@ from nonoha_game_engine.touch import (
 DT = 1.0 / 60.0
 
 
-def viewer_row(number: int, eye, touch: bool = False, origin=(0, 0, 0), direction=(0, 0, -1)) -> np.ndarray:
+def viewer_row(number: int, eye, touch: int = 0, origin=(0, 0, 0), direction=(0, 0, -1)) -> np.ndarray:
+    """A row of the input ``viewer``; touch: 0 none, 1 (True) a press, 2 a grab."""
     row = np.zeros((1, VIEWER_VALUES), dtype=np.float32)
-    row[0, :11] = [number, *eye, 1.0 if touch else 0.0, *origin, *direction]
+    row[0, :11] = [number, *eye, float(touch), *origin, *direction]
     return row
 
 
@@ -251,3 +253,95 @@ def test_a_press_on_a_light_strand_of_hair_bends_it_without_an_unstable_step(wor
         assert 10.0 < max(hair) < 60.0  # it bends, within about twice max_bend
         assert max(turned) < 30.0  # no jump
         assert hair[-1] < 10.0  # and comes back when let go
+
+
+def held_at(world, row: int) -> np.ndarray:
+    """Where the point the first contact holds is now (the model's frame)."""
+    return world.col("Contacts", "point")[row, 0].astype(np.float64)
+
+
+def test_a_grab_holds_the_point_it_first_touches_and_draws_it_to_the_finger_without_a_push(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    eye = (0, 1.53, 1)
+    spine_rest = angle(world.col("JointPose", "rot")[row, SPINE])
+    chain.tick(row=viewer_row(2, eye, touch=GRAB, origin=eye))
+    began = float(world.col("Contacts", "since")[row, 0])
+    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]
+    viewer = int(world.view("Viewer")[0])
+    assert world.col("Viewer", "touch")[viewer] == GRAB
+    assert world.col("ViewerHold", "joint")[viewer] == HEAD
+    distance = float(world.col("ViewerHold", "distance")[viewer])
+    start = held_at(world, row)
+    assert distance == pytest.approx(1.0 - start[2], abs=0.01)  # where the line entered the head
+    assert world.col("JointGrabs", "to")[row, 0].tolist() == pytest.approx(start.tolist(), abs=0.01)
+    depths = []
+    for _ in range(60):  # the finger goes 8 cm to the side: the line moves, the point goes with it
+        chain.tick(row=viewer_row(2, eye, touch=GRAB, origin=(0.08, 1.53, 1)))
+        depths.append(float(world.col("Dents", "depth")[row, 0]))
+    assert world.col("JointGrabs", "to")[row, 0].tolist() == pytest.approx([0.08, 1.53, 1.0 - distance], abs=1e-5)
+    moved = held_at(world, row) - start
+    assert moved[0] > 0.04  # drawn toward the finger
+    assert angle(world.col("JointPose", "rot")[row, SPINE]) > 1.0  # the spine bends with it: one body
+    assert max(depths) == 0.0  # a grab does not push
+    for _ in range(30):  # the line leaves the head: the grab still holds
+        chain.tick(row=viewer_row(2, eye, touch=GRAB, origin=(0.3, 1.53, 1)))
+    assert world.col("JointGrabs", "joint")[row, 0] == HEAD
+    assert world.col("Contacts", "since")[row, 0] == pytest.approx(began)
+    chain.tick(row=viewer_row(2, eye, origin=eye))  # let go
+    assert world.col("JointGrabs", "joint")[row].tolist() == [-1, -1]
+    assert world.col("Contacts", "joint")[row, 0] == -1
+    assert not world.has("ViewerHold")[viewer]
+    chain.tick(180, row=viewer_row(2, eye, origin=eye))
+    assert angle(world.col("JointPose", "rot")[row, SPINE]) == pytest.approx(spine_rest, abs=0.5)  # its own pose
+
+
+def test_a_press_that_goes_on_as_a_grab_is_one_touch(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    eye = (0, 1.53, 1)
+    chain.tick(18, row=viewer_row(5, eye, touch=True, origin=eye))  # a page's long press begins as a press
+    began = float(world.col("Contacts", "since")[row, 0])
+    chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=eye))
+    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]
+    assert world.col("Contacts", "since")[row, 0] == pytest.approx(began)  # the face does not startle again
+
+
+def test_a_grab_that_begins_off_the_bodies_holds_nothing_till_the_finger_is_lifted(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    eye = (0, 1.53, 1)
+    chain.tick(row=viewer_row(4, eye, touch=GRAB, origin=(0.5, 1.53, 1)))  # off the head
+    chain.tick(10, row=viewer_row(4, eye, touch=GRAB, origin=eye))  # then onto it, still held down
+    assert world.col("JointGrabs", "joint")[row].tolist() == [-1, -1]
+    assert world.col("Contacts", "joint")[row, 0] == -1
+    chain.tick(row=viewer_row(4, eye, origin=eye))  # lifted
+    chain.tick(row=viewer_row(4, eye, touch=GRAB, origin=eye))  # and a new grab on the head
+    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]
+
+
+def test_two_viewers_grab_in_two_slots_and_a_third_holds_nothing(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    rows = np.concatenate([viewer_row(n, (0, 1.53, 1), touch=GRAB, origin=(0, y, 1)) for n, y in
+                           ((1, 1.53), (2, 1.55), (3, 1.51))])
+    chain.tick(row=rows)
+    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, HEAD]
+    assert sorted(world.col("Contacts", "viewer")[row, :2].tolist()) == [1, 2]  # by number
+    assert world.col("Contacts", "joint")[row, 2] == -1

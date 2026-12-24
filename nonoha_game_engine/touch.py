@@ -1,8 +1,8 @@
 """The people who look at a world, and what they touch: ``Viewers`` and ``RayHit`` (update).
 
 ``Viewers`` takes, on its input ``viewer`` (f32[12], one row per viewer), what a page sends of the person in front of
-it: the viewer's number, the eye's position, whether a finger presses, and the line under the finger (``VIEWER``,
-in the world's frame: the root the page draws the world under). Each viewer is an entity with ``Viewer`` and
+it: the viewer's number, the eye's position, whether a finger presses or grabs, and the line under the finger
+(``VIEWER``, in the world's frame: the root the page draws the world under). Each viewer is an entity with ``Viewer`` and
 ``LocalTransform`` at the eye, and ``Renderable`` of the kind named by the property ``kind`` (with ``Params``, so it is
 a row of the scene) when the resource table has it (so a page can show where the viewers are). A viewer that sends nothing for ``timeout`` seconds is taken out.
 
@@ -14,12 +14,20 @@ the line is the viewer's contact: it is written to the entity's ``Contacts`` and
 newtons along the line, at the point hit (``JointForces`` with ``at``), so ``Articulation`` moves the body and dents
 the surface there in the same solver.
 
+A grabbing viewer (``touch`` 2) holds the point its line first enters, where the grab begins (``ViewerHold``: the
+joint, the point in the joint's frame and how far along the line it was); at each tick after, the finger is that far
+along the line, wherever the line has gone, and ``RayHit`` writes it to the entity's ``JointGrabs`` (``Articulation``
+turns the targets above the joint to bring the point there) and to its ``Contacts`` (the point where it is now), with
+no push. A grab that begins off the bodies holds nothing until the finger is lifted; letting go (``touch`` 0 or 1)
+ends it.
+
 Types:
 
 | Type | Declared by | Fields |
 | --- | --- | --- |
-| ``Viewer`` | Viewers | ``number`` u16, ``touch`` u8 (1: a finger presses), ``origin``, ``dir`` f32[3] (the line, world frame), ``seen`` f64 (world seconds) |
-| ``Contacts`` | RayHit (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (model frame), ``viewer`` u16[MAX_FORCES], ``since`` f32[MAX_FORCES] (world seconds the touch began) |
+| ``Viewer`` | Viewers | ``number`` u16, ``touch`` u8 (0: none, 1: a finger presses, 2: it grabs), ``origin``, ``dir`` f32[3] (the line, world frame), ``seen`` f64 (world seconds) |
+| ``ViewerHold`` | RayHit (on a grabbing viewer, from the tick the grab begins) | ``entity`` u32 (the entity held), ``joint`` i16 (-1: the grab began off the bodies), ``point`` f32[3] (the point held, metres in the joint's frame), ``distance`` f32 (metres along the line, world frame) |
+| ``Contacts`` | RayHit (given to every Articulated entity, with ``JointGrabs``) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (model frame), ``viewer`` u16[MAX_FORCES], ``since`` f32[MAX_FORCES] (world seconds the touch began) |
 """
 
 from __future__ import annotations
@@ -33,10 +41,13 @@ from nonoha_core.port import PortValue, StaticTypeInputPort
 
 from .articulation import (
     ARTICULATED,
+    CONJUGATE,
     DENTS,
     JOINT_CAPSULES,
     JOINT_FORCES,
+    JOINT_GRABS,
     MAX_FORCES,
+    MAX_GRABS,
     quat_rotate,
 )
 from .ecs import World
@@ -54,11 +65,14 @@ CONTACTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default
                        "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]},
                        "viewer": {"dtype": "u16", "shape": [MAX_FORCES]},
                        "since": {"dtype": "f32", "shape": [MAX_FORCES]}}}
+VIEWER_HOLD = {"fields": {"entity": {"dtype": "u32"}, "joint": {"dtype": "i16", "default": -1},
+                          "point": {"dtype": "f32", "shape": [3]}, "distance": {"dtype": "f32"}}}
 FAR = 100.0  # metres: how far a line reaches
+PRESS, GRAB = 1, 2  # a viewer's touch
 
 
 class ViewersSystem(SystemNode):
-    """Keep one entity per viewer of the pages: the eye's place and the line under a pressing finger"""
+    """Keep one entity per viewer of the pages: the eye's place and the line under a pressing or grabbing finger"""
 
     NODE_TYPE = "Viewers"
     PHASES = (PHASE_UPDATE,)
@@ -73,8 +87,8 @@ class ViewersSystem(SystemNode):
     @classmethod
     def describe(cls, properties=None):
         doc = super().describe(properties)
-        inputs = {**doc.inputs, "viewer": "f32[12]: number, eye x y z, touch (1: pressed), line origin x y z, "
-                                          "line direction x y z, 0 (the world's frame)"}
+        inputs = {**doc.inputs, "viewer": "f32[12]: number, eye x y z, touch (0: none, 1: pressed, 2: grabbing), "
+                                          "line origin x y z, line direction x y z, 0 (the world's frame)"}
         return NodeDoc(description=doc.description, category=doc.category, inputs=inputs, outputs=doc.outputs)
 
     def __init__(self, name: str):
@@ -115,7 +129,8 @@ class ViewersSystem(SystemNode):
                 if kind is not None:
                     world.add(entity, "Renderable", kind=kind)
                     world.add(entity, "Params")
-            world.add(entity, "Viewer", number=number, touch=int(value[VIEWER["touch"]] > 0.5),
+            touch = min(max(round(float(value[VIEWER["touch"]])), 0), GRAB)
+            world.add(entity, "Viewer", number=number, touch=touch,
                       origin=value[VIEWER["origin"]], dir=value[VIEWER["dir"]], seen=ctx.now)
             world.col("LocalTransform", "pos")[world.indices(entity)] = value[VIEWER["eye"]]
         rows = world.view("Viewer")
@@ -143,13 +158,14 @@ def line_capsules(origin: np.ndarray, direction: np.ndarray, a: np.ndarray, b: n
 
 
 class RayHitSystem(SystemNode):
-    """Touch the Articulated entities with the lines of the pressing viewers: contacts and a push at the point hit"""
+    """Touch the Articulated entities with the lines of the viewers: a pressing line is a contact and a push at the
+    point hit, a grabbing one holds the point it first touches and draws it toward the finger"""
 
     NODE_TYPE = "RayHit"
     PHASES = (PHASE_UPDATE,)
-    COMPONENTS: ClassVar[dict] = {"Viewer": VIEWER_TYPE, "Articulated": ARTICULATED, "JointCapsules": JOINT_CAPSULES,
-                                  "JointForces": JOINT_FORCES, "Dents": DENTS, "Contacts": CONTACTS,
-                                  "LocalToWorld": {}}
+    COMPONENTS: ClassVar[dict] = {"Viewer": VIEWER_TYPE, "ViewerHold": VIEWER_HOLD, "Articulated": ARTICULATED,
+                                  "JointCapsules": JOINT_CAPSULES, "JointForces": JOINT_FORCES, "Dents": DENTS,
+                                  "JointGrabs": JOINT_GRABS, "Contacts": CONTACTS, "LocalToWorld": {}}
     PROPERTIES: ClassVar[dict] = {
         "push": {"description": "Newtons a touch pushes along its line", "data_type": "f64", "default_value": 12.0},
         "reach": {"description": "Metres added to each capsule's radius for touching (0: the skin)",
@@ -172,35 +188,89 @@ class RayHitSystem(SystemNode):
     def run(self, world: World, ctx: Context) -> None:
         bodies = world.view("Articulated", "JointCapsules", "LocalToWorld")
         ids = world.ids(bodies)
-        lacking = ids[~world.has("Contacts")[bodies]]
-        if len(lacking):
-            world.add(lacking, "Contacts")
+        for name in ("Contacts", "JointGrabs"):
+            lacking = ids[~world.has(name)[bodies]]
+            if len(lacking):
+                world.add(lacking, name)
         joint, point = world.col("Contacts", "joint"), world.col("Contacts", "point")
         viewer, since = world.col("Contacts", "viewer"), world.col("Contacts", "since")
         before = {(int(row), int(viewer[row, k])): float(since[row, k])
                   for row in bodies.tolist() for k in range(MAX_FORCES) if joint[row, k] >= 0}
         joint[bodies] = -1
-        touching = world.view("Viewer")
-        touching = touching[world.col("Viewer", "touch")[touching] > 0]
+        world.col("JointGrabs", "joint")[bodies] = -1
+        viewers = world.view("Viewer")
+        touch = world.col("Viewer", "touch")[viewers]
+        let_go = viewers[(touch != GRAB) & world.has("ViewerHold")[viewers]]
+        if len(let_go):
+            world.remove(world.ids(let_go), "ViewerHold")
+        touching = viewers[touch > 0]
         touching = touching[np.argsort(world.col("Viewer", "number")[touching], kind="stable")]
+        row_of = dict(zip(ids.tolist(), bodies.tolist()))
         filled = dict.fromkeys(bodies.tolist(), 0)
+        grabs = dict.fromkeys(bodies.tolist(), 0)
         for v in touching.tolist():
-            hit = self._nearest(world, bodies, world.col("Viewer", "origin")[v].astype(np.float64),
-                                world.col("Viewer", "dir")[v].astype(np.float64))
-            if hit is None:
-                continue
-            row, j, at, along = hit
-            k = filled[row]
-            if k >= MAX_FORCES:
-                continue
-            filled[row] = k + 1
+            origin = world.col("Viewer", "origin")[v].astype(np.float64)
+            direction = world.col("Viewer", "dir")[v].astype(np.float64)
             number = int(world.col("Viewer", "number")[v])
+            if world.col("Viewer", "touch")[v] == GRAB:
+                held = self._held(world, v, bodies, origin, direction, row_of)
+                if held is None or grabs[held[0]] >= MAX_GRABS or filled[held[0]] >= MAX_FORCES:
+                    continue
+                row, j, at, in_joint, finger = held
+                slot = grabs[row]
+                grabs[row] = slot + 1
+                world.col("JointGrabs", "joint")[row, slot] = j
+                world.col("JointGrabs", "point")[row, slot] = in_joint
+                world.col("JointGrabs", "to")[row, slot] = finger
+            else:
+                hit = self._nearest(world, bodies, origin, direction)
+                if hit is None or filled[hit[0]] >= MAX_FORCES:
+                    continue
+                row, j, at, along, _ = hit
+                self._push(world, int(world.ids(np.array([row]))[0]), j, at, along * self.push)
+            k = filled[row]
+            filled[row] = k + 1
             joint[row, k], point[row, k], viewer[row, k] = j, at, number
             since[row, k] = before.get((row, number), ctx.now)
-            self._push(world, int(world.ids(np.array([row]))[0]), j, at, along * self.push)
+
+    def _held(self, world: World, v: int, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray,
+              row_of: dict[int, int]) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None:
+        """What grabbing viewer ``v`` holds: the entity's row, the joint, the point (where it is now, the model's
+        frame; and in the joint's frame) and the finger (the model's frame); or None (it holds nothing). The hold is
+        taken where the grab begins."""
+        viewer_id = int(world.ids(np.array([v]))[0])
+        if not world.has("ViewerHold")[v]:
+            hit = self._nearest(world, bodies, origin, direction)
+            if hit is None:
+                world.add(viewer_id, "ViewerHold")  # began off the bodies: holds nothing till the finger is lifted
+                return None
+            row, j, at, _, distance = hit
+            a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
+            turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
+            world.add(viewer_id, "ViewerHold", entity=int(world.ids(np.array([row]))[0]), joint=j,
+                      point=quat_rotate(turn * CONJUGATE, at - a), distance=distance)
+        j = int(world.col("ViewerHold", "joint")[v])
+        entity = int(world.col("ViewerHold", "entity")[v])
+        row = row_of.get(entity)
+        if j < 0 or row is None:
+            return None
+        held = world.col("ViewerHold", "point")[v].astype(np.float64)
+        size = max(float(np.linalg.norm(direction)), 1e-9)
+        finger = origin + direction / size * float(world.col("ViewerHold", "distance")[v])
+        a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
+        turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
+        return row, j, a + quat_rotate(turn, held), held, self._to_model(world, row, finger)
+
+    @staticmethod
+    def _to_model(world: World, row: int, at: np.ndarray) -> np.ndarray:
+        """``at`` (the world's frame) in the frame of the model of ``row`` (its ``LocalToWorld``, a uniform scale)."""
+        rot = world.col("LocalToWorld", "rot")[row].astype(np.float64)
+        s = max(float(world.col("LocalToWorld", "scale")[row, 0]), 1e-9)
+        return quat_rotate(rot * CONJUGATE, at - world.col("LocalToWorld", "pos")[row]) / s
 
     def _nearest(self, world: World, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray):
-        """(row, joint, point and direction in the model's frame) of the capsule the line enters first, or None."""
+        """(row, joint, point and direction in the model's frame, metres along the line in the world's frame) of the
+        capsule the line enters first, or None."""
         size = float(np.linalg.norm(direction))
         if size < 1e-9:
             return None
@@ -214,7 +284,7 @@ class RayHitSystem(SystemNode):
             n = int(count[row])
             if n == 0:
                 continue
-            inverse = rot[row].astype(np.float64) * np.array([-1.0, -1.0, -1.0, 1.0])
+            inverse = rot[row].astype(np.float64) * CONJUGATE
             s = max(float(scale[row, 0]), 1e-9)  # a uniform scale
             o = quat_rotate(inverse, origin - pos[row]) / s
             d = quat_rotate(inverse, direction / size)
@@ -224,7 +294,7 @@ class RayHitSystem(SystemNode):
             enter = line_capsules(o, d, start, end, reach)
             j = int(np.argmin(enter))
             if enter[j] * s < best:
-                best, found = enter[j] * s, (row, j, o + enter[j] * d, d)
+                best, found = enter[j] * s, (row, j, o + enter[j] * d, d, enter[j] * s)
         return found
 
     @staticmethod

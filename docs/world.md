@@ -179,7 +179,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `Articulated` | persist | `model`: a number of `models`. Gives `JointTargets` and `JointPose` too |
 | `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
 | `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
-| `JointGrabs` | (none: written at every tick a finger holds) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
+| `JointGrabs` | (none: written at every tick; `RayHit` gives it to every `Articulated` entity and writes the viewers' grabs) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` f32[256, 3] (the capsule's end in the joint's frame), `radius` f32[256], `touch` u8[256], `count` |
 | `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
@@ -323,7 +323,8 @@ A page sends what the person in front of it does; the world turns it into contac
 same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
 
 - `Viewers` (update) takes on its input `viewer` (f32[12], a row per viewer, in the world's frame): number, eye x y z,
-  touch (1 while a finger presses), the line under the finger (origin x y z, direction x y z), 0. Each viewer is an
+  touch (1 while a finger presses, 2 while it grabs, 0 else), the line under the finger (origin x y z, direction x y
+  z), 0. Each viewer is an
   entity with `Viewer` (`number`, `touch`, `origin`, `dir`, `seen`) and `LocalTransform` at the eye, and `Renderable`
   of the kind named by the property `kind` (`viewer`) when the resource table has it. A viewer silent for `timeout`
   (2) seconds is taken out. These entities belong to a run: `Viewer` is not persist.
@@ -335,6 +336,13 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   the page draws the dent. The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
   f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
+- A grabbing line (touch 2) holds the point it enters first where the grab begins: `ViewerHold` on the viewer
+  (`entity` u32, `joint` i16, `point` f32[3] in the joint's frame, `distance` f32: metres along the line). At each
+  tick after, the finger is that far along the line, wherever the line has gone (a drag on a screen moves it on a
+  sphere about the eye; a phone moved carries it), and `RayHit` writes it to the entity's `JointGrabs` (by the
+  viewers' numbers, 2 at most) and to its `Contacts` (the point where it is now), with no push and no dent. A grab
+  that begins off the bodies holds nothing until the finger is lifted; touch 0 or 1 lets go. A press that goes on as
+  a grab keeps its `since` (one touch). How a page tells a grab from a press (a long press, a button) is the page's.
 - A system reacts to a new touch by its `since` (read `Contacts` with a `Query`).
 
 ### Gaze
