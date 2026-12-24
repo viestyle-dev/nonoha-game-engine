@@ -35,6 +35,8 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   assert.equal(b.expressions.length, 0);
   assert.equal(b.wet, 0);
   assert.deepEqual(b.dents, []);
+  near(a.root, [0.012, -0.034, 0.0056], 1e-7); // metres, less than a millimetre kept
+  near(b.root, [0, 0, 0]);
 });
 
 test('readPoseBundle reads a bundle that does not start on a multiple of 8, and refuses a broken one', () => {
@@ -107,11 +109,41 @@ test('PoseRig writes rest × pose on the bones and puts the rest back', () => {
   near(bones[0].quaternion.toArray(), rest.toArray(), 1e-6);
 });
 
+test('PoseTrack takes the root offset between the two bundles around a time', () => {
+  const track = new PoseTrack();
+  track.push({ tick: 0, time: 1, rows: new Map([[9, { model: 0, count: 1, root: [0, 0.01, 0], rot: Float32Array.from([0, 0, 0, 1]) }]]) });
+  track.push({ tick: 1, time: 2, rows: new Map([[9, { model: 0, count: 1, root: [0.02, 0.03, 0], rot: Float32Array.from([0, 0, 0, 1]) }]]) });
+  const root = [0, 0, 0];
+  track.sample(9, 1.25, new Float32Array(4), root);
+  near(root, [0.005, 0.015, 0]);
+});
+
+test('PoseRig puts a root its offset off its rest place, taken from the model frame into its parent frame', () => {
+  const top = new THREE.Group();
+  top.rotation.y = Math.PI; // a page turns a model that faces -Z half round
+  const armature = new THREE.Group();
+  armature.scale.set(0.5, 0.5, 0.5);
+  const hips = new THREE.Bone();
+  hips.position.set(0, 1.8, 0);
+  const spine = new THREE.Bone();
+  top.add(armature); armature.add(hips); hips.add(spine);
+  const rig = new PoseRig([hips, spine], { roots: [0], top });
+  rig.apply(Float32Array.from([0, 0, 0, 1, 0, 0, 0, 1]), 2, [0.1, -0.02, 0.03]);
+  near(hips.position.toArray(), [-0.2, 1.76, -0.06], 1e-6); // turned back half round, scaled up twice
+  top.updateMatrixWorld(true);
+  near(hips.getWorldPosition(new THREE.Vector3()).toArray(), [0.1, 0.88, 0.03], 1e-6); // 0.9 at rest, 0.02 lower
+  rig.apply(Float32Array.from([0, 0, 0, 1]), 1); // no offset: left where it is
+  near(hips.position.toArray(), [-0.2, 1.76, -0.06], 1e-6);
+  rig.reset();
+  near(hips.position.toArray(), [0, 1.8, 0], 1e-6);
+});
+
 test('PoseRig.fromGltf takes the nodes of the joints in the joint table order', async () => {
   const { gltf, order } = JSON.parse(readFileSync(fixture('joints.json'), 'utf8'));
   const objects = gltf.nodes.map((node) => Object.assign(new THREE.Bone(), { name: node.name }));
   const rig = await PoseRig.fromGltf({ parser: { json: gltf, getDependency: async (kind, i) => (kind === 'node' ? objects[i] : null) } });
   assert.deepEqual(rig.bones.map((b) => b.name), order.map((i) => gltf.nodes[i].name));
+  assert.deepEqual(rig.roots.map((r) => r.bone.name), [gltf.nodes[order[0]].name]); // the joints with none above
 });
 
 test('facesBack tells a VRM 0.x model (it faces -Z) from a VRM 1.0 and a plain glTF', () => {

@@ -18,14 +18,26 @@ import pytest
 from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.anim import FLAG_LOOP, AnimationSystem
 from nonoha_game_engine.articulation import (
+    ARMATURE,
+    CLEARANCE_BAND,
+    CLEARANCE_SPEED,
+    CONTACT_CORE,
+    DEFAULT_CLEARANCE,
     MAX_JOINTS,
+    SKEW_PARTS,
+    SKEW_SIGNS,
     ArticulationSystem,
     Body,
     BodyValues,
     Solver,
+    blend_rotations,
+    capsules_apart,
+    clearance_push,
     model_to_rest,
     quat_mul,
     quat_rotate,
+    rotation_of,
+    turned_by,
     unit_rotations,
 )
 from nonoha_game_engine.ecs import World
@@ -35,6 +47,7 @@ from nonoha_game_engine.skeleton import (
     model_table,
     read_gltf,
     read_joint_table,
+    skin_points,
 )
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
 
@@ -237,10 +250,37 @@ def test_a_vrm_0_model_is_turned_half_round_to_face_plus_z():
     ({"gravity": {"spring": 1.5}}, "gravity.spring"),
     ({"gains": {"spring": [1]}}, "gains.spring"),
     ({"radii": {"other": 0}}, "radii.other"),
+    ({"bone_gains": ["head"]}, "'bone_gains'"),
+    ({"bone_gains": {"": [1, 1]}}, "'bone_gains'"),
+    ({"bone_gains": {"head": [12]}}, "bone_gains.head"),
+    ({"contacts": "arms"}, "'contacts'"),
+    ({"contacts": [[["Hand"]]]}, "'contacts'"),
+    ({"contacts": [[["Hand"], []]]}, "'contacts'"),
+    ({"fit": 1.5}, "fit"),
 ])
 def test_body_values_refuse(entry, message):
     with pytest.raises(ValueError, match=message):
         BodyValues.read(entry)
+
+
+def test_bone_gains_give_the_humanoid_bones_with_a_part_their_own_spring_the_first_part_written_first():
+    table = joint_table(model_doc())
+    plain = Body(table, BodyValues.read({}))
+    body = Body(table, BodyValues.read({"bone_gains": {"hea": [12, 0.5], "head": [2, 1], "Hair": [12, 1]}}))
+    assert body.kp[HEAD] == pytest.approx(plain.kp[HEAD] * 9.0)  # (12 / 4)², 4 Hz the humanoid kind's
+    assert body.kd[HEAD] == pytest.approx(plain.kd[HEAD] * 3.0 * 0.5)  # 2 ζ ω: ω three times, ζ half
+    assert body.kp[SPINE] == plain.kp[SPINE] and body.kd[SPINE] == plain.kd[SPINE]  # "spine" has no part
+    assert body.kp[HAIR] == plain.kp[HAIR]  # a spring joint is not a humanoid bone: its kind's spring
+
+
+def test_a_stiffer_head_swings_less_from_its_target_when_the_spine_turns():
+    swings = []
+    for values in ({}, {"bone_gains": {"head": [12, 1]}}):
+        solver = Solver(Body(joint_table(model_doc()), BodyValues.read(values)), HZ)
+        targets = np.zeros((solver.body.size, 4))
+        targets[SPINE] = about_z(46)  # the spine turns at once; the head's target is its rest
+        swings.append(max(angle(pose[HEAD]) for pose in run(solver, 1.0, targets)))
+    assert swings[1] < 0.5 * swings[0]
 
 
 # -- the solver --
@@ -252,6 +292,17 @@ def test_rest_pose_holds_and_springs_hang_by_the_part_of_gravity_given(solver):
     last = run(heavy, 2.0)[-1]
     assert angle(last[RIBBON]) > 5.0  # the ribbon (out to the side) sags under its weight
     assert max(angle(last[j]) for j in (SPINE, HEAD)) < 3.0  # the head holds against the ribbon's weight
+
+
+def test_the_root_turns_to_its_target_and_carries_the_joints_above_it(solver):
+    targets = np.zeros((solver.body.size, 4))
+    targets[:, 3] = 1.0
+    targets[0] = about_z(20)  # the hips, the root
+    last = run(solver, 1.0, targets)[-1]
+    assert angle(last[0]) == pytest.approx(20.0, abs=0.01)  # the pose gives the root's turn
+    assert angle(last[SPINE]) < 1.0  # the spine keeps its target relative to the hips
+    _, rotations = solver.frames()
+    assert angle(rotations[SPINE]) == pytest.approx(20.0, abs=1.0)  # and turns with them in the model's frame
 
 
 def test_joint_follows_its_target(solver):
@@ -336,10 +387,61 @@ def press_hair(max_bend: float, newtons: float = 12.0) -> tuple[int, float]:
 
 def test_a_force_on_a_light_body_is_scaled_down_to_max_bend_and_the_solver_stays_stable(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT where it runs when it goes unstable
-    assert press_hair(0.0)[0] > 0  # as given, 12 N on 22 g of hair: MuJoCo puts the body back at rest
+    assert press_hair(0.0)[1] > 150.0  # as given, 12 N on 22 g of hair flings it round
+    assert press_hair(0.0, 200.0)[0] > 0  # and 200 N makes MuJoCo put the body back at rest
     for newtons in (12.0, 50.0):
         resets, most = press_hair(0.5, newtons)
         assert resets == 0 and 10.0 < most < 60.0  # it bends, within about twice max_bend (the spring overshoots)
+
+
+def strand_doc(links: int) -> dict:
+    """``model_doc`` with its hair a strand of ``links`` spring joints of 9 cm hung from the head (and a tip no vertex
+    follows)."""
+    doc = model_doc()
+    nodes = doc["nodes"]
+    first = len(nodes)
+    nodes[4]["children"] = [first]
+    nodes.extend({"name": f"Strand{k}", "translation": [0.0, -0.09, -0.01] if k else [0.0, 0.1, -0.05],
+                  "children": [first + k + 1]} for k in range(links))
+    nodes.append({"name": "StrandTip", "translation": [0.0, -0.09, 0.0]})
+    doc["skins"][0]["joints"] = list(range(1, len(nodes)))
+    doc["extensions"]["VRMC_springBone"] = {
+        "springs": [{"joints": [{"node": 4}, *({"node": first + k} for k in range(links + 1))]}]}
+    return doc
+
+
+def test_a_spring_joint_has_an_armature_of_the_inertia_it_carries_and_keeps_its_frequency_and_ratio():
+    body = Body(joint_table(model_doc()), BodyValues.read({}))
+    carried = body.armature[HAIR]
+    assert carried > 0.0 and body.armature[HEAD] == 0.0 and body.armature[SPINE] == 0.0
+    omega = 2.0 * math.pi * 1.5  # the spring kind's 1.5 Hz, ratio 0.3
+    assert body.kp[HAIR] == pytest.approx(2.0 * carried * omega**2)  # sized for what it carries and the armature
+    assert body.kd[HAIR] == pytest.approx(2.0 * 0.3 * 2.0 * carried * omega)
+    assert f'<joint name="j{HAIR}" type="ball"' in body.mjcf(1.0 / HZ)
+    assert f'armature="{carried:.9g}"' in body.mjcf(1.0 / HZ)
+
+
+def shake_head(armature: float, monkeypatch) -> int:
+    """The resets of 10 s of ticks of 1/60 s of a model with a strand of 5 links of hair and a person's range, its head
+    turned to ±80° (held at its edge) every 0.25 s and pushed back at 12 N every 0.75 s, the spring kind's armature
+    ``armature``."""
+    monkeypatch.setitem(ARMATURE, "spring", armature)
+    solver = Solver(Body(joint_table(strand_doc(5)), BodyValues.read({"limits": True})), HZ)
+    n = solver.body.size
+    for k in range(round(10.0 * HZ)):
+        targets, forces = np.zeros((n, 4)), np.zeros((n, 3))
+        targets[HEAD] = about_z(80.0 if (k // 15) % 2 else -80.0)
+        if (k // 45) % 2:
+            forces[HEAD] = (0.0, 0.0, -12.0)
+        solver.advance(1.0 / HZ, targets, forces, 4)
+    return solver.resets
+
+
+def test_a_strand_of_hair_on_a_head_shaken_to_its_edge_stays_stable_with_its_armature(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT where it runs when it goes unstable
+    share = ARMATURE["spring"]
+    assert shake_head(0.0, monkeypatch) > 0  # without: the strand swings ever faster and the body is put back at rest
+    assert shake_head(share, monkeypatch) == 0
 
 
 def test_a_force_is_scaled_so_no_joint_from_it_up_is_held_more_than_max_bend(solver):
@@ -358,13 +460,21 @@ def test_a_force_is_scaled_so_no_joint_from_it_up_is_held_more_than_max_bend(sol
     assert solver.bounded(HAIR, point, np.array([0.0, 0.0, -12.0]), 0.0) == pytest.approx([0.0, 0.0, -12.0])
 
 
-def test_time_is_solved_in_steps_and_the_time_beyond_the_limit_is_dropped(solver):
+def test_a_tick_is_solved_whole_in_equal_steps_and_the_time_beyond_the_limit_is_dropped(solver):
     targets, forces = np.zeros((solver.body.size, 4)), np.zeros((solver.body.size, 3))
-    assert solver.advance(0.05, targets, forces, 4) == 3
-    assert solver.advance(0.01, targets, forces, 4) == 0
-    assert solver.advance(0.01, targets, forces, 4) == 1  # 0.02 s carried: one step of 1/60 s
-    assert solver.advance(1.0, targets, forces, 4) == 4
-    assert solver.carry < solver.h
+    solved = lambda dt: (solver.data.time, solver.advance(dt, targets, forces, 4), solver.data.time)
+    before, steps, after = solved(0.05)
+    assert steps == 3 and after - before == pytest.approx(0.05)  # three steps of 1/60 s
+    before, steps, after = solved(1 / 60)
+    assert steps == 1 and after - before == pytest.approx(1 / 60)
+    for _ in range(3):  # a world of 44 ticks a second: two steps of 1/88 s each tick, none carried on
+        before, steps, after = solved(1 / 44)
+        assert steps == 2 and after - before == pytest.approx(1 / 44)
+    before, steps, after = solved(0.01)
+    assert steps == 1 and after - before == pytest.approx(0.01)  # less than a step: solved in one shorter step
+    assert solver.advance(0.0, targets, forces, 4) == 0
+    before, steps, after = solved(1.0)
+    assert steps == 4 and after - before == pytest.approx(4 * solver.h)  # the time beyond 4 steps is dropped
 
 
 # -- the node --
@@ -392,7 +502,7 @@ def world_of(tmp_path):
         worlds.drop(world_id, entry)
 
 
-def tick(node: ArticulationSystem, world_id: int, entry, ticks: int = 1):
+def tick(node: AnimationSystem | ArticulationSystem, world_id: int, entry, ticks: int = 1):
     for _ in range(ticks):
         entry.ctx.tick += 1
         entry.ctx.dt = 1.0 / HZ
@@ -541,3 +651,336 @@ def test_node_plays_the_joint_tracks_of_the_animator_clip_and_warns_once_for_a_j
     assert angle(pose[SPINE]) == pytest.approx(30.0, abs=3.0)
     assert sum("'tail'" in r.getMessage() for r in caplog.records) == 1
     assert node.errors == 0
+
+
+def test_blend_rotations_goes_the_short_way_and_stays_unit():
+    a, b = np.array([about_z(0)]), -np.array([about_z(40)])  # the same turn as about_z(40), written the long way round
+    half = blend_rotations(a, b, 0.5)
+    assert angle(half[0]) == pytest.approx(20.0, abs=0.5)
+    assert np.linalg.norm(half[0]) == pytest.approx(1.0)
+
+
+def test_node_refuses_a_fade_below_0():
+    node = ArticulationSystem("articulation")
+    with pytest.raises(ValueError, match="fade"):
+        node.set_properties({"fade": -0.5})
+    node.set_properties({"fade": 0.8})
+    assert node.fade == 0.8
+
+
+def spine_after_a_change(world_of, fade: float) -> list[float]:
+    """The spine's target (degrees) each tick after the Animator changes from a clip holding it at 0° to one holding it
+    at 40°, with ``fade`` seconds of fading (the world's time goes on 1/60 s a tick)."""
+    world_id, entry = world_of()
+    data = entry.ctx.data_dir
+    (data / "anims").mkdir(exist_ok=True)  # the same data folder for each world of the test
+    for name, degrees in (("stand", 0), ("bow", 40)):
+        (data / "anims" / f"{name}.anim.json").write_text(json.dumps({"format": 1, "duration": 1.0, "tracks": [
+            {"joint": "spine", "interp": "nlerp", "times": [0], "values": [about_z(degrees)]}]}))
+    (data / "resources.json").write_text(json.dumps({"format": 1, "kinds": ["none"], "anims": ["stand", "bow"],
+                                                     "models": [{"name": "m", "file": "models/m.vrm"}]}))
+    requests.load_resources(entry.ctx)
+    node = ArticulationSystem("articulation")
+    node.set_properties({"fade": fade, "max_turn": 0.0})  # the fade alone
+    animation = AnimationSystem("animation")
+    clock = {"tick": 0}
+
+    def tick_on(system, ticks: int = 1) -> None:
+        for _ in range(ticks):
+            clock["tick"] += 1
+            entry.ctx.tick, entry.ctx.dt, entry.ctx.now = clock["tick"], 1.0 / HZ, clock["tick"] / HZ  # the World's
+            system.inputs["step"].dispatch(make_step(world_id, entry.epoch, clock["tick"], PHASE_UPDATE,
+                                                     clock["tick"] / HZ, 1.0 / HZ))
+
+    for system in (animation, node):  # the first steps register the types
+        tick_on(system)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    world.add(e, "Animator", clip=0, flags=FLAG_LOOP)
+    tick_on(node, 30)
+    row = int(world.indices(e)[0])
+    world.col("Animator", "clip")[row], world.col("Animator", "t0")[row] = 1, clock["tick"] / HZ  # it starts now
+    seen = []
+    for _ in range(90):
+        tick_on(node)
+        seen.append(angle(world.col("JointTargets", "rot")[row, SPINE]))
+    return seen
+
+
+def test_a_changed_clip_fades_into_the_targets_over_fade_seconds_without_a_jump(world_of):
+    faded = spine_after_a_change(world_of, 1.0)
+    steps = np.diff([0.0, *faded])
+    assert faded[0] < 1.0  # it starts from the clip before
+    assert faded[29] == pytest.approx(20.0, abs=1.5)  # half way at half the fade (smoothstep)
+    assert faded[-1] == pytest.approx(40.0, abs=1e-3)  # the clip's own target after the fade
+    assert (steps >= -1e-6).all() and steps.max() < 1.1  # never back, and at most 1.5 × 40° / 60 a tick
+    at_once = spine_after_a_change(world_of, 0.0)
+    assert at_once[0] == pytest.approx(40.0, abs=1e-3)  # 0: the jump as before
+
+
+# -- contacts --
+
+def arm_doc() -> dict:
+    """A glTF of a trunk (hips > spine > chest > neck and shoulders) with a left arm out to the side in the T pose
+    (upper arm 25 cm, lower arm 22 cm, hand 6 cm, a finger 4 cm), with VRM 1.0 humanoid names."""
+    nodes = [
+        {"name": "Hips", "translation": [0, 1, 0], "children": [1]},
+        {"name": "Spine", "translation": [0, 0.15, 0], "children": [2]},
+        {"name": "Chest", "translation": [0, 0.15, 0], "children": [3, 8, 9]},
+        {"name": "Shoulder.L", "translation": [0.05, 0.15, 0], "children": [4]},
+        {"name": "UpperArm.L", "translation": [0.1, 0, 0], "children": [5]},
+        {"name": "LowerArm.L", "translation": [0.25, 0, 0], "children": [6]},
+        {"name": "Hand.L", "translation": [0.22, 0, 0], "children": [7]},
+        {"name": "Index.L", "translation": [0.06, 0, 0], "children": [10]},
+        {"name": "Neck", "translation": [0, 0.2, 0]},
+        {"name": "Shoulder.R", "translation": [-0.05, 0.15, 0]},
+        {"name": "IndexTip.L", "translation": [0.04, 0, 0]},
+    ]
+    bones = {"hips": 0, "spine": 1, "chest": 2, "leftShoulder": 3, "leftUpperArm": 4, "leftLowerArm": 5,
+             "leftHand": 6, "leftIndexProximal": 7, "neck": 8, "rightShoulder": 9}
+    return {"asset": {"version": "2.0"}, "nodes": nodes, "skins": [{"joints": list(range(11))}],
+            "extensions": {"VRMC_vrm": {"humanoid": {"humanBones": {b: {"node": n} for b, n in bones.items()}}}}}
+
+
+ARM_AT = {4: (0.15, 1.45, 0.0), 6: (0.62, 1.45, 0.0), 7: (0.68, 1.45, 0.0)}  # rest positions of nodes of arm_doc
+
+
+def ring(center_x: tuple[float, float], radius: float, count: int = 16) -> np.ndarray:
+    """``count`` points (model frame) around the line y 1.45, z 0, spread along x from ``center_x[0]`` to
+    ``center_x[1]``, at ``radius`` from it."""
+    k = np.arange(count)
+    turn = 2.0 * np.pi * k / count
+    return np.stack([np.linspace(*center_x, count), 1.45 + radius * np.cos(turn), radius * np.sin(turn)], axis=1)
+
+
+def with_skin(doc: dict, points: dict[int, np.ndarray]) -> tuple[dict, bytes]:
+    """``doc`` with a skinned mesh whose vertices ``points[node]`` (model frame) follow that joint node alone, and the
+    skin's inverse bind matrices (each joint's rest position, its rotation the identity); and its bytes."""
+    nodes = list(points)
+    positions = np.concatenate([points[n] for n in nodes]).astype("<f4")
+    joints = np.concatenate([np.tile([n, 0, 0, 0], (len(points[n]), 1)) for n in nodes]).astype("<u1")
+    weights = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype="<f4"), (len(positions), 1))
+    binds = np.tile(np.eye(4, dtype="<f4"), (len(doc["nodes"]), 1, 1))
+    for n, at in ARM_AT.items():
+        binds[n][:3, 3] = -np.asarray(at)  # column-major: the translation is the last column
+    blobs = [positions.tobytes(), joints.tobytes(), weights.tobytes(), binds.transpose(0, 2, 1).tobytes()]
+    views, offset = [], 0
+    for blob in blobs:
+        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(blob)})
+        offset += len(blob)
+    count = len(positions)
+    accessors = [{"bufferView": 0, "componentType": 5126, "count": count, "type": "VEC3"},
+                 {"bufferView": 1, "componentType": 5121, "count": count, "type": "VEC4"},
+                 {"bufferView": 2, "componentType": 5126, "count": count, "type": "VEC4"},
+                 {"bufferView": 3, "componentType": 5126, "count": len(binds), "type": "MAT4"}]
+    skins = [{**doc["skins"][0], "inverseBindMatrices": 3}]
+    return {**doc, "nodes": [*doc["nodes"], {"name": "Body", "mesh": 0, "skin": 0}], "skins": skins,
+            "buffers": [{"byteLength": offset}], "bufferViews": views, "accessors": accessors,
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}]}]}, \
+        b"".join(blobs)
+
+
+def test_a_body_without_contacts_has_no_contact_bodies():
+    body = Body(joint_table(arm_doc()), BodyValues.read({}))
+    assert body.contact_pairs == ()
+    assert "<geom" not in body.mjcf(1.0 / HZ) and "<contact>" not in body.mjcf(1.0 / HZ)
+
+
+def test_contacts_pair_the_arm_with_the_trunk_but_not_a_joint_with_its_parent_nor_bodies_touching_at_rest():
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    body = Body(table, BodyValues.read({"contacts": True}))
+    assert (joint["hips"], joint["leftLowerArm"]) in body.contact_pairs
+    assert (joint["chest"], joint["leftHand"]) in body.contact_pairs
+    assert (joint["chest"], joint["leftUpperArm"]) in body.contact_pairs
+    assert all(joint["neck"] not in pair and joint["leftShoulder"] not in pair for pair in body.contact_pairs)
+    assert Body(table, BodyValues.read({"contacts": [[["UpperArm"], ["LowerArm"]]]})).contact_pairs == ()  # parent
+    assert f'<pair geom1="g{joint["hips"]}" geom2="g{joint["leftLowerArm"]}"' in body.mjcf(1.0 / HZ)
+    fat = Body(table, BodyValues.read({"contacts": True, "radii": {"humanoid": 0.12}}))
+    assert (joint["spine"], joint["leftUpperArm"]) not in fat.contact_pairs  # 21 cm apart at rest: touching
+    assert (joint["spine"], joint["leftLowerArm"]) in fat.contact_pairs
+
+
+def turn_arm_into_trunk(values: dict, degrees: float) -> float:
+    """How deep (metres) the left arm is in the trunk the most over the last second of 2 s of its upper arm's target
+    turned ``degrees`` about Y (the arm swung back through the chest)."""
+    table = joint_table(arm_doc())
+    solver = Solver(Body(table, BodyValues.read(values)), HZ)
+    measured = Body(table, BodyValues.read({"contacts": True}))
+    targets = np.zeros((solver.body.size, 4))
+    half = math.radians(degrees) / 2
+    targets[table.humanoid["leftUpperArm"]] = (0.0, math.sin(half), 0.0, math.cos(half))
+    deepest = 0.0
+    for k in range(round(2.0 * HZ)):
+        solver.advance(1.0 / HZ, targets, np.zeros((solver.body.size, 3)), 4)
+        if k >= HZ:
+            deepest = max(deepest, measured.deepest_contact(*solver.frames())[0])
+    return deepest
+
+
+def test_contacts_push_an_arm_turned_into_the_trunk_out_toward_its_surface():
+    # the target holds the upper arm 3.1 cm and 4.4 cm into the chest; MuJoCo's contacts are soft against the drive
+    assert turn_arm_into_trunk({}, 165.0) > 0.03 and turn_arm_into_trunk({}, 170.0) > 0.04
+    assert turn_arm_into_trunk({"contacts": True, "clearance": None}, 165.0) < 0.025
+    assert turn_arm_into_trunk({"contacts": True, "clearance": None}, 170.0) < 0.033
+    # with held targets (the default) the upper arm, the top of its chain, is not held, and its contacts push only below
+    # their core: what its own target puts into the chest is held back less (the price of no jerk when a hand meets it)
+    assert 0.025 < turn_arm_into_trunk({"contacts": True}, 170.0) < turn_arm_into_trunk({}, 170.0)
+
+
+# -- clearance --
+
+def about_y(degrees: float) -> tuple[float, float, float, float]:
+    half = math.radians(degrees) / 2
+    return (0.0, math.sin(half), 0.0, math.cos(half))
+
+
+FOREARM_IN = (-80.0, -151.9)  # the upper arm forward, the forearm and hand pointed at the chest: the hand 3.7 cm in
+
+
+def bend_hand_into_trunk(values: dict, sweep: float = 0.0) -> tuple[float, float, list[np.ndarray]]:
+    """Over 2 s of the left upper arm's target turned forward and the lower arm's bent toward the chest (``FOREARM_IN``;
+    over the first ``sweep`` seconds from straight): how deep (metres) the lower arm and hand are in the trunk the most
+    over the last second, and the upper arm; and the targets the solver drove the joints toward, each tick."""
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    solver = Solver(Body(table, BodyValues.read(values)), HZ)
+    measured = Body(table, BodyValues.read({"contacts": True}))
+    held, upper, driven = 0.0, 0.0, []
+    for k in range(round(2.0 * HZ)):
+        share = min(1.0, k / (sweep * HZ)) if sweep > 0 else 1.0
+        targets = np.zeros((solver.body.size, 4))
+        targets[:, 3] = 1.0
+        targets[joint["leftUpperArm"]] = about_y(FOREARM_IN[0])
+        targets[joint["leftLowerArm"]] = about_y(FOREARM_IN[1] * share)
+        solver.advance(1.0 / HZ, targets, np.zeros((solver.body.size, 3)), 4)
+        driven.append(solver.driven.copy())
+        if k < HZ:
+            continue
+        positions, rotations = solver.frames()
+        ends = positions + quat_rotate(rotations, measured.contact_tip)
+        for a, b in measured.contact_pairs:
+            depth = float(measured.contact_radius[a] + measured.contact_radius[b]
+                          - capsules_apart(positions[a], ends[a], positions[b], ends[b]))
+            if joint["leftUpperArm"] in (a, b):
+                upper = max(upper, depth)
+            else:
+                held = max(held, depth)
+    return held, upper, driven
+
+
+def test_clearance_push_grows_smoothly_from_the_band_to_the_whole_depth():
+    apart = np.linspace(-0.05, 0.05, 2001)
+    push = clearance_push(apart, 0.02, 0.01)
+    assert (push[apart >= 0.03] == 0.0).all()
+    assert np.allclose(push[apart <= 0.01], 0.02 - apart[apart <= 0.01])  # the whole way to 2 cm apart
+    assert (apart + push >= 0.02 - 1e-12).all()  # never held nearer than the clearance
+    step = np.diff(push)
+    assert np.abs(step).max() <= (apart[1] - apart[0]) * 1.0001  # no jump; the slope at most 1
+    assert np.abs(np.diff(step)).max() < 1e-6  # nor a kink
+
+
+def test_turned_by_is_the_product_with_the_rotation_of_each_vector():
+    rng = np.random.default_rng(7)
+    q = unit_rotations(rng.normal(size=(6, 4)))
+    v = rng.normal(size=(6, 3)) * [[0.0], [1e-9], [0.05], [1.0], [3.0], [6.0]]  # none, tiny, a tick's turn, large
+    turned = turned_by(q, v)
+    assert np.allclose(turned, unit_rotations(quat_mul(q, rotation_of(v))), atol=1e-14)
+    assert np.allclose(turned[0], q[0]) and np.allclose(np.linalg.norm(turned, axis=1), 1.0)
+
+
+def test_a_row_times_the_skew_matrix_of_a_vector_is_their_cross_product():
+    rng = np.random.default_rng(3)
+    a, d = rng.normal(size=(5, 4, 3)), rng.normal(size=(5, 3))
+    assert np.allclose(a @ (d[:, SKEW_PARTS] * SKEW_SIGNS), np.cross(a, d[:, None, :]))
+
+
+def test_clearance_is_read_as_metres_or_null():
+    assert BodyValues.read({}).clearance == DEFAULT_CLEARANCE
+    assert BodyValues.read({"clearance": 0.03}).clearance == 0.03
+    assert BodyValues.read({"clearance": None}).clearance is None
+    for wrong in (-0.01, True, "1 cm"):
+        with pytest.raises(ValueError, match="clearance"):
+            BodyValues.read({"clearance": wrong})
+
+
+def test_the_chains_turning_a_body_out_are_the_joints_of_its_group_above_it():
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    body = Body(table, BodyValues.read({"contacts": True}))
+    assert body.contact_chains[joint["leftHand"]] == (joint["leftHand"], joint["leftLowerArm"], joint["leftUpperArm"])
+    assert body.contact_chains[joint["leftUpperArm"]] == (joint["leftUpperArm"],)  # the shoulder is not in the group
+    assert joint["chest"] not in body.contact_chains  # the second group is not turned
+
+
+def test_with_held_targets_the_solver_contacts_are_the_core_of_the_contact_bodies():
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    held = Body(table, BodyValues.read({"contacts": True}))
+    only_contacts = Body(table, BodyValues.read({"contacts": True, "clearance": None}))
+    assert held.held_bodies == {joint["leftHand"], joint["leftLowerArm"]}  # the upper arm is the top of its chain
+    for bone in ("leftHand", "leftUpperArm", "chest"):
+        radius = float(held.contact_radius[joint[bone]])
+        assert f'name="g{joint[bone]}" type="capsule"' in held.mjcf(1.0 / HZ)
+        assert f'size="{radius * CONTACT_CORE:.9g}"' in held.mjcf(1.0 / HZ)
+        assert f'size="{radius:.9g}"' in only_contacts.mjcf(1.0 / HZ)
+
+
+def test_held_targets_keep_a_hand_bent_into_the_trunk_out_of_it():
+    # without contacts the hand is 3.7 cm in; MuJoCo's contacts push it out only part of the way, the target still in
+    assert bend_hand_into_trunk({})[0] > 0.03
+    assert bend_hand_into_trunk({"contacts": True, "clearance": None})[0] > 0.005
+    assert bend_hand_into_trunk({"contacts": True})[0] == 0.0  # held DEFAULT_CLEARANCE off: not touching
+
+
+def test_held_targets_turn_no_faster_than_the_targets_and_the_clearance_speed():
+    # the forearm swept into the chest over 1 s: the held targets move on smoothly, no jump when the hand reaches it
+    *_, given = bend_hand_into_trunk({"contacts": True, "clearance": None}, sweep=1.0)
+    *_, held = bend_hand_into_trunk({"contacts": True}, sweep=1.0)
+
+    def most_step(driven: list[np.ndarray]) -> float:
+        q = np.array(driven)
+        dot = np.abs(np.sum(q[1:] * q[:-1], axis=2)).clip(0.0, 1.0)
+        return float((2.0 * np.arccos(dot)).max())
+
+    assert most_step(held) <= most_step(given) + CLEARANCE_SPEED / HZ * 1.01
+    assert bend_hand_into_trunk({"contacts": True}, sweep=1.0)[0] < CLEARANCE_BAND
+
+
+def test_frames_of_a_pose_carry_the_joints_below_a_turned_one():
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    body = Body(table, BodyValues.read({}))
+    pose = np.tile([0.0, 0.0, 0.0, 1.0], (body.size, 1))
+    pose[joint["leftUpperArm"]] = about_z(-90.0)  # the arm hangs down
+    positions, rotations = body.frames(pose)
+    rest, _ = body.frames()
+    assert positions[joint["leftHand"]] == pytest.approx([0.15, 1.45 - 0.47, 0.0])
+    assert angle(rotations[joint["leftHand"]]) == pytest.approx(90.0)
+    assert positions[joint["chest"]] == pytest.approx(rest[joint["chest"]])
+
+
+def test_skin_points_are_the_vertices_a_joint_follows_most_in_its_frame_at_rest():
+    doc, binary = with_skin(arm_doc(), {4: ring((0.17, 0.38), 0.04)})
+    found = skin_points(doc, [binary])
+    assert set(found) == {4}
+    assert np.abs(found[4] - (ring((0.17, 0.38), 0.04) - ARM_AT[4])).max() < 1e-6
+
+
+def test_contact_bodies_are_fitted_to_the_skin_and_a_hand_covers_its_fingers(tmp_path):
+    doc, binary = with_skin(arm_doc(), {4: ring((0.17, 0.38), 0.04), 6: ring((0.62, 0.67), 0.02),
+                                        7: ring((0.68, 0.72), 0.01)})
+    path = tmp_path / "arm.glb"
+    path.write_bytes(glb(doc, binary))
+    table = read_joint_table(path)
+    joint = table.humanoid
+    body = Body(table, BodyValues.read({"contacts": True}))
+    assert body.contact_radius[joint["leftUpperArm"]] == pytest.approx(0.04, abs=1e-4)
+    hand = joint["leftHand"]
+    assert body.contact_radius[hand] < 0.02  # the finger's thinner skin is half of its points
+    assert np.linalg.norm(body.contact_tip[hand]) == pytest.approx(0.098, abs=0.003)  # on to the finger's end
+    assert np.linalg.norm(body.tip[hand]) == pytest.approx(0.06)  # its mass stays the hand's own
+    assert all(joint["leftIndexProximal"] not in pair for pair in body.contact_pairs)  # covered by the hand
+    assert body.contact_radius[joint["leftLowerArm"]] == pytest.approx(0.035)  # no skin: its kind's radius
+

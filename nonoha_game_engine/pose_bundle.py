@@ -4,12 +4,13 @@ In the publish phase it reads ``JointPose`` (``articulation.py``) of every entit
 bundle on the output ``bundle`` (u8, its length the bundle's), then the step. A page reads it with
 ``static/nge-pose.js`` and draws the pose on the bones of the same model (the catalog's ``model_defs``).
 
-The bundle (little endian; ``FORMAT`` 2):
+The bundle (little endian; ``FORMAT`` 4):
 
 - the head, 16 bytes: tick u32, format u16, rows u16, time f64 (seconds since the world's first tick, the time of the
   signals, so a page places it on the clock it learns from them);
-- then each row: entity id u32, model u16 (a number of ``models``), joints u16, then for each joint its rotation
-  relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more);
+- then each row: entity id u32, model u16 (a number of ``models``), joints u16, then where its root joints stand off
+  their rest places (``JointPose.root``): f32 x, y, z (metres in the model's frame) and u32 0, then for each joint
+  its rotation relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more);
 - then the row's surface: expressions u8, dents u8, wetness u16 (steps of 1/65535), each expression's weight u8 (steps
   of 1/255), and each dent (12 bytes): joint u16, point i16 x, y, z (millimetres in the joint's frame), radius u16
   (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges); then zeros to a multiple of 8 bytes.
@@ -40,9 +41,11 @@ from .step import PHASE_PUBLISH
 from .system_node import SystemNode
 from .systems import Context
 
-FORMAT = 2
+FORMAT = 4
 HEAD = struct.Struct("<IHHd")
 ROW = struct.Struct("<IHH")
+ROOT = struct.Struct("<fffI")  # the root joints' offset x y z (m), 0: in steps of 1 mm, a root that moves slowly
+# jumped a millimetre at a time on a page, and so did the feet its legs hold on the floor
 SURFACE = struct.Struct("<BBH")
 DENT_ROW = struct.Struct("<HhhhHh")  # joint, point x y z (mm), radius (mm), depth (0.1 mm)
 ROT_STEPS = 32767
@@ -83,12 +86,15 @@ def surface_bytes(surface: Surface) -> bytes:
     return out + bytes(-len(out) % 8)
 
 
-def pose_bundle(tick: int, now: float, ids, models, poses, surfaces: Sequence[Surface] | None = None) -> bytes:
+def pose_bundle(tick: int, now: float, ids, models, poses, surfaces: Sequence[Surface] | None = None,
+                roots: Sequence[Sequence[float]] | None = None) -> bytes:
     """The bundle of one tick: ``poses`` holds, for each id, its joints' rotations (count × 4); ``surfaces`` its
-    surface (none: no expressions, dry, no dents)."""
+    surface (none: no expressions, dry, no dents); ``roots`` its root joints' offset (metres; none: 0)."""
     parts = [HEAD.pack(tick & 0xFFFFFFFF, FORMAT, len(ids), now)]
     for i, (entity, model, pose) in enumerate(zip(ids, models, poses)):
         parts.append(ROW.pack(int(entity) & 0xFFFFFFFF, int(model), len(pose)))
+        x, y, z = (float(v) for v in (roots[i] if roots is not None else (0.0, 0.0, 0.0)))
+        parts.append(ROOT.pack(x, y, z, 0))
         parts.append(quantize(pose).tobytes())
         parts.append(surface_bytes(surfaces[i] if surfaces is not None else Surface()))
     return b"".join(parts)
@@ -123,7 +129,8 @@ class PoseBundleNode(SystemNode):
         poses = [rot[row, :count] for row, count in zip(rows.tolist(), counts.tolist())]
         bundle = pose_bundle(self.step.tick, self.step.now, world.ids(rows).tolist(),
                              world.col("Articulated", "model")[rows].tolist(), poses,
-                             [self._surface(world, row) for row in rows.tolist()])
+                             [self._surface(world, row) for row in rows.tolist()],
+                             world.col("JointPose", "root")[rows].tolist())
         self._bundle.dispatch([np.frombuffer(bundle, dtype=np.uint8)])
 
     def _readable(self, world: World, name: str, spec: dict) -> bool:

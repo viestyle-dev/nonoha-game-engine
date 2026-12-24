@@ -3,19 +3,20 @@
 // gives it the bones of the model it loaded with its own three.js (GLTFLoader).
 //
 // The bundle (little endian): a head of 16 bytes (tick u32, format u16, rows u16, time f64: seconds since the world's
-// first tick, the time of the signals), then each row: entity id u32, model u16, joints u16, and per joint its
-// rotation relative to the rest rotation as i16 x, y, z, w in steps of 1/32767; then the row's surface: expressions u8,
+// first tick, the time of the signals), then each row: entity id u32, model u16, joints u16, where its root joints stand
+// off their rest places as f32 x, y, z (metres in the model's frame) and u32 0, and per joint its rotation relative to the
+// rest rotation as i16 x, y, z, w in steps of 1/32767; then the row's surface: expressions u8,
 // dents u8, wetness u16 (1/65535), each expression's weight u8 (1/255), each dent (joint u16, point i16 x y z in mm of
 // the joint's frame, radius u16 mm, depth i16 in 0.1 mm), and zeros to a multiple of 8 bytes.
 
-export const POSE_FORMAT = 2;
+export const POSE_FORMAT = 4;
 export const POSE_HEAD_BYTES = 16;
-export const POSE_ROW_BYTES = 8;
+export const POSE_ROW_BYTES = 24; // id, model, joints, the root's offset
 export const POSE_SURFACE_BYTES = 4;
 export const POSE_DENT_BYTES = 12;
 export const POSE_ROT_STEP = 1 / 32767;
 
-/** One bundle: { tick, time, rows: Map(id -> { model, count, rot: Float32Array(count * 4), expressions:
+/** One bundle: { tick, time, rows: Map(id -> { model, count, root: [x, y, z], rot: Float32Array(count * 4), expressions:
  * Float32Array, wet, dents: [{ joint, point: [x, y, z], radius, depth }] }) } (metres). Throws on another format or a
  * length that does not match the rows. */
 export function readPoseBundle(bytes) {
@@ -33,6 +34,7 @@ export function readPoseBundle(bytes) {
     const id = view.getUint32(at, true);
     const model = view.getUint16(at + 4, true);
     const joints = view.getUint16(at + 6, true);
+    const root = [view.getFloat32(at + 8, true), view.getFloat32(at + 12, true), view.getFloat32(at + 16, true)];
     at += POSE_ROW_BYTES;
     if (at + joints * 8 > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
     const rot = new Float32Array(joints * 4);
@@ -57,7 +59,7 @@ export function readPoseBundle(bytes) {
       });
     }
     at += padded;
-    rows.set(id, { model, count: joints, rot, expressions, wet, dents });
+    rows.set(id, { model, count: joints, root, rot, expressions, wet, dents });
   }
   if (at !== bytes.byteLength) throw new Error('the pose bundle has bytes after its rows');
   return { tick, time, rows };
@@ -122,9 +124,10 @@ export class PoseTrack {
     return this;
   }
 
-  /** Write the pose of entity `id` at engine time `time` into `out` (Float32Array, 4 per joint): between the two
-   * bundles around it, the first before them, the last after them. Returns its joints (0: no bundle has the id). */
-  sample(id, time, out) {
+  /** Write the pose of entity `id` at engine time `time` into `out` (Float32Array, 4 per joint), and its root's offset
+   * into `root` (3 numbers, metres; null: not written): between the two bundles around it, the first before them, the
+   * last after them. Returns its joints (0: no bundle has the id). */
+  sample(id, time, out, root = null) {
     let before = null;
     let after = null;
     for (const bundle of this.bundles) {
@@ -139,6 +142,7 @@ export class PoseTrack {
     const t = b === a ? 0 : (time - a.time) / (b.time - a.time);
     const count = Math.min(a.row.count, out.length >> 2);
     for (let j = 0; j < count; j++) nlerpInto(out, j * 4, a.row.rot, b.row.rot, j * 4, t);
+    if (root) for (let k = 0; k < 3; k++) root[k] = a.row.root[k] + (b.row.root[k] - a.row.root[k]) * t;
     return count;
   }
 
@@ -168,26 +172,52 @@ export class PoseTrack {
   }
 }
 
+/** v turned by the inverse of the unit rotation q (x, y, z, w). */
+function turnBack(q, [x, y, z]) {
+  const [qx, qy, qz, qw] = [-q.x, -q.y, -q.z, q.w];
+  const tx = 2 * (qy * z - qz * y);
+  const ty = 2 * (qz * x - qx * z);
+  const tz = 2 * (qx * y - qy * x);
+  return [x + qw * tx + (qy * tz - qz * ty), y + qw * ty + (qz * tx - qx * tz), z + qw * tz + (qx * ty - qy * tx)];
+}
+
 /** The bones of a model in the joint table's order, and their rest rotations: a pose (relative to rest) is written as
- * bone.quaternion = rest × pose. A bone is anything with quaternion { x, y, z, w, set(x, y, z, w) }. */
+ * bone.quaternion = rest × pose. A bone is anything with quaternion { x, y, z, w, set(x, y, z, w) }. The root bones
+ * (`roots`: their numbers in `bones`; each also with position { x, y, z, set(x, y, z) } and parent) are put the root's
+ * offset off their rest places: the offset is in the model's frame, the frame `top` (the model's scene, turned as the
+ * page turns it) is in, and is taken into each root's parent's frame through the rotations and scales from `top` down. */
 export class PoseRig {
-  constructor(bones) {
+  constructor(bones, { roots = [], top = null } = {}) {
     this.bones = bones;
     this.rest = new Float64Array(bones.length * 4);
     bones.forEach((bone, i) => {
       const q = bone.quaternion;
       this.rest.set([q.x, q.y, q.z, q.w], i * 4);
     });
+    this.roots = roots.map((i) => ({ bone: bones[i], at: [bones[i].position.x, bones[i].position.y, bones[i].position.z] }));
+    this.top = top;
   }
 
-  /** The rig of a model GLTFLoader loaded: its joints' nodes in the joint table's order. */
+  /** The rig of a model GLTFLoader loaded: its joints' nodes in the joint table's order, the joints with no joint
+   * above them its roots, under the loaded scene. */
   static async fromGltf(gltf) {
-    const order = jointOrder(gltf.parser.json);
-    return new PoseRig(await Promise.all(order.map((index) => gltf.parser.getDependency('node', index))));
+    const json = gltf.parser.json;
+    const order = jointOrder(json);
+    const isJoint = new Set(order);
+    const parentOf = new Map();
+    (json.nodes ?? []).forEach((node, index) => (node.children ?? []).forEach((child) => parentOf.set(child, index)));
+    const hasJointAbove = (node) => {
+      for (let up = parentOf.get(node); up !== undefined; up = parentOf.get(up)) if (isJoint.has(up)) return true;
+      return false;
+    };
+    const roots = order.flatMap((node, i) => (hasJointAbove(node) ? [] : [i]));
+    const bones = await Promise.all(order.map((index) => gltf.parser.getDependency('node', index)));
+    return new PoseRig(bones, { roots, top: gltf.scene ?? null });
   }
 
-  /** Write `count` joints of `rot` (4 per joint, relative to rest); a joint the rig does not have is passed over. */
-  apply(rot, count = rot.length >> 2) {
+  /** Write `count` joints of `rot` (4 per joint, relative to rest), and put the roots `root` (3 numbers, metres in the
+   * model's frame; null: left where they are) off their rest places; a joint the rig does not have is passed over. */
+  apply(rot, count = rot.length >> 2, root = null) {
     const n = Math.min(count, this.bones.length);
     const r = this.rest;
     for (let j = 0; j < n; j++) {
@@ -201,11 +231,25 @@ export class PoseRig {
         rw * qw - rx * qx - ry * qy - rz * qz,
       );
     }
+    if (root) for (const { bone, at } of this.roots) this.place(bone, at, root);
     return n;
   }
 
-  /** Put every bone back to its rest rotation. */
+  /** Put `bone` `offset` (the model's frame) off `at` (its rest place, its parent's frame). */
+  place(bone, at, offset) {
+    const chain = [];
+    if (this.top) for (let up = bone.parent; up; up = up === this.top ? null : up.parent) chain.unshift(up);
+    let v = [offset[0], offset[1], offset[2]];
+    for (const node of chain) {
+      v = turnBack(node.quaternion, v);
+      v = [v[0] / node.scale.x, v[1] / node.scale.y, v[2] / node.scale.z];
+    }
+    bone.position.set(at[0] + v[0], at[1] + v[1], at[2] + v[2]);
+  }
+
+  /** Put every bone back to its rest rotation, and the roots at their rest places. */
   reset() {
     this.bones.forEach((bone, j) => bone.quaternion.set(...this.rest.subarray(j * 4, j * 4 + 4)));
+    for (const { bone, at } of this.roots) bone.position.set(...at);
   }
 }

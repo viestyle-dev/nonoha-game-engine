@@ -161,10 +161,10 @@ loads the model the catalog's `model_defs` names with its own loader:
 | Export | What it does |
 | --- | --- |
 | `readPoseBundle(bytes)` | `{ tick, time, rows }`; `rows` maps an ID to `{ model, count, rot, expressions, wet, dents }` (`rot`: `Float32Array`, 4 per joint; `dents`: `{ joint, point, radius, depth }` in metres of the joint's frame) |
-| `PoseTrack` | `push(bundle)` keeps the last bundles by time; `sample(id, time, out)` takes the pose at `time` between the two around it (nlerp per joint); `surface(id, time)` takes the expressions, wetness and dents the same way |
+| `PoseTrack` | `push(bundle)` keeps the last bundles by time; `sample(id, time, out, root?)` takes the pose at `time` between the two around it (nlerp per joint), and the root's offset into `root` (3 numbers, lerp); `surface(id, time)` takes the expressions, wetness and dents the same way |
 | `jointOrder(gltf)` | The node numbers of the joints in the order of the engine's joint table (`skeleton.joint_table`) |
 | `facesBack(json)` | Whether the model faces -Z (VRM 0.x): the engine turns it half round about Y to the model's frame, so the page turns its scene too (`scene.rotation.y = Math.PI`) |
-| `PoseRig` | `PoseRig.fromGltf(gltf)` takes the joints' nodes of a model GLTFLoader loaded; `apply(rot)` writes rest × pose on each bone; `reset()` |
+| `PoseRig` | `PoseRig.fromGltf(gltf)` takes the joints' nodes of a model GLTFLoader loaded; `apply(rot, count?, root?)` writes rest × pose on each bone and puts the root bones `root` (metres, the model's frame: the loaded scene's, as the page turns it) off their rest places; `reset()` |
 
 ```js
 import { PoseRig, PoseTrack, readPoseBundle } from '/plugins/nonoha_game_engine/static/nge-pose.js';
@@ -175,9 +175,10 @@ client.addOutputCallback(({ portName, values }) => {          // the graph sends
 });
 const rig = await PoseRig.fromGltf(await loader.loadAsync(file)); // file: model_defs[model].file
 const rot = new Float32Array(256 * 4);
+const root = [0, 0, 0];                                       // where the hips stand off their rest place
 renderer.setAnimationLoop(() => {
   const now = client.pcNow();                                  // the engine time, from the signals
-  if (now !== null) rig.apply(rot, track.sample(id, now - delay, rot));
+  if (now !== null) rig.apply(rot, track.sample(id, now - delay, rot, root), root);
   renderer.render(scene, camera);
 });
 ```

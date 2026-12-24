@@ -9,7 +9,8 @@
   (roll, aim, rotation; ``joint_constraints``) whose source is a joint too, in the order they are solved; a constraint
   that is not one of the three, has an axis or weight out of the extension's range, or constraints that wait on each
   other: ValueError. ``undrawn`` are the joints that no vertex of the file's skinned meshes follows (``JOINTS_n`` with a
-  weight above 0); a file with no skinned mesh has none.
+  weight above 0); a file with no skinned mesh has none. ``skin`` are, for each joint, the vertices whose largest weight
+  is on it, in the joint's frame at rest (through the skin's ``inverseBindMatrices``): what the joint's body is fitted to.
 - The model's frame faces +Z, its left is +X (VRM 1.0 and glTF). A VRM 0.x model faces -Z: the transforms of its root
   joints are turned half round about Y (``faces_back``), so a clip, a force and a gaze are written in one frame for
   every model, and a page that draws it turns its scene the same way.
@@ -18,7 +19,7 @@
   list of paths of which the first that is ``present`` is taken (else the last: a file a user may put, then the one
   shipped); the other keys (``springs``, ``gains``, ``radii``: what ``articulation`` reads) are passed on.
 
-The table is plain data, read once per model file; NumPy reads the vertices' joints and weights.
+The table is plain data, read once per model file; NumPy reads the vertices, their joints and weights.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import base64
 import json
 import struct
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -49,7 +50,7 @@ GLB_MAGIC = b"glTF"
 CHUNK_JSON = 0x4E4F534A
 CHUNK_BIN = 0x004E4942
 COMPONENTS = {5121: "<u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}  # glTF componentType -> NumPy dtype
-TYPE_SIZES = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+TYPE_SIZES = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 MODEL_SUFFIXES = (".glb", ".gltf", ".vrm")
 IDENTITY: Transform = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
 HALF_TURN: Transform = ((0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0))  # half round about Y
@@ -69,6 +70,8 @@ class JointTable:
     springs: tuple[int, ...]  # the joints that swing toward their rest rotation
     constraints: tuple[JointConstraint, ...] = ()  # in the order they are solved
     undrawn: tuple[int, ...] = ()  # the joints no vertex follows (none when the file has no skinned mesh)
+    # each joint's vertices (count × 3, the joint's frame at rest): those whose largest weight is on it
+    skin: tuple[np.ndarray, ...] = field(default=(), compare=False)
 
     def __len__(self) -> int:
         return len(self.names)
@@ -76,10 +79,10 @@ class JointTable:
 
 def read_gltf(path: Path) -> dict:
     """The JSON of a glTF file: the whole ``.gltf``, or the JSON chunk of a glb (``.glb``, ``.vrm``)."""
-    return _read_chunks(Path(path))[0]
+    return read_chunks(Path(path))[0]
 
 
-def _read_chunks(path: Path) -> tuple[dict, bytes | None]:
+def read_chunks(path: Path) -> tuple[dict, bytes | None]:
     """The JSON of a glTF file and a glb's binary chunk (None for a ``.gltf``)."""
     data = path.read_bytes()
     if data[:4] != GLB_MAGIC:
@@ -115,17 +118,17 @@ def read_buffers(path: Path, doc: dict, binary: bytes | None) -> list[bytes]:
     return out
 
 
-def _accessor(doc: dict, buffers: list[bytes], index: int) -> np.ndarray:
+def accessor(doc: dict, buffers: list[bytes], index: int) -> np.ndarray:
     """The values of accessor ``index`` (count × components); zeros for one with no buffer view (sparse is not read)."""
-    accessor = doc["accessors"][index]
-    dtype = np.dtype(COMPONENTS[accessor["componentType"]])
-    size = TYPE_SIZES[accessor["type"]]
-    if "bufferView" not in accessor:
-        return np.zeros((accessor["count"], size), dtype=dtype)
-    view = doc["bufferViews"][accessor["bufferView"]]
+    spec = doc["accessors"][index]
+    dtype = np.dtype(COMPONENTS[spec["componentType"]])
+    size = TYPE_SIZES[spec["type"]]
+    if "bufferView" not in spec:
+        return np.zeros((spec["count"], size), dtype=dtype)
+    view = doc["bufferViews"][spec["bufferView"]]
     stride = view.get("byteStride") or dtype.itemsize * size
-    return np.ndarray((accessor["count"], size), dtype=dtype, buffer=buffers[view["buffer"]],
-                      offset=view.get("byteOffset", 0) + accessor.get("byteOffset", 0),
+    return np.ndarray((spec["count"], size), dtype=dtype, buffer=buffers[view["buffer"]],
+                      offset=view.get("byteOffset", 0) + spec.get("byteOffset", 0),
                       strides=(stride, dtype.itemsize))
 
 
@@ -141,11 +144,54 @@ def weighted_nodes(doc: dict, buffers: list[bytes]) -> set[int] | None:
             n = 0
             while f"JOINTS_{n}" in attributes and f"WEIGHTS_{n}" in attributes:
                 out = set() if out is None else out
-                used = np.unique(_accessor(doc, buffers, attributes[f"JOINTS_{n}"])[
-                    _accessor(doc, buffers, attributes[f"WEIGHTS_{n}"]) > 0])
+                used = np.unique(accessor(doc, buffers, attributes[f"JOINTS_{n}"])[
+                    accessor(doc, buffers, attributes[f"WEIGHTS_{n}"]) > 0])
                 out.update(int(joints[i]) for i in used.tolist() if i < len(joints))
                 n += 1
     return out
+
+
+def _weights(doc: dict, buffers: list[bytes], index: int) -> np.ndarray:
+    """The weights of accessor ``index`` as floats (a normalized integer accessor is scaled to 0..1)."""
+    values = accessor(doc, buffers, index)
+    if values.dtype.kind == "u":
+        return values / float(np.iinfo(values.dtype).max)
+    return values.astype(np.float64)
+
+
+def skin_points(doc: dict, buffers: list[bytes]) -> dict[int, np.ndarray]:
+    """For each joint node, the vertices of the skinned meshes whose largest weight is on it, in the joint's frame at
+    rest (the skin's inverse bind matrix of the joint times the vertex); a node no vertex follows most is absent."""
+    found: dict[int, list[np.ndarray]] = {}
+    for node in doc.get("nodes", []):
+        if "mesh" not in node or "skin" not in node:
+            continue
+        skin = doc["skins"][node["skin"]]
+        joints = [int(j) for j in skin["joints"]]
+        if "inverseBindMatrices" in skin:  # column-major 4 × 4, one per joint
+            bind = accessor(doc, buffers, skin["inverseBindMatrices"]).astype(np.float64).reshape(-1, 4, 4)
+            bind = bind.transpose(0, 2, 1)
+        else:
+            bind = np.broadcast_to(np.eye(4), (len(joints), 4, 4))
+        for primitive in doc["meshes"][node["mesh"]]["primitives"]:
+            attributes = primitive.get("attributes", {})
+            if "POSITION" not in attributes or "JOINTS_0" not in attributes or "WEIGHTS_0" not in attributes:
+                continue
+            sets, n = [], 0
+            while f"JOINTS_{n}" in attributes and f"WEIGHTS_{n}" in attributes:
+                sets.append((accessor(doc, buffers, attributes[f"JOINTS_{n}"]).astype(np.int64),
+                             _weights(doc, buffers, attributes[f"WEIGHTS_{n}"])))
+                n += 1
+            slots = np.concatenate([j for j, _ in sets], axis=1)
+            weights = np.concatenate([w for _, w in sets], axis=1)
+            most = slots[np.arange(len(slots)), np.argmax(weights, axis=1)]
+            positions = accessor(doc, buffers, attributes["POSITION"]).astype(np.float64)
+            for slot in np.unique(most).tolist():
+                if slot >= len(joints):
+                    continue
+                at = positions[most == slot]
+                found.setdefault(joints[slot], []).append(at @ bind[slot][:3, :3].T + bind[slot][:3, 3])
+    return {node: np.concatenate(parts) for node, parts in found.items()}
 
 
 def _compose(outer: Transform, inner: Transform) -> Transform:
@@ -170,7 +216,7 @@ def faces_back(doc: dict) -> bool:
     return "VRM" in extensions and "VRMC_vrm" not in extensions
 
 
-def _humanoid_nodes(doc: dict) -> dict[str, int]:
+def humanoid_nodes(doc: dict) -> dict[str, int]:
     extensions = doc.get("extensions", {})
     if "VRMC_vrm" in extensions:
         return {name: int(bone["node"]) for name, bone in extensions["VRMC_vrm"]["humanoid"]["humanBones"].items()}
@@ -246,9 +292,11 @@ def _constraints(nodes: list, index_of: dict[int, int], parents: list[int]) -> t
     return tuple(ordered)
 
 
-def joint_table(doc: dict, spring_names: tuple[str, ...] = (), weighted: set[int] | None = None) -> JointTable:
+def joint_table(doc: dict, spring_names: tuple[str, ...] = (), weighted: set[int] | None = None,
+                skin: dict[int, np.ndarray] | None = None) -> JointTable:
     """The joints of every skin of ``doc`` (a glTF JSON), parents before children (then by node number); ``weighted``:
-    the joint nodes a vertex follows (``weighted_nodes``; None: every joint is drawn)."""
+    the joint nodes a vertex follows (``weighted_nodes``; None: every joint is drawn); ``skin``: the vertices each
+    joint node follows most (``skin_points``; None: none)."""
     nodes = doc["nodes"]
     joint_nodes = sorted({int(j) for skin in doc.get("skins", []) for j in skin["joints"]})
     joint_set = set(joint_nodes)
@@ -288,16 +336,18 @@ def joint_table(doc: dict, spring_names: tuple[str, ...] = (), weighted: set[int
         parents=tuple(parents),
         offsets=tuple(found[n][1][0] for n in ordered),
         rotations=tuple(found[n][1][1] for n in ordered),
-        humanoid={name: index_of[node] for name, node in _humanoid_nodes(doc).items() if node in index_of},
+        humanoid={name: index_of[node] for name, node in humanoid_nodes(doc).items() if node in index_of},
         springs=springs,
         constraints=_constraints(nodes, index_of, parents),
         undrawn=() if weighted is None else tuple(i for i, node in enumerate(ordered) if node not in weighted),
+        skin=() if skin is None else tuple(skin.get(node, np.zeros((0, 3))) for node in ordered),
     )
 
 
 def read_joint_table(path: Path, spring_names: tuple[str, ...] = ()) -> JointTable:
-    doc, binary = _read_chunks(Path(path))
-    return joint_table(doc, spring_names, weighted_nodes(doc, read_buffers(Path(path), doc, binary)))
+    doc, binary = read_chunks(Path(path))
+    buffers = read_buffers(Path(path), doc, binary)
+    return joint_table(doc, spring_names, weighted_nodes(doc, buffers), skin_points(doc, buffers))
 
 
 def model_table(entries, present: Callable[[str], bool] = lambda _path: True) -> tuple[list[str], list[dict]]:
