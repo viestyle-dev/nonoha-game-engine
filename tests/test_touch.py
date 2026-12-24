@@ -10,7 +10,7 @@ import math
 
 import numpy as np
 import pytest
-from test_articulation import HAIR, HEAD, SPINE, angle, glb, model_doc
+from test_articulation import HAIR, HEAD, SPINE, angle, glb, model_doc, with_skin
 
 from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.articulation import ArticulationSystem
@@ -163,6 +163,29 @@ def test_a_pressing_line_on_the_head_is_a_contact_and_a_push_that_dents_and_come
     assert world.col("Dents", "joint")[row, 0] == -1 and after[-1] == 0.0  # at rest: let go
 
 
+def head_skin(radius: float) -> np.ndarray:
+    """Vertices (model frame) on a cylinder of ``radius`` about the head's upright line (x 0, z 0, y 1.50 to 1.58)."""
+    turn = 2.0 * np.pi * np.arange(16) / 16
+    return np.concatenate([np.stack([radius * np.sin(turn), np.full(16, y), radius * np.cos(turn)], axis=1)
+                           for y in np.linspace(1.50, 1.58, 8)])
+
+
+def test_a_press_is_taken_on_the_skin_of_a_joint_fitted_to_it(world_of, tmp_path):
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(model_doc(), {3: head_skin(0.08)}, at={3: (0.0, 1.5, 0.0)})))  # node 3: Head
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(2)
+    world = entry.world
+    assert world.col("JointCapsules", "radius")[row, HEAD] == pytest.approx(0.08, abs=0.01)  # not the body's 0.035
+    assert world.col("JointCapsules", "radius")[row, SPINE] == pytest.approx(0.035)  # no skin: its body
+    chain.tick(row=viewer_row(1, (0, 1.53, 1), touch=True, origin=(0, 1.53, 1), direction=(0, 0, -1)))
+    assert world.col("Contacts", "joint")[row, 0] == HEAD
+    point = world.col("Contacts", "point")[row, 0]
+    assert point[2] == pytest.approx(0.08, abs=0.012)  # on the skin's front, where the page draws the dent
+
+
 def test_only_the_joints_the_model_lets_be_touched_are_hit(world_of):
     for touch, expected in ((["Head"], -1), (None, SPINE)):
         world_id, entry = world_of(touch=touch)
@@ -201,6 +224,7 @@ def test_a_press_on_a_light_strand_of_hair_bends_it_without_an_unstable_step(wor
     world_id, entry = world_of(touch=["Hair"])
     chain = Chain(world_id, entry)
     chain.body.set_properties({"max_bend": max_bend})
+    chain.hits.set_properties({"reach": 0.02})  # the press of this test as first written: 2 cm out on the strand
     chain.tick()
     _, row = character(entry)
     chain.tick(30)

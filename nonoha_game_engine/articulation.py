@@ -30,7 +30,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``JointTargets`` | persist | ``rot`` f32[MAX_JOINTS, 4]: the target rotation of each joint |
 | ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
-| ``JointCapsules`` | (given to every Articulated entity) | the bodies after the tick: ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched), ``count`` |
+| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``Body.touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched), ``count`` |
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
@@ -189,8 +189,8 @@ ARMATURE = {"humanoid": 0.0, "spring": 1.0, "other": 0.0}  # a joint's armature,
 LIMBS = ("UpperArm", "LowerArm", "Hand*")  # parts of humanoid bone names; * takes the joints below (the fingers)
 TRUNK = ("hips", "spine", "chest", "upperChest", "UpperLeg")
 HUMAN_CONTACTS = ((LIMBS, TRUNK),)
-DEFAULT_FIT = 0.5  # the quantile of the skin's distance from a contact body's line taken as its radius
-MIN_SKIN = 12  # the vertices a joint must follow most for its contact body to be fitted to them
+DEFAULT_FIT = 0.5  # the quantile of the skin's distance from a contact or touch body's line taken as its radius
+MIN_SKIN = 12  # the vertices a joint must follow most for its contact or touch body to be fitted to them
 REACH = 0.95  # the quantile of a covering contact body's skin along its line taken as its end
 CONTACT_DAMPING = 2.0  # the damping ratio of a contact's push (MuJoCo's solref): at 1 a hand held on a thigh taps it
 DEFAULT_CLEARANCE = 0.02  # metres a target pose's paired bodies are held apart (see the module)
@@ -310,6 +310,12 @@ def segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
     size = float(along @ along)
     t = np.zeros(len(p)) if size < 1e-12 else np.clip((p - a) @ along / size, 0.0, 1.0)
     return np.linalg.norm(p - (a + t[:, None] * along), axis=1)
+
+
+def fitted_radius(points: np.ndarray, tip: np.ndarray, fit: float) -> float:
+    """The radius of a capsule from a joint to ``tip`` (its frame) fitted to ``points`` (its frame, count × 3): the
+    ``fit`` quantile of their distance from its line."""
+    return max(float(np.quantile(segment_distance(points, np.zeros(3), tip), fit)), 1e-3)
 
 
 def capsules_apart(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray) -> float:
@@ -523,8 +529,16 @@ class Body:
         self.contact_chains: dict[int, tuple[int, ...]] = {}  # a body of a first group -> the joints turning it out
         self.held_bodies: set[int] = set()  # the bodies whose targets are held out: below the top of their chain
         self.clearance = values.clearance
+        self.contact_fitted: set[int] = set()  # the joints whose contact body is fitted to the skin
         if values.contacts is not None:
             self._pair_contacts(table, values.contacts, values.fit, positions, rotations)
+        # each joint's touch body (what ``touch.RayHitSystem`` tests, in ``JointCapsules``): its contact body where
+        # that is fitted to the skin (a hand's covers its fingers), else a capsule along its body fitted to the
+        # vertices it follows most, else its body; a touch is then taken on the drawn skin, where a dent shows
+        self.touch_tip, self.touch_radius = self.contact_tip.copy(), self.contact_radius.copy()
+        for i in np.flatnonzero(self.touch).tolist():
+            if i not in self.contact_fitted and i < len(table.skin) and len(table.skin[i]) >= MIN_SKIN:
+                self.touch_radius[i] = fitted_radius(table.skin[i], self.tip[i], values.fit)
 
     def _pair_contacts(self, table: JointTable, contacts, fit: float, positions: np.ndarray,
                        rotations: np.ndarray) -> None:
@@ -560,8 +574,8 @@ class Body:
             if i in covering and size > 1e-6:
                 reach = float(np.quantile(points @ (self.tip[i] / size), REACH))
                 self.contact_tip[i] = self.tip[i] / size * max(size, reach)
-            distance = segment_distance(points, np.zeros(3), self.contact_tip[i])
-            self.contact_radius[i] = max(float(np.quantile(distance, fit)), 1e-3)
+            self.contact_radius[i] = fitted_radius(points, self.contact_tip[i], fit)
+            self.contact_fitted.add(i)
         ends = positions + quat_rotate(rotations, self.contact_tip)
         self.contact_pairs = tuple(
             (a, b) for a, b in sorted(pairs)
@@ -1499,8 +1513,8 @@ class ArticulationSystem(SystemNode):
         """Write what does not move of the entity's capsules (when its solver is made): each capsule's end in its
         joint's frame (turned only when a line is tested), radius, and whether it may be touched."""
         n = body.size
-        world.col("JointCapsules", "tip")[row, :n] = body.tip
-        world.col("JointCapsules", "radius")[row, :n] = body.radius
+        world.col("JointCapsules", "tip")[row, :n] = body.touch_tip
+        world.col("JointCapsules", "radius")[row, :n] = body.touch_radius
         world.col("JointCapsules", "touch")[row, :n] = body.touch
         world.col("JointCapsules", "touch")[row, n:] = 0
         world.col("JointCapsules", "count")[row] = n
