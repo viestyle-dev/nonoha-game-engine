@@ -377,7 +377,7 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   viewer is there), drawn on the pose the line is tested on as a page skins them: each vertex is at the sum of the
   places the joints it follows move it to, by its weights (its place in each joint's frame at rest, through the
   skin's `inverseBindMatrices`). A triangle carried as one piece by one joint would be up to 13 cm off the drawn skin
-  where a shoulder bends (the bundled model's sleeve tops and upper chest; on its motions, 7 to 11% of the lines
+  where a shoulder bends (a VRM's sleeve tops and upper chest; on a VRM of 36,470 triangles, 7 to 11% of the lines
   that touch it would touch another joint or a place more than 1 cm off). The line touches the first triangle it
   crosses (either face), at the point it crosses it, and the joint the skin there follows most (its corners' weights
   by the share of the way the point is between them: cloth over a shoulder that follows the shoulder 0.5 and the
@@ -391,7 +391,7 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   the frame of each joint its vertices follow, and on a pose it is in the box about those balls where their joints
   are. The joints' frames are turned into the line's frame (the line is its third axis), where a box holds the line
   if its two sides across it hold 0: a line is tested on the triangles of the leaves whose boxes it passes, of the
-  blocks whose boxes it passes, and only their vertices are drawn (a press on the bundled model's head draws about 400 of its 50,008 vertices and tests
+  blocks whose boxes it passes, and only their vertices are drawn (a press on the head of a VRM of 50,008 vertices draws about 400 of them and tests
   about 280 of its 36,470 triangles, and gives what testing every triangle gives).
 - A model without a skinned mesh of triangles is touched on its `JointCapsules`, each as wide as its radius plus
   `reach` (0 m), only the joints the model lets be touched. A joint's touch body is its contact body where `contacts`
