@@ -1,7 +1,17 @@
 """Grabs (``JointGrabs``): a point of a joint's body drawn toward a finger, in the same solver as the joints."""
 
 import numpy as np
-from test_articulation import HEAD, HZ, SPINE, angle, arm_doc, model_doc, tick, world_of  # noqa: F401  # world_of: a fixture
+from test_articulation import (  # noqa: F401  # world_of: a fixture
+    HEAD,
+    HZ,
+    SPINE,
+    about_z,
+    angle,
+    arm_doc,
+    model_doc,
+    tick,
+    world_of,
+)
 
 from nonoha_game_engine.articulation import (
     GRAB_REACH,
@@ -135,24 +145,45 @@ def test_the_node_takes_the_grabs_of_the_entity(world_of):  # noqa: F811  # the 
     assert angle(world.col("JointPose", "rot")[row, SPINE]) > 3.0
 
 
-def test_a_limb_hung_on_a_joint_a_grab_turns_keeps_its_turn_in_the_model_frame():
+def test_a_limb_hung_on_a_joint_a_grab_turns_keeps_its_turn_in_the_model_frame_against_the_body_as_solved():
+    """The body's weight leans the chest beyond its target (here 20° about Z, where the grab turns its target by
+    nothing): the other shoulder and the neck keep the turn in the model's frame their written targets give them,
+    against the chest as it is solved, not as its target has it."""
     body = Body(joint_table(arm_doc()), BodyValues.read({"limits": True}))
     hand, chest = body.joint_of["leftHand"], body.joint_of["chest"]
     other, neck = body.joint_of["rightShoulder"], body.joint_of["neck"]
-    solver = Solver(body, HZ)
     targets = np.zeros((body.size, 4))
     targets[:, 3] = 1.0
-    root = solver.root()
-    finger = solver.reach.reached(targets, root, hand, HAND_POINT) + np.array([0.3, 0.0, 0.0])  # beyond the arm
+    _, was = body.frames(targets)
     for fingers in (1, 2):  # one finger, and two on the same hand (both turn the chest; the limbs are kept once)
         solver = Solver(body, HZ)
-        out = targets
-        for _ in range(30):  # the turns of the ticks before are kept: the chest leans toward the finger
-            out = solver.reach.aim(targets, solver.pose(), root,
-                                   [(slot, hand, HAND_POINT, finger) for slot in range(fingers)])
-        _, was = body.frames(targets)
-        _, now = body.frames(out)
-        assert 1.0 - abs(float(now[chest] @ was[chest])) > 1e-4  # the chest turned
-        for limb in (other, neck):  # the other shoulder and the neck hang as they did
+        root = solver.root()
+        pose = solver.pose().copy()
+        pose[chest] = about_z(20.0)
+        finger = solver.reach.reached(targets, root, hand, HAND_POINT)  # where the point is: the grab turns nothing
+        out = solver.reach.aim(targets, pose, root, [(slot, hand, HAND_POINT, finger) for slot in range(fingers)])
+        hung = pose.copy()
+        hung[[other, neck]] = out[[other, neck]]
+        _, now = body.frames(hung)
+        assert 1.0 - abs(float(now[chest] @ was[chest])) > 1e-3  # the chest leans
+        for limb in (other, neck):  # the other shoulder and the neck hang as their targets give them
             assert abs(float(now[limb] @ was[limb])) > 1.0 - 1e-9
 
+
+def test_a_hung_limb_kept_as_far_as_its_limits_let_it():
+    """A chest leant further (60°) than the other shoulder can turn back: the shoulder's target is put into its box
+    where the grab keeps it, so the bodies held apart (``Clearance``, after) are held from where the limb will be."""
+    body = Body(joint_table(arm_doc()), BodyValues.read({"limits": True}))
+    hand, chest, other = body.joint_of["leftHand"], body.joint_of["chest"], body.joint_of["rightShoulder"]
+    limits = body.limits_of(dict(HUMAN))
+    assert other in limits.joints.tolist()
+    targets = np.zeros((body.size, 4))
+    targets[:, 3] = 1.0
+    solver = Solver(body, HZ)
+    root = solver.root()
+    pose = solver.pose().copy()
+    pose[chest] = about_z(60.0)
+    finger = solver.reach.reached(targets, root, hand, HAND_POINT)
+    out = solver.reach.aim(targets, pose, root, [(0, hand, HAND_POINT, finger)])
+    assert angle(out[other]) > 5.0  # kept as far as it goes
+    assert float(limits.beyond(out[limits.joints]).max()) < 1e-3  # degrees

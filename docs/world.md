@@ -248,8 +248,12 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   inertia each joint carries (a hand turns before the chest), the limited joints put into their boxes after the pass;
   the turns are kept on the written targets from tick to tick, so a motion plays on under the grab and the passes of
   the ticks reach the finger. A humanoid limb hung off the grab's way on a joint it turns above the grabbed one (the
-  other arm, the neck) keeps the turn in the model's frame its written target gives it: it hangs as it did, not swung
-  with the chest the grab leans. The joints' springs drive the body
+  other arm, the neck) keeps the turn in the model's frame its written target gives it, against that joint as it is
+  solved: it hangs as it did, not swung with the chest the grab leans, nor with the lean the body's weight adds to it
+  (the chest leans further than its target; against its target, the other arm still swung out 20° in the model's
+  frame), as far as its limits let it: the turn kept is put into its box in the grab, so the clearance holds the limb
+  out of the body from where it will be (from a turn out of its box, it held the arm out 35° and kept it so after the
+  grab). The joints' springs drive the body
   to those targets with its weight in the same steps as the rest, so a grab is a part of the targets and never drags
   a joint out of its limits (a pull on the point, MuJoCo's connect, did against the limits and made the body
   unstable). A finger more than 0.3 m off draws the point as from 0.3 m. Let go, the targets turn back to the written

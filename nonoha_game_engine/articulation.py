@@ -1307,8 +1307,9 @@ class GrabReach:
     the targets, not a pull on the body (a pull, MuJoCo's connect, against the limits made the body unstable).
     The turns are kept from tick to tick on top of the targets written (a motion plays on under the grab), so a few
     passes a tick reach the finger over the ticks. A humanoid limb hung on a turned joint off the grab's way (the other
-    arm, the neck on a chest the grab leans) keeps the turn in the model's frame the targets written give it: it hangs
-    as it did, not swung with the chest. In floats: a few joints a tick cost less than in numpy."""
+    arm, the neck on a chest the grab leans) keeps the turn in the model's frame the targets written give it, against
+    the joint it hangs on as solved: it hangs as it did, not swung with the chest the grab and the body's weight lean.
+    In floats: a few joints a tick cost less than in numpy."""
 
     def __init__(self, body: Body, limits: JointLimits | None):
         self.body = body
@@ -1358,8 +1359,8 @@ class GrabReach:
     def aim(self, targets: np.ndarray, pose: np.ndarray, root_at: np.ndarray,
             grabs: list[tuple[int, int, np.ndarray, np.ndarray]]) -> np.ndarray:
         """``targets`` (size × 4) with the joints above each grab (its slot, its joint, the point in the joint's frame,
-        the finger in the model's frame) turned to bring the point toward the finger; ``pose``: the constrained
-        joints'. A grab not given has let go: its turns are dropped."""
+        the finger in the model's frame) turned to bring the point toward the finger; ``pose``: the joints as solved
+        (the constrained joints' are taken). A grab not given has let go: its turns are dropped."""
         out = targets.copy()
         constrained = self.body.constrained
         out[constrained] = pose[constrained]
@@ -1415,11 +1416,13 @@ class GrabReach:
             if not todo:
                 continue
             _, was = self._frames(path, [written[j] for j in path], root)
-            _, now = self._frames(path, [local[j] for j in path], root)
-            for n, c in todo:  # rest⁻¹ now⁻¹ was rest × target: its turn in the model's frame as it was
+            _, solved = self._frames(path, [_quat(pose[j]) for j in path], root)
+            for n, c in todo:  # rest⁻¹ solved⁻¹ was rest × target: its turn in the model's frame as it was
                 rest = self._rest[c]
-                keep = _times(_inverse(rest), _times(_times(_inverse(now[n]), was[n]), rest))
-                out[c] = _times(keep, _quat(out[c]))
+                keep = _times(_inverse(rest), _times(_times(_inverse(solved[n]), was[n]), rest))
+                hangs = _times(keep, _quat(out[c]))
+                row = rows_of.get(c)  # into its box here: Clearance holds the limb out of the body from where it is
+                out[c] = hangs if row is None or limits is None else limits.clamp_turn(hangs, row)
                 hung.add(c)
         return out
 
