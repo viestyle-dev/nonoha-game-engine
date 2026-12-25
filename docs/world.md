@@ -385,9 +385,10 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   let that joint be touched, the line touches nothing (what is behind it is not touched through it: a press on the
   chest does not touch the hair hanging behind it). The triangles a joint carries (two or three of their corners
   follow it most) are in leaves of 16 near one another and the leaves in blocks of 16; a leaf or block has a ball in
-  the frame of each joint its vertices follow, and on a pose it is in the ball about those balls where their joints
-  are: a line is tested on the triangles of the leaves whose balls it passes, of the blocks whose balls it passes, and
-  only their vertices are drawn (a press on the bundled model's head draws about 400 of its 50,008 vertices and tests
+  the frame of each joint its vertices follow, and on a pose it is in the box about those balls where their joints
+  are. The joints' frames are turned into the line's frame (the line is its third axis), where a box holds the line
+  if its two sides across it hold 0: a line is tested on the triangles of the leaves whose boxes it passes, of the
+  blocks whose boxes it passes, and only their vertices are drawn (a press on the bundled model's head draws about 400 of its 50,008 vertices and tests
   about 280 of its 36,470 triangles, and gives what testing every triangle gives).
 - A model without a skinned mesh of triangles is touched on its `JointCapsules`, each as wide as its radius plus
   `reach` (0 m), only the joints the model lets be touched. A joint's touch body is its contact body where `contacts`

@@ -202,13 +202,6 @@ def line_capsule_spans(origin: np.ndarray, direction: np.ndarray, a: np.ndarray,
     return np.where(inside, np.maximum(s - half, 0.0), np.inf), np.where(inside, s + half, np.inf)
 
 
-def _crossed(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """a × b for each row (n × 3), written out (as ``quat_rotate`` does: the same bits as ``np.cross``, faster)."""
-    ax, ay, az = a[:, 0:1], a[:, 1:2], a[:, 2:3]
-    bx, by, bz = b[:, 0:1], b[:, 1:2], b[:, 2:3]
-    return np.concatenate([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx], axis=1)
-
-
 def _dotted(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """a · b for each row (n × 3)."""
     return np.einsum("ij,ij->i", a, b)
@@ -216,19 +209,22 @@ def _dotted(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def _ranges(starts: np.ndarray, counts: np.ndarray) -> np.ndarray:
     """The numbers ``starts[i]`` to ``starts[i] + counts[i]`` (not included), for each i in turn."""
-    return np.repeat(starts - np.cumsum(counts) + counts, counts) + np.arange(int(counts.sum()))
+    return (starts - counts.cumsum() + counts).repeat(counts) + np.arange(int(counts.sum()))
 
 
-def _balls_passed(centre: np.ndarray, radius: np.ndarray, origin: np.ndarray, way: np.ndarray) -> np.ndarray:
-    """Which balls (n × 3 centres, n radii) the line from ``origin`` along the unit ``way`` (3) passes through, not
-    behind its origin: their numbers."""
-    rel = centre - origin
-    along = rel @ way
-    return np.flatnonzero((_dotted(rel, rel) - along * along <= radius * radius) & (along >= -radius))
+def line_frame(way: np.ndarray) -> np.ndarray:
+    """The frame of a line along the unit ``way``: its rows are two units across the line and ``way`` (3 × 3,
+    orthonormal; Duff et al., Building an Orthonormal Basis, Revisited, 2017). A point's third part in it is how far
+    along the line it is."""
+    x, y, z = way.tolist()
+    sign = 1.0 if z >= 0.0 else -1.0
+    a = -1.0 / (sign + z)
+    b = x * y * a
+    return np.array([[1.0 + sign * x * x * a, sign * b, -sign * x], [b, sign + y * y * a, -y], [x, y, z]])
 
 
 def _turn_of_squares() -> np.ndarray:
-    """The 16 × 9 numbers that give a unit rotation's matrix (row by row) from the products of its parts two by two
+    """The 16 × 3 × 3 numbers that give a unit rotation's matrix from the products of its parts two by two
     (x, y, z, w; ``q[a] q[b]`` at ``4 a + b``): each part of the matrix is a sum of four of them."""
     x, y, z, w = range(4)
     rows = (((w, w, 1), (x, x, 1), (y, y, -1), (z, z, -1)), ((x, y, 2), (w, z, -2)), ((x, z, 2), (w, y, 2)),
@@ -239,18 +235,20 @@ def _turn_of_squares() -> np.ndarray:
         for p, q, times in terms:
             out[4 * p + q, i] += times / 2.0 if p != q else times
             out[4 * q + p, i] += times / 2.0 if p != q else 0.0
-    return out
+    return out.reshape(16, 3, 3)
 
 
 TURN_OF_SQUARES = _turn_of_squares()
 
 
-def placings(a: np.ndarray, rot: np.ndarray) -> np.ndarray:
-    """Each joint's frame (``a`` n × 3, the unit rotations ``rot`` n × 4) as a 3 × 4 matrix (n × 3 × 4) that moves
-    a point of the joint's frame given as (x, y, z, 1) to the model's frame; (x, y, z, 1) times w is moved to w times
-    where the point goes (``np.einsum("nij,nj->ni", m, p)``: 2 to 4 times as fast as ``quat_rotate`` on many)."""
-    turn = (rot[:, :, None] * rot[:, None, :]).reshape(-1, 16) @ TURN_OF_SQUARES
-    return np.concatenate([turn.reshape(-1, 3, 3), a[:, :, None]], axis=2)
+def placings(a: np.ndarray, rot: np.ndarray, origin: np.ndarray, way: np.ndarray) -> np.ndarray:
+    """Each joint's frame (``a`` n × 3, the unit rotations ``rot`` n × 4, in the model's frame) as a 3 × 4 matrix
+    (n × 3 × 4) that moves a point of the joint's frame given as (x, y, z, 1) to the frame of the line from ``origin``
+    along the unit ``way`` (``line_frame``, counted from ``origin``); (x, y, z, 1) times w is moved to w times where
+    the point goes (``np.einsum("nij,nj->ni", m, p)``: 2 to 4 times as fast as ``quat_rotate`` on many)."""
+    frame = line_frame(way)
+    turn = (rot[:, :, None] * rot[:, None, :]).reshape(-1, 16) @ (frame @ TURN_OF_SQUARES).reshape(16, 9)
+    return np.concatenate([turn.reshape(-1, 3, 3), ((a - origin) @ frame.T)[:, :, None]], axis=2)
 
 
 def _moved(m: np.ndarray, at: np.ndarray) -> np.ndarray:
@@ -258,21 +256,26 @@ def _moved(m: np.ndarray, at: np.ndarray) -> np.ndarray:
     return np.einsum("nij,nj->ni", m, at)
 
 
+def _boxes_crossed(placed: np.ndarray, radius: np.ndarray, firsts: np.ndarray) -> np.ndarray:
+    """Whether the line passes the box about each part's balls (centres ``placed`` n × 3 in the line's frame, radii
+    ``radius`` n × 1; a part's balls are ``firsts[p]`` to the next part's), not behind its origin."""
+    low = np.minimum.reduceat(placed - radius, firsts)
+    high = np.maximum.reduceat(placed + radius, firsts)
+    return (low[:, 0] <= 0.0) & (high[:, 0] >= 0.0) & (low[:, 1] <= 0.0) & (high[:, 1] >= 0.0) & (high[:, 2] >= 0.0)
+
+
 @dataclass(frozen=True)
 class SkinBalls:
     """Balls about the parts of a drawn skin (its leaves, or its blocks of leaves) wherever a pose draws them: a part
     has a ball in the frame of each joint its vertices follow, about their places in that frame (balls ``of[p]`` to
     ``of[p + 1]``). On a pose, a vertex is between the places its joints move it to (its weights sum to 1), each in
-    its joint's ball, so the part is in the ball about those balls where their joints are."""
+    its joint's ball, so the part is in the box about those balls where their joints are."""
 
     joint: np.ndarray  # G: each ball's joint
     centre: np.ndarray  # G × 4: its centre in the joint's frame, and 1
-    radius: np.ndarray  # G
+    radius: np.ndarray  # G × 1
     of: np.ndarray  # P + 1
-    sizes: np.ndarray  # P: the number of its balls
-    part: np.ndarray  # G: the part of each ball
     opens: np.ndarray  # G: whether it is its part's first
-    share: np.ndarray  # P: 1 over the number of its balls
 
     @classmethod
     def about(cls, part: np.ndarray, joint: np.ndarray, place: np.ndarray, parts: int) -> SkinBalls:
@@ -284,43 +287,33 @@ class SkinBalls:
         first = np.flatnonzero(np.r_[True, (np.diff(part) != 0) | (np.diff(joint) != 0)])
         centre = 0.5 * (np.minimum.reduceat(place, first) + np.maximum.reduceat(place, first))
         off = place - np.repeat(centre, np.diff(np.r_[first, len(part)]), axis=0)
-        of = np.searchsorted(part[first], np.arange(parts + 1))
         return cls(joint[first], np.concatenate([centre, np.ones((len(first), 1))], axis=1),
-                   np.sqrt(np.maximum.reduceat(_dotted(off, off), first)), of, np.diff(of),
-                   np.repeat(np.arange(parts), np.diff(of)), np.r_[True, np.diff(part[first]) != 0],
-                   1.0 / np.diff(of))
+                   np.sqrt(np.maximum.reduceat(_dotted(off, off), first))[:, None],
+                   np.searchsorted(part[first], np.arange(parts + 1)), np.r_[True, np.diff(part[first]) != 0])
 
-    def all_passed(self, m: np.ndarray, origin: np.ndarray, way: np.ndarray) -> np.ndarray:
-        """Which parts the line from ``origin`` along the unit ``way`` passes the ball of, on the joints' frames ``m``
-        (``placings``): their numbers. A part's ball is about the middle of its balls' centres."""
-        placed = _moved(m[self.joint], self.centre)
-        middle = np.add.reduceat(placed, self.of[:-1]) * self.share[:, None]
-        off = placed - middle[self.part]
-        reach = np.maximum.reduceat(np.sqrt(_dotted(off, off)) + self.radius, self.of[:-1])
-        return _balls_passed(middle, reach, origin, way)
+    def all_passed(self, m: np.ndarray) -> np.ndarray:
+        """Which parts the line passes the box of, on the joints' frames ``m`` (``placings``, in the line's frame):
+        their numbers."""
+        placed = _moved(m.take(self.joint, axis=0), self.centre)
+        return _boxes_crossed(placed, self.radius, self.of[:-1]).nonzero()[0]
 
-    def passed(self, starts: np.ndarray, counts: np.ndarray, m: np.ndarray, origin: np.ndarray,
-               way: np.ndarray) -> np.ndarray:
-        """Which parts the line passes the ball of (as ``all_passed``) of those whose balls are ``starts`` to
+    def passed(self, starts: np.ndarray, counts: np.ndarray, m: np.ndarray) -> np.ndarray:
+        """Which parts the line passes the box of (as ``all_passed``) of those whose balls are ``starts`` to
         ``+ counts`` (the parts of each, in a row): their numbers."""
         balls = _ranges(starts, counts)
-        firsts = np.flatnonzero(self.opens[balls])
-        parts = self.part[balls[firsts]]
-        placed = _moved(m[self.joint[balls]], self.centre[balls])
-        sizes = self.sizes[parts]
-        middle = np.add.reduceat(placed, firsts) * self.share[parts][:, None]
-        off = placed - np.repeat(middle, sizes, axis=0)
-        reach = np.maximum.reduceat(np.sqrt(_dotted(off, off)) + self.radius[balls], firsts)
-        return parts[_balls_passed(middle, reach, origin, way)]
+        firsts = self.opens.take(balls).nonzero()[0]
+        placed = _moved(m.take(self.joint.take(balls), axis=0), self.centre.take(balls, axis=0))
+        crossed = _boxes_crossed(placed, self.radius.take(balls, axis=0), firsts)
+        return np.searchsorted(self.of, balls.take(firsts[crossed]), side="right") - 1
 
 
 @dataclass(frozen=True)
 class DrawnSkin:
     """The triangles of a model's skinned meshes as a page draws them (``JointTable.faces``): on a pose, each vertex is
     at the sum of the places the joints it follows move it to, by its weights. The near triangles a joint carries are
-    in leaves of at most ``LEAF``, the leaves of a joint in blocks of at most ``LEAF`` leaves, each leaf and block in
-    its balls (``SkinBalls``): a line is tested on the triangles of the leaves whose balls it passes, of the blocks
-    whose balls it passes, and only their vertices are moved. A leaf's vertices are its triangles' corners, each once
+    in leaves of at most ``LEAF``, the leaves of a joint in blocks of at most ``BLOCK`` leaves, each leaf and block in
+    its balls (``SkinBalls``): a line is tested on the triangles of the leaves the box of whose balls it passes, of
+    the blocks the box of whose balls it passes (in the line's frame), and only their vertices are moved. A leaf's vertices are its triangles' corners, each once
     (corners alike in place, joints and weights are one). T triangles, V vertices, E entries (a vertex and a joint it
     follows, vertex by vertex), L leaves, B blocks: the triangles of a leaf are ``start`` to ``+ count``, its vertices
     ``vertices_from[l]`` to ``vertices_from[l + 1]``, the leaves of a block ``leaves_from`` to ``+ leaves``, the
@@ -400,47 +393,46 @@ class DrawnSkin:
         return cls(corners, corners - np.repeat(vertices_from[:-1], counts)[:, None], joint, weight,
                    np.concatenate([place, np.ones((len(place), 1))], axis=1) * weight[:, None],
                    np.r_[True, np.diff(vertex) != 0], entries_from, vertices_from, entries_from[vertices_from],
-                   np.cumsum(counts) - counts, counts, np.diff(vertices_from),
+                   counts.cumsum() - counts, counts, np.diff(vertices_from),
                    SkinBalls.about(vertex_leaf[vertex], joint, place, len(parts)), first, many,
                    SkinBalls.about(block, joint, place, len(blocks)))
 
     def drawn(self, m: np.ndarray, leaves: np.ndarray) -> np.ndarray:
-        """Where the frames ``m`` (``placings``) draw the vertices of ``leaves``, leaf by leaf (V' × 3, the model's
-        frame)."""
-        first = self.leaf_entries_from[leaves]
-        entries = _ranges(first, self.leaf_entries_from[leaves + 1] - first)
-        drawn = _moved(m[self.joint[entries]], self.weighted[entries])
-        return np.add.reduceat(drawn, np.flatnonzero(self.opens[entries]))
+        """Where the frames ``m`` (``placings``) draw the vertices of ``leaves``, leaf by leaf (V' × 3, in the frame of
+        ``m``)."""
+        first = self.leaf_entries_from.take(leaves)
+        entries = _ranges(first, self.leaf_entries_from.take(leaves + 1) - first)
+        drawn = _moved(m.take(self.joint.take(entries), axis=0), self.weighted.take(entries, axis=0))
+        return np.add.reduceat(drawn, self.opens.take(entries).nonzero()[0])
 
     def first_hit(self, a: np.ndarray, rot: np.ndarray, origin: np.ndarray, way: np.ndarray) -> tuple[float, int]:
         """How far along the line (``origin``, the unit ``way``; the model's frame) it first crosses a triangle (either
         face) as the joints' frames ``a`` and ``rot`` (n × 3, n × 4, in the model's frame) draw it, and the joint the
         skin there follows most (its corners' weights by the share of the way the point is between them); or
-        (inf, -1)."""
-        m = placings(a, rot)
-        blocks = self.block_balls.all_passed(m, origin, way)
+        (inf, -1). It is tested in the line's frame (``line_frame``, from ``origin``), where the line is the third
+        axis: a part is passed if its box holds the axis, a triangle crossed if it holds it seen along it."""
+        m = placings(a, rot, origin, way)
+        blocks = self.block_balls.all_passed(m)
         if not len(blocks):
             return np.inf, -1
-        balls = self.leaf_balls.of
-        starts = balls[self.leaves_from[blocks]]
-        leaves = self.leaf_balls.passed(starts, balls[self.leaves_from[blocks] + self.leaves[blocks]] - starts, m,
-                                        origin, way)
+        first_leaf = self.leaves_from.take(blocks)
+        starts = self.leaf_balls.of.take(first_leaf)
+        leaves = self.leaf_balls.passed(starts, self.leaf_balls.of.take(first_leaf + self.leaves.take(blocks))
+                                        - starts, m)
         if not len(leaves):
             return np.inf, -1
-        many, count = self.vertex_count[leaves], self.count[leaves]
-        tested = _ranges(self.start[leaves], count)
-        corners = self.drawn(m, leaves)[self.local[tested] + np.repeat(np.cumsum(many) - many, count)[:, None]]
-        first, side, other = corners[:, 0], corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
-        wx, wy, wz = way.tolist()
-        by_way = np.array([[0.0, wz, -wy], [-wz, 0.0, wx], [wy, -wx, 0.0]])  # p @ by_way is way × p
-        across = other @ by_way
-        facing = _dotted(side, across)
+        many, count = self.vertex_count.take(leaves), self.count.take(leaves)
+        tested = _ranges(self.start.take(leaves), count)
+        corners = self.drawn(m, leaves).take(self.local.take(tested, axis=0)
+                          + (many.cumsum() - many).repeat(count)[:, None], axis=0)
+        x, y, z = corners[:, 0, 0], corners[:, 0, 1], corners[:, 0, 2]  # the first corner, and the two sides from it
+        side, other = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+        facing = side[:, 0] * other[:, 1] - side[:, 1] * other[:, 0]
         flat = np.abs(facing) < 1e-12  # the line runs in the triangle's plane
         inverse = 1.0 / np.where(flat, 1.0, facing)
-        s = origin - first
-        u = _dotted(s, across) * inverse  # the share of the second corner: s · (way × other) / facing
-        v = -_dotted(s, side @ by_way) * inverse  # of the third: way · (s × side) / facing
-        t = _dotted(s, _crossed(side, other)) * inverse  # other · (s × side) / facing
+        u = (y * other[:, 0] - x * other[:, 1]) * inverse  # the share of the second corner where the axis is
+        v = (x * side[:, 1] - y * side[:, 0]) * inverse  # of the third
+        t = z + u * side[:, 2] + v * other[:, 2]  # how far along the axis
         t = np.where(~flat & (t > 0.0) & (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0), t, np.inf)
         k = int(np.argmin(t))
         if not np.isfinite(t[k]):
@@ -505,9 +497,9 @@ def frames_between(before: Frames, after: Frames, time: float) -> Frames:
     u = min(max((time - before.time) / span, 0.0), 1.0) if span > 0 else 1.0
 
     def turned(p: np.ndarray, q: np.ndarray) -> np.ndarray:
-        q = np.where((np.sum(p * q, axis=-1) < 0.0)[..., None], -q, q)
+        q = np.where((np.einsum("...i,...i->...", p, q) < 0.0)[..., None], -q, q)
         out = p + (q - p) * u
-        return out / np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-12)
+        return out / np.maximum(np.sqrt(np.einsum("...i,...i->...", out, out)), 1e-12)[..., None]
 
     return Frames(time, before.a + (after.a - before.a) * u, turned(before.rot, after.rot),
                   before.pos + (after.pos - before.pos) * u, turned(before.turn, after.turn),

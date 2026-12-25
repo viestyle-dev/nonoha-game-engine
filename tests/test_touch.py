@@ -23,7 +23,7 @@ from test_articulation import (
 )
 
 from nonoha_game_engine import requests, systems, worlds
-from nonoha_game_engine.articulation import ArticulationSystem
+from nonoha_game_engine.articulation import ArticulationSystem, quat_rotate
 from nonoha_game_engine.ecs import World
 from nonoha_game_engine.schema import SCHEMA
 from nonoha_game_engine.skeleton import SkinFaces
@@ -40,6 +40,8 @@ from nonoha_game_engine.touch import (
     frames_between,
     line_capsule_spans,
     line_capsules,
+    line_frame,
+    placings,
     section_spans,
     view_lag,
 )
@@ -597,6 +599,44 @@ def test_the_drawn_skin_is_drawn_by_the_joints_each_corner_follows_and_gives_the
     assert drawn.first_hit(a, rot, np.array([0.8, 1.8, 2.0]), way) == (np.inf, -1)
     assert drawn.first_hit(a, rot, np.array([0.84, 1.06, -1.0]), way) == (np.inf, -1)  # the triangle is behind it
     assert DrawnSkin.of((SkinFaces.none(),)) is None
+
+
+def test_the_line_frame_is_turned_from_the_model_frame_with_the_way_as_its_third_axis():
+    for way in ((0.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.3, -0.5, -0.81), (0.0, 0.6, -0.8)):
+        way = np.array(way) / np.linalg.norm(way)
+        frame = line_frame(way)
+        assert np.allclose(frame @ frame.T, np.eye(3), atol=1e-12)
+        assert np.linalg.det(frame) == pytest.approx(1.0)
+        assert frame[2].tolist() == way.tolist()
+
+
+def test_placings_move_a_point_of_each_joints_frame_into_the_lines_frame_from_its_origin():
+    rng = np.random.default_rng(3)
+    a = rng.normal(size=(5, 3))
+    rot = rng.normal(size=(5, 4))
+    rot /= np.linalg.norm(rot, axis=1, keepdims=True)
+    origin, way = np.array([0.2, 1.4, 2.0]), np.array([0.3, -0.5, -0.81]) / np.linalg.norm([0.3, -0.5, -0.81])
+    point = rng.normal(size=(5, 3))
+    m = placings(a, rot, origin, way)
+    expected = (a + quat_rotate(rot, point) - origin) @ line_frame(way).T
+    assert np.allclose(np.einsum("nij,nj->ni", m, np.c_[point, np.ones(5)]), expected, atol=1e-12)
+
+
+def test_a_triangle_drawn_between_two_joints_is_touched_by_a_line_that_passes_between_their_balls():
+    """A triangle whose corners follow two joints by half each, the joints moved 1 m apart either way along x: it is
+    drawn where it is at rest, between the balls about its corners in each joint's frame (each 1 m off it, as wide
+    as the triangle), and a line through it touches it; one beside the box about the two balls touches none."""
+    corners = np.array([[[-0.2, -0.2, 0.0], [0.2, -0.2, 0.0], [0.0, 0.2, 0.0]]])
+    follows = np.full((1, 3, 2), [0, 1])
+    weights = np.full((1, 3, 2), 0.5)
+    drawn = DrawnSkin.of((SkinFaces(corners, follows, weights, np.stack([corners, corners], axis=2)),
+                          SkinFaces.none()))
+    assert drawn is not None
+    a = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    rot = np.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]])
+    way = np.array([0.0, 0.0, -1.0])
+    assert drawn.first_hit(a, rot, np.array([0.05, 0.0, 2.0]), way) == (pytest.approx(2.0), 0)
+    assert drawn.first_hit(a, rot, np.array([0.0, 0.5, 2.0]), way) == (np.inf, -1)
 
 
 def test_a_drawn_triangle_of_a_joint_not_to_be_touched_stops_the_line(world_of, tmp_path):
