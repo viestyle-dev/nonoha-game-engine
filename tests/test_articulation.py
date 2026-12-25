@@ -26,6 +26,7 @@ from nonoha_game_engine.articulation import (
     CONTACT_CORE,
     DEFAULT_CLEARANCE,
     MAX_JOINTS,
+    REACH,
     SKEW_PARTS,
     SKEW_SIGNS,
     ArticulationSystem,
@@ -35,6 +36,8 @@ from nonoha_game_engine.articulation import (
     blend_rotations,
     capsules_apart,
     clearance_push,
+    fitted_radius,
+    fitted_tip,
     kept_while_round,
     model_to_rest,
     quat_mul,
@@ -1081,6 +1084,34 @@ def test_skin_points_are_the_vertices_a_joint_follows_most_in_its_frame_at_rest(
     found = skin_points(doc, [binary])
     assert set(found) == {4}
     assert np.abs(found[4] - (ring((0.17, 0.38), 0.04) - ARM_AT[4])).max() < 1e-6
+
+
+def test_a_touch_body_ends_where_its_round_end_covers_the_skin():
+    """A tapered tip (hair's) ends a radius short of its farthest vertex, so a line past the drawn tip does not touch
+    it; a blunt end (a cylinder's) ends at it; and the end covers the REACH share of the vertices, no further than the
+    joint's own tip and not behind the joint."""
+    tip = np.array([0.0, 0.1, 0.0])
+    turn = 2.0 * np.pi * np.arange(16) / 16
+    def rings(radii: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        return np.concatenate([np.stack([r * np.sin(turn), np.full(16, y), r * np.cos(turn)], axis=1)
+                               for r, y in zip(radii, ys, strict=True)])
+    ys = np.linspace(0.0, 0.1, 21)
+    for points, short in ((rings(0.03 * (1.0 - ys / 0.1), ys), True), (rings(np.full(21, 0.03), ys), False)):
+        radius = fitted_radius(points, tip, 0.5)
+        end = fitted_tip(points, tip, radius)
+        assert end[0] == 0.0 and end[2] == 0.0 and 0.0 <= end[1] <= 0.1
+        reach = float(points[:, 1].max())
+        if short:  # the cone: its round end is about at its point, not a radius past it
+            assert end[1] + radius == pytest.approx(reach, abs=0.25 * radius)
+            assert end[1] + radius < reach + 0.25 * radius
+        else:  # the cylinder: at its vertices' REACH quantile along the line, a radius past the cone's
+            assert end[1] == pytest.approx(float(np.quantile(points[:, 1], REACH)), abs=1e-9)
+        apart = np.linalg.norm(points - np.clip(points[:, 1:2], 0.0, end[1]) * np.array([0.0, 1.0, 0.0]), axis=1)
+        inside = np.abs(np.linalg.norm(points[:, [0, 2]], axis=1)) <= radius + 1e-9
+        assert (apart[inside] <= radius + 1e-9).mean() >= REACH - 0.02  # the end covers the skin within the radius
+    behind = rings(np.full(5, 0.04), np.linspace(-0.02, 0.0, 5))  # a roll joint's skin about and behind the joint
+    assert fitted_tip(behind, tip, fitted_radius(behind, tip, 0.5)).tolist() == [0.0, 0.0, 0.0]
+    assert fitted_tip(behind, np.zeros(3), 0.04).tolist() == [0.0, 0.0, 0.0]  # no line: as it is
 
 
 def test_contact_bodies_are_fitted_to_the_skin_and_a_hand_covers_its_fingers(tmp_path):

@@ -369,7 +369,9 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   dent and the press's point), and a grab's distance along the line where the viewer saw it. Each capsule is as wide as its radius plus `reach` (0 m), only the joints the model
   lets be touched. A joint's touch body is its contact body where `contacts` fits that to the skin (a hand's covers its
   fingers), else a capsule along its body whose radius is the `fit` quantile of the distance of the vertices it follows
-  most from its line (when at least 12 follow it), else its body (`radii`): a touch is taken on the drawn skin, where
+  most from its line (when at least 12 follow it) and whose round end covers the 0.95 quantile of those within that
+  radius, no further than its body's (a tapered tip of hair ends a radius short of its farthest vertex, a blunt end at
+  it; a joint whose vertices lie about it, as a twist bone's, is a ball there), else its body (`radii`): a touch is taken on the drawn skin, where
   the page draws the dent. An end of a chain no vertex follows (`JointTable.undrawn` with no child: a VRM's end bone
   of hair or cloth, its body past the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor
   is stopped by it, so a hand drawn in front of a strand's tip is what a press there touches. A joint the model does not let be touched stops a line that passes through it: a press

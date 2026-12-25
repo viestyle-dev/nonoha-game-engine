@@ -352,6 +352,25 @@ def fitted_radius(points: np.ndarray, tip: np.ndarray, fit: float) -> float:
     return max(float(np.quantile(segment_distance(points, np.zeros(3), tip), fit)), 1e-3)
 
 
+def fitted_tip(points: np.ndarray, tip: np.ndarray, radius: float) -> np.ndarray:
+    """The end (its frame) of a capsule of ``radius`` from a joint toward ``tip``, fitted to ``points`` (its frame,
+    count × 3): where its round end covers the ``REACH`` quantile of those within its radius of its line (the others it
+    does not cover at any length), and no further than ``tip``. A point on its line needs the line to end a radius
+    short of it, one at the radius to end at it: a tapered tip (of hair) ends a radius short of the farthest vertex, a
+    blunt end as far as it."""
+    size = float(np.linalg.norm(tip))
+    if size < 1e-6:
+        return tip.copy()
+    axis = tip / size
+    along = points @ axis
+    off = np.linalg.norm(points - along[:, None] * axis, axis=1)
+    within = off <= radius
+    if within.any():
+        along, off = along[within], off[within]
+    need = along - np.sqrt(np.maximum(radius * radius - off * off, 0.0))
+    return axis * float(np.clip(np.quantile(need, REACH), 0.0, size))
+
+
 def capsules_apart(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray) -> float:
     """The distance between the segments ``a0``–``a1`` and ``b0``–``b1`` (each sampled at 17 points, so within a
     sixteenth of the longer)."""
@@ -580,7 +599,9 @@ class Body:
             self._pair_contacts(table, values.contacts, values.fit, positions, rotations)
         # each joint's touch body (what ``touch.RayHitSystem`` tests, in ``JointCapsules``): its contact body where
         # that is fitted to the skin (a hand's covers its fingers), else a capsule along its body fitted to the
-        # vertices it follows most, else its body; a touch is then taken on the drawn skin, where a dent shows. An end
+        # vertices it follows most (its radius and how far it reaches: ``fitted_tip``, so a tapered tip of hair is not
+        # touched a radius past where it is drawn), else its body; a touch is then taken on the drawn skin, where a
+        # dent shows. An end
         # of a chain no vertex follows (``JointTable.undrawn`` with no child: the end bone of hair or cloth, its body
         # past the drawn tip) draws nothing where its body is: it has no touch body, so a line neither touches it nor
         # is stopped by it, and what is drawn in front is what is touched (``touch_body``: the joints a line may
@@ -589,6 +610,7 @@ class Body:
         for i in np.flatnonzero(self.touch).tolist():
             if i not in self.contact_fitted and i < len(table.skin) and len(table.skin[i]) >= MIN_SKIN:
                 self.touch_radius[i] = fitted_radius(table.skin[i], self.tip[i], values.fit)
+                self.touch_tip[i] = fitted_tip(table.skin[i], self.tip[i], float(self.touch_radius[i]))
         bare = undrawn & ~parent_of_some
         bare[list(self.contact_fitted)] = False  # a contact body fitted to the skin covers the joints below it
         self.touch_body = self.touch & ~bare
