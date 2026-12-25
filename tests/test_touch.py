@@ -320,7 +320,7 @@ def test_a_press_that_goes_on_as_a_grab_is_one_touch(world_of):
     assert world.col("JointGrabs", "to")[row, 0].tolist() == pytest.approx([0.5, 1.53, pressed[2]], abs=0.01)
 
 
-def test_a_press_whose_line_left_the_body_goes_on_as_a_grab_of_the_point_it_last_touched(world_of):
+def test_a_press_whose_line_left_the_body_goes_on_as_a_grab_of_the_point_it_first_touched(world_of):
     world_id, entry = world_of(touch=["Head"])
     chain = Chain(world_id, entry)
     chain.tick()
@@ -335,7 +335,7 @@ def test_a_press_whose_line_left_the_body_goes_on_as_a_grab_of_the_point_it_last
     assert world.col("ViewerPress", "joint")[viewer] == HEAD
     chain.tick(12, row=viewer_row(5, eye, touch=True, origin=off))  # ... whose line the head has left (it moved on)
     assert world.col("Contacts", "joint")[row, 0] == -1
-    assert world.col("ViewerPress", "joint")[viewer] == HEAD  # the press keeps the point it last touched
+    assert world.col("ViewerPress", "joint")[viewer] == HEAD  # the press keeps the point it first touched
     chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=off))  # and goes on as a grab
     assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]  # it holds what it pressed, not nothing
     assert world.col("Contacts", "since")[row, 0] == pytest.approx(began)  # one touch: the face does not startle
@@ -344,6 +344,31 @@ def test_a_press_whose_line_left_the_body_goes_on_as_a_grab_of_the_point_it_last
     for _ in range(60):
         chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=off))
     assert held_at(world, row)[0] - start[0] > 0.04  # drawn toward the finger
+
+
+def test_a_press_whose_line_has_come_onto_another_part_goes_on_as_a_grab_of_the_part_it_first_touched(world_of):
+    """A long press on a part that moves on, the line then on another part (a waving hand, the hair behind it): the
+    grab holds the part the finger was put on, where it is now, not the part the line is on."""
+    world_id, entry = world_of(touch=["Head", "Spine"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    eye = (0, 1.53, 1)
+    low = (0, 1.35, 1)  # the line on the spine
+    chain.tick(6, row=viewer_row(5, eye, touch=True, origin=eye))  # a long press on the head ...
+    viewer = int(world.view("Viewer")[0])
+    chain.tick(12, row=viewer_row(5, eye, touch=True, origin=low))  # ... whose line is on the spine now
+    assert world.col("Contacts", "joint")[row, 0] == SPINE
+    assert world.col("ViewerPress", "joint")[viewer] == HEAD
+    chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=low))  # and goes on as a grab
+    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]  # the head, not the spine the line is on
+    assert world.col("JointGrabs", "to")[row, 0, :2].tolist() == pytest.approx([0.0, 1.35], abs=0.01)  # on the line
+    start = held_at(world, row)
+    for _ in range(60):
+        chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=low))
+    assert start[1] - held_at(world, row)[1] > 0.01  # the head drawn down toward the finger (the spine bends)
 
 
 def test_a_press_slid_off_and_back_onto_a_body_is_one_touch_and_a_lifted_one_is_forgotten(world_of):
