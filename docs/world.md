@@ -365,32 +365,44 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   behind the world's time, the nearest time with that remainder; 0 when not given or ahead) and `LocalTransform` at the eye, and `Renderable`
   of the kind named by the property `kind` (`viewer`) when the resource table has it. A viewer silent for `timeout`
   (2) seconds is taken out. These entities belong to a run: `Viewer` is not persist.
-- `RayHit` (update, before `Articulation`) tests each pressing line against the `JointCapsules` of the `Articulated`
-  entities on the pose its viewer sees: while a viewer is there, it keeps each entity's capsules of the last `rewind`
-  (0.5) seconds, by their `time`, and tests the line on those of the world's time `lag` seconds back, between the two
-  kept ticks around it (the newest pose, the tick before's, when the lag is 0 or `rewind` is 0). A page draws a little
-  behind the engine (between two bundles), so a hand that moves 1.3 m/s is 13 cm off the line under the finger on the
-  newest pose. The point hit is given where the same point of the joint's frame is now (the contact, the push, the
-  dent and the press's point), and a grab's distance along the line where the viewer saw it. Each capsule is as wide as its radius plus `reach` (0 m), only the joints the model
-  lets be touched. A joint's touch body is its contact body where `contacts` fits that to the skin (a hand's covers its
-  fingers), else a capsule fitted to the vertices it follows most (when at least 12 follow it), along its body's
-  line. Its line runs through the middle of their section (midway between their sides, the 0.05 and 0.95 quantiles of
-  their offsets across the joint's line either way: a strip of hair hangs to one side of its bone, a head is fuller
-  behind its bone than before it), and its section is as flat as theirs: `thin` times as thick across the way they
-  spread least as it is wide (the ratio of the distances between their sides those two ways, 0.1 to 1), and its
-  radius is half the distance between their sides the way they spread most: the ellipse between the sides, so a strip
-  of hair is covered to its edges and a limb to its skin. Where the section is stretched round, its line spans them:
-  it begins where its round start covers the 0.05 quantile of those within its radius along the line and ends where
-  its round end covers the 0.95 quantile, no further than its body's end (a tapered tip of hair ends a radius short of
-  its farthest vertex, a blunt end at it; the skin of a twist bone along its limb behind it is covered where it is,
-  as wide as the limb; skin about one point is a ball there). So a strip of hair is touched where it is drawn and not
-  where a sleeve is drawn beside it, and a forearm not a ball's width beside it. Else its body (`radii`): a touch is taken on the drawn skin, where
-  the page draws the dent. An end of a chain no vertex follows (`JointTable.undrawn` with no child: a VRM's end bone
-  of hair or cloth, its body past the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor
-  is stopped by it, so a hand drawn in front of a strand's tip is what a press there touches. A joint the model does not let be touched stops a line that passes through it: a press
-  on the chest does not touch the hair hanging behind it (a joint the line is still in where it enters the touched
-  one, as where two bodies meet, does not). The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
-  f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
+- `RayHit` (update, before `Articulation`) tests each pressing line against the drawn skin of the `Articulated`
+  entities, or their `JointCapsules` where a model has none, on the pose its viewer sees: while a viewer is there, it
+  keeps each entity's joint frames of the last `rewind` (0.5) seconds, by their `time`, and tests the line on those of
+  the world's time `lag` seconds back, between the two kept ticks around it (the newest pose, the tick before's, when
+  the lag is 0 or `rewind` is 0). A page draws a little behind the engine (between two bundles), so a hand that moves
+  1.3 m/s is 13 cm off the line under the finger on the newest pose. The point hit is given where the same point of
+  the joint's frame is now (the contact, the push, the dent and the press's point), and a grab's distance along the
+  line where the viewer saw it.
+- A model's drawn skin is the triangles of its file's skinned meshes (`JointTable.faces`, read once per model while a
+  viewer is there), drawn on the pose the line is tested on as a page skins them: each vertex is at the sum of the
+  places the joints it follows move it to, by its weights (its place in each joint's frame at rest, through the
+  skin's `inverseBindMatrices`). A triangle carried as one piece by one joint would be up to 13 cm off the drawn skin
+  where a shoulder bends (the bundled model's sleeve tops and upper chest; on its motions, 7 to 11% of the lines
+  that touch it would touch another joint or a place more than 1 cm off). The line touches the first triangle it
+  crosses (either face), at the point it crosses it, and the joint the skin there follows most (its corners' weights
+  by the share of the way the point is between them: cloth over a shoulder that follows the shoulder 0.5 and the
+  upper chest 0.3 is the shoulder, though most of its corners follow the upper chest most). If the model does not
+  let that joint be touched, the line touches nothing (what is behind it is not touched through it: a press on the
+  chest does not touch the hair hanging behind it). The triangles a joint carries (two or three of their corners
+  follow it most) are in leaves of 16 near one another and the leaves in blocks of 16; a leaf or block has a ball in
+  the frame of each joint its vertices follow, and on a pose it is in the ball about those balls where their joints
+  are: a line is tested on the triangles of the leaves whose balls it passes, of the blocks whose balls it passes, and
+  only their vertices are drawn (a press on the bundled model's head draws about 400 of its 50,008 vertices and tests
+  about 280 of its 36,470 triangles, and gives what testing every triangle gives).
+- A model without a skinned mesh of triangles is touched on its `JointCapsules`, each as wide as its radius plus
+  `reach` (0 m), only the joints the model lets be touched. A joint's touch body is its contact body where `contacts`
+  fits that to the skin (a hand's covers its fingers), else a capsule fitted to the vertices it follows most (when at
+  least 12 follow it), along its body's line. Its line runs through the middle of their section (midway between
+  their sides, the 0.05 and 0.95 quantiles of their offsets across the joint's line either way), and its section is
+  as flat as theirs: `thin` times as thick across the way they spread least as it is wide (0.1 to 1), and its radius
+  is half the distance between their sides the way they spread most. Where the section is stretched round, its line
+  spans them: it begins where its round start covers the 0.05 quantile of those within its radius along the line and
+  ends where its round end covers the 0.95 quantile, no further than its body's end. Else its body (`radii`). An end
+  of a chain no vertex follows (`JointTable.undrawn` with no child: a VRM's end bone of hair or cloth, its body past
+  the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor is stopped by it. A joint the
+  model does not let be touched stops a line that passes through it (a joint the line is still in where it enters the
+  touched one, as where two bodies meet, does not).
+- What the line touches is the viewer's contact: `Contacts` (`joint` i16[4], `point` f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
   While it presses, the viewer keeps the point its press first touched (where the finger was put on the body):
   `ViewerPress` on the viewer (`entity` u32, `joint` i16, `point` f32[3] in the joint's frame, `since` f32), also

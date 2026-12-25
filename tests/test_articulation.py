@@ -55,6 +55,7 @@ from nonoha_game_engine.skeleton import (
     model_table,
     read_gltf,
     read_joint_table,
+    skin_faces,
     skin_points,
 )
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
@@ -158,6 +159,20 @@ def test_quat_rotate_gives_the_bits_of_the_cross_products_for_every_broadcast(q_
         assert out.shape == expected.shape and out.dtype == expected.dtype
         assert np.array_equal(out, expected)
 
+
+
+def test_quat_rotate_of_one_vector_in_floats_gives_the_bits_of_the_arrays():
+    """One float64 vector by one rotation is turned in Python's floats: the bits of the same arithmetic on arrays (the
+    rows of one call on many), for vectors near 0 and far, rotations near none and half round."""
+    rng = np.random.default_rng(5)
+    q = rng.normal(size=(2000, 4)) * np.array([1.0, 1.0, 1.0, 1.0])
+    q[:500, :3] *= 1e-6  # near no turn
+    q[500:1000, 3] *= 1e-6  # near half round
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    v = rng.normal(size=(2000, 3)) * np.logspace(-6, 3, 2000)[:, None]
+    rows = quat_rotate(q, v)
+    for k in range(2000):
+        assert np.array_equal(quat_rotate(q[k], v[k]), rows[k])
 
 # -- the joint table --
 
@@ -812,13 +827,17 @@ def ring(center_x: tuple[float, float], radius: float, count: int = 16) -> np.nd
 
 
 def with_skin(doc: dict, points: dict[int, np.ndarray],
-              at: dict[int, tuple[float, float, float]] = ARM_AT) -> tuple[dict, bytes]:
+              at: dict[int, tuple[float, float, float]] = ARM_AT, triangles: bool = False,
+              blend: tuple[float, int, float] | None = None) -> tuple[dict, bytes]:
     """``doc`` with a skinned mesh whose vertices ``points[node]`` (model frame) follow that joint node alone, and the
-    skin's inverse bind matrices (each joint's rest position ``at[node]``, its rotation the identity); and its bytes."""
+    skin's inverse bind matrices (each joint's rest position ``at[node]``, its rotation the identity); and its bytes.
+    The mesh draws its vertices as points (mode 0), or with ``triangles`` three by three as triangles (mode 4). With
+    ``blend`` (w, node, v), each vertex follows its node by w and the node ``node`` by v."""
     nodes = list(points)
     positions = np.concatenate([points[n] for n in nodes]).astype("<f4")
-    joints = np.concatenate([np.tile([n, 0, 0, 0], (len(points[n]), 1)) for n in nodes]).astype("<u1")
-    weights = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype="<f4"), (len(positions), 1))
+    other, given = (0, (1.0, 0.0)) if blend is None else (blend[1], (blend[0], blend[2]))
+    joints = np.concatenate([np.tile([n, other, 0, 0], (len(points[n]), 1)) for n in nodes]).astype("<u1")
+    weights = np.tile(np.array([*given, 0.0, 0.0], dtype="<f4"), (len(positions), 1))
     binds = np.tile(np.eye(4, dtype="<f4"), (len(doc["nodes"]), 1, 1))
     for n, place in at.items():
         binds[n][:3, 3] = -np.asarray(place)  # column-major: the translation is the last column
@@ -835,7 +854,8 @@ def with_skin(doc: dict, points: dict[int, np.ndarray],
     skins = [{**doc["skins"][0], "inverseBindMatrices": 3}]
     return {**doc, "nodes": [*doc["nodes"], {"name": "Body", "mesh": 0, "skin": 0}], "skins": skins,
             "buffers": [{"byteLength": offset}], "bufferViews": views, "accessors": accessors,
-            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}]}]}, \
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2},
+                                        "mode": 4 if triangles else 0}]}]}, \
         b"".join(blobs)
 
 
@@ -1086,6 +1106,30 @@ def test_skin_points_are_the_vertices_a_joint_follows_most_in_its_frame_at_rest(
     found = skin_points(doc, [binary])
     assert set(found) == {4}
     assert np.abs(found[4] - (ring((0.17, 0.38), 0.04) - ARM_AT[4])).max() < 1e-6
+
+
+
+def test_skin_faces_are_the_triangles_a_joint_carries_in_its_frame_at_rest():
+    """A triangle is carried by the joint two or three of its corners follow most, else by its first corner's, its
+    three corners in that joint's frame at rest, with the joints each corner follows, how much (over their sum) and
+    where it is in each of their frames at rest; a mesh drawn as points has none."""
+    a, b, c = np.array([0.2, 1.47, 0.03]), np.array([0.6, 1.47, 0.03]), np.array([0.65, 1.42, 0.03])
+    for points, carrier in (({4: [a, b], 6: [c]}, 4), ({4: [a], 6: [b, c]}, 6), ({6: [a], 7: [b], 4: [c]}, 6)):
+        doc, binary = with_skin(arm_doc(), {n: np.array(p) for n, p in points.items()}, triangles=True)
+        found = skin_faces(doc, [binary])
+        assert set(found) == {carrier}
+        assert np.abs(found[carrier].corners[0] - (np.array([a, b, c]) - ARM_AT[carrier])).max() < 1e-6
+        follows = [n for n, p in points.items() for _ in p]
+        assert found[carrier].joints[0, :, 0].tolist() == follows  # each its own
+        assert found[carrier].weights[0, :, 0].tolist() == [1.0, 1.0, 1.0]
+        assert np.abs(found[carrier].places[0, :, 0] - (np.array([a, b, c]) - [ARM_AT[n] for n in follows])).max() < 1e-6
+    doc, binary = with_skin(arm_doc(), {4: np.array([a, b, c])}, triangles=True, blend=(0.6, 6, 0.2))
+    faces = skin_faces(doc, [binary])[4]
+    assert faces.joints[0, :, :2].tolist() == [[4, 6]] * 3
+    assert faces.weights[0, :, :2] == pytest.approx(np.array([[0.75, 0.25]] * 3))  # 0.6 and 0.2 over their sum
+    assert np.abs(faces.places[0, :, 1] - (np.array([a, b, c]) - ARM_AT[6])).max() < 1e-6  # in the frame of node 6
+    doc, binary = with_skin(arm_doc(), {4: np.array([a, b, c])})
+    assert skin_faces(doc, [binary]) == {}
 
 
 def test_a_touch_body_spans_its_skin_where_its_round_ends_cover_it():

@@ -11,6 +11,8 @@
   other: ValueError. ``undrawn`` are the joints that no vertex of the file's skinned meshes follows (``JOINTS_n`` with a
   weight above 0); a file with no skinned mesh has none. ``skin`` are, for each joint, the vertices whose largest weight
   is on it, in the joint's frame at rest (through the skin's ``inverseBindMatrices``): what the joint's body is fitted to.
+  ``faces`` are, for each joint, the triangles it carries (``skin_faces``: those most of whose corners follow it most),
+  each corner in the frame at rest of each joint it follows: the drawn skin a line under a finger is tested against.
 - The model's frame faces +Z, its left is +X (VRM 1.0 and glTF). A VRM 0.x model faces -Z: the transforms of its root
   joints are turned half round about Y (``faces_back``), so a clip, a force and a gaze are written in one frame for
   every model, and a page that draws it turns its scene the same way.
@@ -27,7 +29,7 @@ from __future__ import annotations
 import base64
 import json
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
@@ -72,6 +74,9 @@ class JointTable:
     undrawn: tuple[int, ...] = ()  # the joints no vertex follows (none when the file has no skinned mesh)
     # each joint's vertices (count × 3, the joint's frame at rest): those whose largest weight is on it
     skin: tuple[np.ndarray, ...] = field(default=(), compare=False)
+    # each joint's triangles (its frame at rest) and the joints their corners follow, with their places in those
+    # joints' frames: those it carries (``skin_faces``)
+    faces: tuple[SkinFaces, ...] = field(default=(), compare=False)
 
     def __len__(self) -> int:
         return len(self.names)
@@ -159,10 +164,28 @@ def _weights(doc: dict, buffers: list[bytes], index: int) -> np.ndarray:
     return values.astype(np.float64)
 
 
-def skin_points(doc: dict, buffers: list[bytes]) -> dict[int, np.ndarray]:
-    """For each joint node, the vertices of the skinned meshes whose largest weight is on it, in the joint's frame at
-    rest (the skin's inverse bind matrix of the joint times the vertex); a node no vertex follows most is absent."""
-    found: dict[int, list[np.ndarray]] = {}
+TRIANGLES = 4  # a glTF primitive's mode that draws triangles (its default)
+
+
+@dataclass(frozen=True)
+class SkinnedPrimitive:
+    """A primitive of a skinned mesh that has positions, joints and weights."""
+
+    joints: list[int]  # the skin's joint nodes, by slot
+    bind: np.ndarray  # their inverse bind matrices (slots × 4 × 4, row-major)
+    positions: np.ndarray  # the vertices' (count × 3, the mesh's frame)
+    slots: np.ndarray  # the slots each vertex follows (count × k: JOINTS_0, JOINTS_1, …)
+    weights: np.ndarray  # how much it follows each (count × k)
+    most: np.ndarray  # the slot its largest weight is on (count)
+    primitive: dict
+
+    def at_rest(self, slot: int, at: np.ndarray) -> np.ndarray:
+        """``at`` (… × 3, the mesh's frame) in the frame at rest of the joint of ``slot``."""
+        return at @ self.bind[slot][:3, :3].T + self.bind[slot][:3, 3]
+
+
+def _skinned_primitives(doc: dict, buffers: list[bytes]) -> Iterator[SkinnedPrimitive]:
+    """Each primitive of a skinned mesh that has positions, joints and weights."""
     for node in doc.get("nodes", []):
         if "mesh" not in node or "skin" not in node:
             continue
@@ -184,14 +207,93 @@ def skin_points(doc: dict, buffers: list[bytes]) -> dict[int, np.ndarray]:
                 n += 1
             slots = np.concatenate([j for j, _ in sets], axis=1)
             weights = np.concatenate([w for _, w in sets], axis=1)
-            most = slots[np.arange(len(slots)), np.argmax(weights, axis=1)]
-            positions = accessor(doc, buffers, attributes["POSITION"]).astype(np.float64)
-            for slot in np.unique(most).tolist():
-                if slot >= len(joints):
-                    continue
-                at = positions[most == slot]
-                found.setdefault(joints[slot], []).append(at @ bind[slot][:3, :3].T + bind[slot][:3, 3])
+            yield SkinnedPrimitive(joints, bind, accessor(doc, buffers, attributes["POSITION"]).astype(np.float64),
+                                   slots, weights, slots[np.arange(len(slots)), np.argmax(weights, axis=1)], primitive)
+
+
+def skin_points(doc: dict, buffers: list[bytes]) -> dict[int, np.ndarray]:
+    """For each joint node, the vertices of the skinned meshes whose largest weight is on it, in the joint's frame at
+    rest (the skin's inverse bind matrix of the joint times the vertex); a node no vertex follows most is absent."""
+    found: dict[int, list[np.ndarray]] = {}
+    for part in _skinned_primitives(doc, buffers):
+        for slot in np.unique(part.most).tolist():
+            if slot < len(part.joints):
+                found.setdefault(part.joints[slot], []).append(part.at_rest(slot, part.positions[part.most == slot]))
     return {node: np.concatenate(parts) for node, parts in found.items()}
+
+
+@dataclass(frozen=True)
+class SkinFaces:
+    """The triangles one joint carries: their corners (count × 3 × 3, the joint's frame at rest), the joints each corner
+    follows (count × 3 × k; node numbers from ``skin_faces``, the table's joints in ``JointTable.faces``; -1: none),
+    its weights on them (count × 3 × k, summing to 1) and where it is in the frame at rest of each (count × 3 × k × 3;
+    0 where it follows none): on a pose, a corner is drawn at the sum of the places its joints move these to, by the
+    weights."""
+
+    corners: np.ndarray
+    joints: np.ndarray
+    weights: np.ndarray
+    places: np.ndarray
+
+    @classmethod
+    def none(cls) -> SkinFaces:
+        return cls(np.zeros((0, 3, 3)), np.zeros((0, 3, 1), dtype=np.int64), np.zeros((0, 3, 1)),
+                   np.zeros((0, 3, 1, 3)))
+
+    def __len__(self) -> int:
+        return len(self.corners)
+
+
+def _joined(parts: list[SkinFaces]) -> SkinFaces:
+    """``parts`` as one, their corners' joints, weights and places padded to the most any has (-1, 0, 0)."""
+    k = max(p.joints.shape[2] for p in parts)
+
+    def pad(a: np.ndarray, value: float) -> np.ndarray:
+        return np.pad(a, ((0, 0), (0, 0), (0, k - a.shape[2]), *([(0, 0)] * (a.ndim - 3))), constant_values=value)
+
+    return SkinFaces(np.concatenate([p.corners for p in parts]), np.concatenate([pad(p.joints, -1) for p in parts]),
+                     np.concatenate([pad(p.weights, 0.0) for p in parts]),
+                     np.concatenate([pad(p.places, 0.0) for p in parts]))
+
+
+def skin_faces(doc: dict, buffers: list[bytes]) -> dict[int, SkinFaces]:
+    """For each joint node, the triangles of the skinned meshes (primitives of mode 4, by their ``indices`` or their
+    vertices three by three) that it carries, with the joints their corners follow, how much (the weights over their
+    sum) and where each corner is in the frame at rest of each of them (through the skin's ``inverseBindMatrices``): a
+    triangle is carried by the joint two or three of its corners follow most (by their largest weight), else by its
+    first corner's, and its corners are also given in that joint's frame (``corners``: near triangles of a joint are
+    tested together). A corner that follows none is taken to follow its triangle's joint. A node that carries none is
+    absent."""
+    found: dict[int, list[SkinFaces]] = {}
+    for part in _skinned_primitives(doc, buffers):
+        if part.primitive.get("mode", TRIANGLES) != TRIANGLES:
+            continue
+        if "indices" in part.primitive:
+            corners = accessor(doc, buffers, part.primitive["indices"]).astype(np.int64).reshape(-1)
+        else:
+            corners = np.arange(len(part.positions))
+        corners = corners[: len(corners) // 3 * 3].reshape(-1, 3)
+        if not len(corners):
+            continue
+        slot = part.most[corners]  # count × 3
+        carrier = np.where((slot[:, 1] == slot[:, 2]) & (slot[:, 0] != slot[:, 1]), slot[:, 1], slot[:, 0])
+        nodes = np.array([*part.joints, -1])  # a slot past the skin's joints follows none
+        for s in np.unique(carrier).tolist():
+            if s >= len(part.joints):
+                continue
+            mine = corners[carrier == s]
+            slots = part.slots[mine]
+            weights = np.where(slots < len(part.joints), part.weights[mine], 0.0)
+            none = weights.sum(axis=2) <= 0.0
+            slots[none, 0], weights[none, 0] = s, 1.0
+            weights = weights / weights.sum(axis=2, keepdims=True)
+            followed = np.where(weights > 0.0, nodes[np.minimum(slots, len(part.joints))], -1)
+            bind = part.bind[np.minimum(slots, len(part.joints) - 1)]  # count × 3 × k × 4 × 4
+            at = part.positions[mine]
+            places = np.einsum("tckij,tcj->tcki", bind[..., :3, :3], at) + bind[..., :3, 3]
+            found.setdefault(part.joints[s], []).append(
+                SkinFaces(part.at_rest(s, at), followed, weights, np.where((weights > 0.0)[..., None], places, 0.0)))
+    return {node: _joined(parts) for node, parts in found.items()}
 
 
 def _compose(outer: Transform, inner: Transform) -> Transform:
@@ -293,10 +395,11 @@ def _constraints(nodes: list, index_of: dict[int, int], parents: list[int]) -> t
 
 
 def joint_table(doc: dict, spring_names: tuple[str, ...] = (), weighted: set[int] | None = None,
-                skin: dict[int, np.ndarray] | None = None) -> JointTable:
+                skin: dict[int, np.ndarray] | None = None, faces: dict[int, SkinFaces] | None = None) -> JointTable:
     """The joints of every skin of ``doc`` (a glTF JSON), parents before children (then by node number); ``weighted``:
     the joint nodes a vertex follows (``weighted_nodes``; None: every joint is drawn); ``skin``: the vertices each
-    joint node follows most (``skin_points``; None: none)."""
+    joint node follows most (``skin_points``; None: none); ``faces``: the triangles each joint node carries
+    (``skin_faces``; None: none)."""
     nodes = doc["nodes"]
     joint_nodes = sorted({int(j) for skin in doc.get("skins", []) for j in skin["joints"]})
     joint_set = set(joint_nodes)
@@ -341,13 +444,24 @@ def joint_table(doc: dict, spring_names: tuple[str, ...] = (), weighted: set[int
         constraints=_constraints(nodes, index_of, parents),
         undrawn=() if weighted is None else tuple(i for i, node in enumerate(ordered) if node not in weighted),
         skin=() if skin is None else tuple(skin.get(node, np.zeros((0, 3))) for node in ordered),
+        faces=() if faces is None else _faces_of(faces, ordered),
     )
+
+
+def _faces_of(faces: dict[int, SkinFaces], ordered: list[int]) -> tuple[SkinFaces, ...]:
+    """``faces`` (by joint node) for each joint of the table, in its order, their corners' joint nodes as the
+    table's joints (-1: none)."""
+    index = np.full(max([*ordered, *(int(f.joints.max(initial=-1)) for f in faces.values())]) + 2, -1)
+    index[ordered] = np.arange(len(ordered))
+    return tuple(SkinFaces(f.corners, index[f.joints], f.weights, f.places) if (f := faces.get(node)) is not None
+                 else SkinFaces.none() for node in ordered)
 
 
 def read_joint_table(path: Path, spring_names: tuple[str, ...] = ()) -> JointTable:
     doc, binary = read_chunks(Path(path))
     buffers = read_buffers(Path(path), doc, binary)
-    return joint_table(doc, spring_names, weighted_nodes(doc, buffers), skin_points(doc, buffers))
+    return joint_table(doc, spring_names, weighted_nodes(doc, buffers), skin_points(doc, buffers),
+                       skin_faces(doc, buffers))
 
 
 def model_table(entries, present: Callable[[str], bool] = lambda _path: True) -> tuple[list[str], list[dict]]:

@@ -26,12 +26,14 @@ from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.articulation import ArticulationSystem
 from nonoha_game_engine.ecs import World
 from nonoha_game_engine.schema import SCHEMA
+from nonoha_game_engine.skeleton import SkinFaces
 from nonoha_game_engine.snapshot import SCENE_FORM, form_components
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
 from nonoha_game_engine.touch import (
     GRAB,
     VIEW_TIME_TURN,
     VIEWER_VALUES,
+    DrawnSkin,
     Frames,
     RayHitSystem,
     ViewersSystem,
@@ -518,6 +520,91 @@ def test_a_body_that_may_not_be_touched_hides_what_is_behind_it_but_not_where_bo
 
 
 SIDE = np.array([0.5, 0.0, 0.0], dtype=np.float32)  # a move of every joint, in the model's frame
+
+
+# the skin's slots of model_doc's head and hair (its skin's joints are nodes 7, 6, 4, 3, 2, 1) and their rest places
+HEAD_SLOT, HAIR_SLOT = 3, 2
+DRAWN_AT = {HEAD_SLOT: (0.0, 1.5, 0.0), HAIR_SLOT: (0.0, 1.6, -0.05)}
+
+
+def quad(x: tuple[float, float], z: float) -> np.ndarray:
+    """Two triangles (6 corners, model frame) facing +Z at ``z``, from x ``x[0]`` to ``x[1]`` and y 1.46 to 1.56."""
+    (x0, x1), y0, y1 = x, 1.46, 1.56
+    return np.array([[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y0, z], [x1, y1, z], [x0, y1, z]])
+
+
+def drawn_face(world_of, tmp_path, touch=None):
+    """A world whose model's head carries a drawn face 2 cm before its bone (inside its capsule, 3.5 cm wide) and its
+    hair a strip 3 cm before it on the right (x 0 to 6 cm): (chain, world, row)."""
+    doc, binary = with_skin(model_doc(), {HEAD_SLOT: quad((-0.06, 0.06), 0.02), HAIR_SLOT: quad((0.0, 0.06), 0.03)},
+                            at=DRAWN_AT, triangles=True)
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(doc, binary))
+    world_id, entry = world_of(touch=touch)
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(2)
+    return chain, entry.world, row
+
+
+def pressed_at(chain, world, row, x: float) -> tuple[int, np.ndarray]:
+    """The joint and the point (model frame) a press from the front at x, y 1.51 touches (-1: none)."""
+    chain.tick(row=viewer_row(1, (x, 1.51, 1), touch=True, origin=(x, 1.51, 1), direction=(0, 0, -1)))
+    joint = int(world.col("Contacts", "joint")[row, 0])
+    point = world.col("Contacts", "point")[row, 0].astype(np.float64)
+    chain.tick(30, row=viewer_row(1, (x, 1.51, 1)))  # lifted: the next press is a touch of its own
+    return joint, point
+
+
+def test_a_line_touches_the_drawn_triangle_it_crosses_first_not_the_capsule_it_enters_first(world_of, tmp_path):
+    """On a model with a drawn skin, the line touches what is drawn under the finger: the face where the head's
+    capsule reaches before it, the strip of hair before the face where the capsule of the head is entered first (as
+    a sleeve's body reaches before the strip of hair drawn in front of it), and the strip where it is beside every
+    capsule; the point is on the triangle, where the dent is drawn."""
+    chain, world, row = drawn_face(world_of, tmp_path)
+    joint, point = pressed_at(chain, world, row, -0.03)
+    assert joint == HEAD
+    assert point[2] == pytest.approx(0.02, abs=0.004)  # on the drawn face, not on the capsule (2.4 cm before it)
+    joint, point = pressed_at(chain, world, row, 0.03)
+    assert joint == HAIR  # the head's capsule is entered at z 1.8 cm, behind the strip drawn at 3 cm
+    assert point[2] == pytest.approx(0.03, abs=0.004)
+    joint, _ = pressed_at(chain, world, row, 0.05)
+    assert joint == HAIR  # beside the head's capsule and the hair's: the strip is drawn there
+    joint, _ = pressed_at(chain, world, row, 0.09)
+    assert joint == -1  # beside every triangle: nothing is drawn there
+
+
+def test_the_drawn_skin_is_drawn_by_the_joints_each_corner_follows_and_gives_the_one_followed_most_where_hit():
+    """A triangle carried by joint 0 whose first corner follows joint 0 by 0.6 and joint 1 by 0.4, its second joint 0
+    and its third joint 1 alone, on a pose where joint 0 is moved 1 m up and turned a quarter round about z and joint 1
+    is moved 1 m along x: each corner is drawn between where its joints put it, by the weights (as a page skins it),
+    and a line touches, where it crosses it, the joint the skin there follows most. Where the triangle would be if
+    joint 0 carried it as one piece, nothing is drawn; a line past it, or before its origin, touches none."""
+    corners = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])  # at rest, where both frames are
+    follows = np.array([[[0, 1], [0, -1], [1, -1]]])
+    weights = np.array([[[0.6, 0.4], [1.0, 0.0], [1.0, 0.0]]])
+    places = np.stack([corners, corners], axis=2) * (weights > 0.0)[..., None]
+    drawn = DrawnSkin.of((SkinFaces(corners, follows, weights, places), SkinFaces.none()))
+    assert drawn is not None
+    a = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+    rot = np.array([[0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4)], [0.0, 0.0, 0.0, 1.0]])
+    drawn_at = np.array([[0.4, 0.6], [0.0, 2.0], [1.0, 1.0]])  # 0.6 (0, 1) + 0.4 (1, 0); (0, 2) by joint 0; (1, 1)
+    way = np.array([0.0, 0.0, -1.0])
+    for share, joint in (((0.1, 0.1, 0.8), 1), ((0.1, 0.8, 0.1), 0), ((0.8, 0.1, 0.1), 0)):
+        x, y = np.array(share) @ drawn_at
+        assert drawn.first_hit(a, rot, np.array([x, y, 2.0]), way) == (pytest.approx(2.0), joint)
+    assert drawn.first_hit(a, rot, np.array([-0.5, 1.2, 2.0]), way) == (np.inf, -1)  # in the one-piece triangle
+    assert drawn.first_hit(a, rot, np.array([0.8, 1.8, 2.0]), way) == (np.inf, -1)
+    assert drawn.first_hit(a, rot, np.array([0.84, 1.06, -1.0]), way) == (np.inf, -1)  # the triangle is behind it
+    assert DrawnSkin.of((SkinFaces.none(),)) is None
+
+
+def test_a_drawn_triangle_of_a_joint_not_to_be_touched_stops_the_line(world_of, tmp_path):
+    """A triangle the line crosses first that a joint the model does not let be touched carries hides what is drawn
+    behind it."""
+    chain, world, row = drawn_face(world_of, tmp_path, touch=["Head"])
+    assert pressed_at(chain, world, row, 0.03)[0] == -1  # the strip of hair in front of the face
+    assert pressed_at(chain, world, row, -0.03)[0] == HEAD
 
 
 def test_the_view_time_is_taken_back_to_the_lag_behind_now_across_the_turn_of_its_remainder():

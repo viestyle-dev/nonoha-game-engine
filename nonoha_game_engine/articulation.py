@@ -309,7 +309,13 @@ def turn_toward(current: np.ndarray, goal: np.ndarray, most: float) -> np.ndarra
 def quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
     """``v`` (…, 3) turned by the unit rotations ``q`` (…, 4; x, y, z, w): v + w t + u × t, t = 2 u × v. The cross
     products are written out (the same arithmetic as ``np.cross``, so the same bits, without its axis handling: 2 to 3
-    times faster on one vector or a model's joints)."""
+    times faster on one vector or a model's joints); one vector of float64 by one rotation is turned in Python's floats
+    (the same arithmetic in the same order, so the same bits, without numpy's cost for each step: 3 times faster)."""
+    if q.ndim == 1 and v.ndim == 1 and q.dtype == np.float64 and v.dtype == np.float64:
+        (ux, uy, uz, w), (vx, vy, vz) = q.tolist(), v.tolist()
+        tx, ty, tz = 2.0 * (uy * vz - uz * vy), 2.0 * (uz * vx - ux * vz), 2.0 * (ux * vy - uy * vx)
+        return np.array([vx + w * tx + (uy * tz - uz * ty), vy + w * ty + (uz * tx - ux * tz),
+                         vz + w * tz + (ux * ty - uy * tx)])
     ux, uy, uz, w = q[..., 0:1], q[..., 1:2], q[..., 2:3], q[..., 3:4]
     vx, vy, vz = v[..., 0:1], v[..., 1:2], v[..., 2:3]
     tx, ty, tz = 2.0 * (uy * vz - uz * vy), 2.0 * (uz * vx - ux * vz), 2.0 * (ux * vy - uy * vx)
@@ -1896,6 +1902,14 @@ class ClipJoints:
     tracks: TrackStack
 
 
+def model_file(ctx, model: int) -> Path:
+    """The file of model ``model`` of the resource table (``model_defs``): the first of its paths in the world's data
+    folder that is there (``datafiles.resolve``); KeyError for a world with no data folder."""
+    if ctx.data_dir is None:
+        raise KeyError("the world has no data folder")
+    return Path(datafiles.resolve(ctx.data_dir, ctx.resources["model_defs"][model]["file"], MODEL_SUFFIXES))
+
+
 class ArticulationSystem(SystemNode):
     """Solve the joints of the Articulated entities as one body: targets, forces, gravity and springs (MuJoCo)"""
 
@@ -1959,8 +1973,7 @@ class ArticulationSystem(SystemNode):
         else:
             try:
                 values = BodyValues.read(defs[model])
-                path = datafiles.resolve(ctx.data_dir, defs[model]["file"], MODEL_SUFFIXES)
-                table = read_joint_table(Path(path), values.springs)
+                table = read_joint_table(model_file(ctx, model), values.springs)
                 if not 1 <= len(table) <= MAX_JOINTS:
                     raise ValueError(f"it has {len(table)} joints (1..{MAX_JOINTS} are solved)")
                 body = Body(table, values)

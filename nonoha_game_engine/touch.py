@@ -7,16 +7,20 @@ poses its page draws, modulo ``VIEW_TIME_TURN``; its ``Viewer.lag`` is how far b
 Each viewer is an entity with ``Viewer`` and ``LocalTransform`` at the eye, and ``Renderable`` of the kind named by the property ``kind`` (with ``Params``, so it is
 a row of the scene) when the resource table has it (so a page can show where the viewers are). A viewer that sends nothing for ``timeout`` seconds is taken out.
 
-``RayHit`` tests the line of each pressing viewer against the capsules of the ``Articulated`` entities
-(``JointCapsules``, written by ``Articulation`` after its tick: each joint's touch body, fitted to the model's skin
-where the joint has skin), each as wide as its radius and ``reach`` (0: the skin), and only the joints the model's
-entry lets be touched (a line that passes through one of the others before does not touch what is behind it). The
-test is on the pose the viewer sees: RayHit keeps the capsules of the last ``rewind`` seconds and tests the line on
-those of the world's time ``Viewer.lag`` back (a page draws behind the engine, and a fast hand is elsewhere on the
-newest pose); the point hit is given where the same point of the joint's frame is now. The nearest capsule along
-the line is the viewer's contact: it is written to the entity's ``Contacts`` and pushes the joint's body with ``push``
-newtons along the line, at the point hit (``JointForces`` with ``at``), so ``Articulation`` moves the body and dents
-the surface there in the same solver.
+``RayHit`` tests the line of each pressing viewer against the drawn skin of the ``Articulated`` entities
+(``DrawnSkin``: the triangles of the model file's skinned meshes, each vertex drawn by the joints it follows as a
+page skins it, on the joints' frames ``Articulation`` writes in ``JointCapsules`` after its tick): it touches the
+first triangle it crosses, at the point it crosses it, and the joint the skin there follows most, if the model's
+entry lets that joint be touched (else the line
+touches nothing: what is behind is not touched through it). A model without a drawn skin is touched on its capsules
+(``JointCapsules``: each joint's touch body, fitted to the model's skin where the joint has skin), each as wide as its
+radius and ``reach`` (0: the skin), and only the joints the model's entry lets be touched (a line that passes through
+one of the others before does not touch what is behind it). The test is on the pose the viewer sees: RayHit keeps the
+joints' frames of the last ``rewind`` seconds and tests the line on those of the world's time ``Viewer.lag`` back (a
+page draws behind the engine, and a fast hand is elsewhere on the newest pose); the point hit is given where the same
+point of the joint's frame is now. What the line touches first is the viewer's contact: it is written to the entity's
+``Contacts`` and pushes the joint's body with ``push`` newtons along the line, at the point hit (``JointForces`` with
+``at``), so ``Articulation`` moves the body and dents the surface there in the same solver.
 
 A pressing viewer keeps the point its press first touched (``ViewerPress``, the joint's frame: where the finger was put
 on the body) while it presses, also when the line has left it since (the press pushed it, or it moved on, and the line
@@ -59,10 +63,12 @@ from .articulation import (
     JOINT_GRABS,
     MAX_FORCES,
     MAX_GRABS,
+    model_file,
     quat_rotate,
     section_round,
 )
 from .ecs import World
+from .skeleton import SkinFaces, read_joint_table
 from .step import PHASE_UPDATE
 from .system_node import SystemNode
 from .systems import Context
@@ -86,6 +92,8 @@ VIEWER_PRESS = {"fields": {"entity": {"dtype": "u32"}, "joint": {"dtype": "i16",
                            "point": {"dtype": "f32", "shape": [3]}, "since": {"dtype": "f32"}}}
 FAR = 100.0  # metres: how far a line reaches
 PRESS, GRAB = 1, 2  # a viewer's touch
+LEAF = 16  # the most triangles of a leaf of a model's drawn skin (``DrawnSkin``)
+BLOCK = 16  # the most leaves of a block of it
 
 
 class ViewersSystem(SystemNode):
@@ -194,6 +202,256 @@ def line_capsule_spans(origin: np.ndarray, direction: np.ndarray, a: np.ndarray,
     return np.where(inside, np.maximum(s - half, 0.0), np.inf), np.where(inside, s + half, np.inf)
 
 
+def _crossed(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """a × b for each row (n × 3), written out (as ``quat_rotate`` does: the same bits as ``np.cross``, faster)."""
+    ax, ay, az = a[:, 0:1], a[:, 1:2], a[:, 2:3]
+    bx, by, bz = b[:, 0:1], b[:, 1:2], b[:, 2:3]
+    return np.concatenate([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx], axis=1)
+
+
+def _dotted(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """a · b for each row (n × 3)."""
+    return np.einsum("ij,ij->i", a, b)
+
+
+def _ranges(starts: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    """The numbers ``starts[i]`` to ``starts[i] + counts[i]`` (not included), for each i in turn."""
+    return np.repeat(starts - np.cumsum(counts) + counts, counts) + np.arange(int(counts.sum()))
+
+
+def _balls_passed(centre: np.ndarray, radius: np.ndarray, origin: np.ndarray, way: np.ndarray) -> np.ndarray:
+    """Which balls (n × 3 centres, n radii) the line from ``origin`` along the unit ``way`` (3) passes through, not
+    behind its origin: their numbers."""
+    rel = centre - origin
+    along = rel @ way
+    return np.flatnonzero((_dotted(rel, rel) - along * along <= radius * radius) & (along >= -radius))
+
+
+def _turn_of_squares() -> np.ndarray:
+    """The 16 × 9 numbers that give a unit rotation's matrix (row by row) from the products of its parts two by two
+    (x, y, z, w; ``q[a] q[b]`` at ``4 a + b``): each part of the matrix is a sum of four of them."""
+    x, y, z, w = range(4)
+    rows = (((w, w, 1), (x, x, 1), (y, y, -1), (z, z, -1)), ((x, y, 2), (w, z, -2)), ((x, z, 2), (w, y, 2)),
+            ((x, y, 2), (w, z, 2)), ((w, w, 1), (x, x, -1), (y, y, 1), (z, z, -1)), ((y, z, 2), (w, x, -2)),
+            ((x, z, 2), (w, y, -2)), ((y, z, 2), (w, x, 2)), ((w, w, 1), (x, x, -1), (y, y, -1), (z, z, 1)))
+    out = np.zeros((16, 9))
+    for i, terms in enumerate(rows):
+        for p, q, times in terms:
+            out[4 * p + q, i] += times / 2.0 if p != q else times
+            out[4 * q + p, i] += times / 2.0 if p != q else 0.0
+    return out
+
+
+TURN_OF_SQUARES = _turn_of_squares()
+
+
+def placings(a: np.ndarray, rot: np.ndarray) -> np.ndarray:
+    """Each joint's frame (``a`` n × 3, the unit rotations ``rot`` n × 4) as a 3 × 4 matrix (n × 3 × 4) that moves
+    a point of the joint's frame given as (x, y, z, 1) to the model's frame; (x, y, z, 1) times w is moved to w times
+    where the point goes (``np.einsum("nij,nj->ni", m, p)``: 2 to 4 times as fast as ``quat_rotate`` on many)."""
+    turn = (rot[:, :, None] * rot[:, None, :]).reshape(-1, 16) @ TURN_OF_SQUARES
+    return np.concatenate([turn.reshape(-1, 3, 3), a[:, :, None]], axis=2)
+
+
+def _moved(m: np.ndarray, at: np.ndarray) -> np.ndarray:
+    """Points (n × 4: x, y, z, 1, each times a weight) moved by the matrices ``m`` (n × 3 × 4)."""
+    return np.einsum("nij,nj->ni", m, at)
+
+
+@dataclass(frozen=True)
+class SkinBalls:
+    """Balls about the parts of a drawn skin (its leaves, or its blocks of leaves) wherever a pose draws them: a part
+    has a ball in the frame of each joint its vertices follow, about their places in that frame (balls ``of[p]`` to
+    ``of[p + 1]``). On a pose, a vertex is between the places its joints move it to (its weights sum to 1), each in
+    its joint's ball, so the part is in the ball about those balls where their joints are."""
+
+    joint: np.ndarray  # G: each ball's joint
+    centre: np.ndarray  # G × 4: its centre in the joint's frame, and 1
+    radius: np.ndarray  # G
+    of: np.ndarray  # P + 1
+    sizes: np.ndarray  # P: the number of its balls
+    part: np.ndarray  # G: the part of each ball
+    opens: np.ndarray  # G: whether it is its part's first
+    share: np.ndarray  # P: 1 over the number of its balls
+
+    @classmethod
+    def about(cls, part: np.ndarray, joint: np.ndarray, place: np.ndarray, parts: int) -> SkinBalls:
+        """The balls of ``parts`` parts, each about the places (E × 3) of the vertices of a part that follow a joint
+        (the vertex's part ``part`` and the joint ``joint``, E each): the middle of their box and the distance to the
+        farthest. Every part has a vertex."""
+        order = np.lexsort((joint, part))
+        part, joint, place = part[order], joint[order], place[order]
+        first = np.flatnonzero(np.r_[True, (np.diff(part) != 0) | (np.diff(joint) != 0)])
+        centre = 0.5 * (np.minimum.reduceat(place, first) + np.maximum.reduceat(place, first))
+        off = place - np.repeat(centre, np.diff(np.r_[first, len(part)]), axis=0)
+        of = np.searchsorted(part[first], np.arange(parts + 1))
+        return cls(joint[first], np.concatenate([centre, np.ones((len(first), 1))], axis=1),
+                   np.sqrt(np.maximum.reduceat(_dotted(off, off), first)), of, np.diff(of),
+                   np.repeat(np.arange(parts), np.diff(of)), np.r_[True, np.diff(part[first]) != 0],
+                   1.0 / np.diff(of))
+
+    def all_passed(self, m: np.ndarray, origin: np.ndarray, way: np.ndarray) -> np.ndarray:
+        """Which parts the line from ``origin`` along the unit ``way`` passes the ball of, on the joints' frames ``m``
+        (``placings``): their numbers. A part's ball is about the middle of its balls' centres."""
+        placed = _moved(m[self.joint], self.centre)
+        middle = np.add.reduceat(placed, self.of[:-1]) * self.share[:, None]
+        off = placed - middle[self.part]
+        reach = np.maximum.reduceat(np.sqrt(_dotted(off, off)) + self.radius, self.of[:-1])
+        return _balls_passed(middle, reach, origin, way)
+
+    def passed(self, starts: np.ndarray, counts: np.ndarray, m: np.ndarray, origin: np.ndarray,
+               way: np.ndarray) -> np.ndarray:
+        """Which parts the line passes the ball of (as ``all_passed``) of those whose balls are ``starts`` to
+        ``+ counts`` (the parts of each, in a row): their numbers."""
+        balls = _ranges(starts, counts)
+        firsts = np.flatnonzero(self.opens[balls])
+        parts = self.part[balls[firsts]]
+        placed = _moved(m[self.joint[balls]], self.centre[balls])
+        sizes = self.sizes[parts]
+        middle = np.add.reduceat(placed, firsts) * self.share[parts][:, None]
+        off = placed - np.repeat(middle, sizes, axis=0)
+        reach = np.maximum.reduceat(np.sqrt(_dotted(off, off)) + self.radius[balls], firsts)
+        return parts[_balls_passed(middle, reach, origin, way)]
+
+
+@dataclass(frozen=True)
+class DrawnSkin:
+    """The triangles of a model's skinned meshes as a page draws them (``JointTable.faces``): on a pose, each vertex is
+    at the sum of the places the joints it follows move it to, by its weights. The near triangles a joint carries are
+    in leaves of at most ``LEAF``, the leaves of a joint in blocks of at most ``LEAF`` leaves, each leaf and block in
+    its balls (``SkinBalls``): a line is tested on the triangles of the leaves whose balls it passes, of the blocks
+    whose balls it passes, and only their vertices are moved. A leaf's vertices are its triangles' corners, each once
+    (corners alike in place, joints and weights are one). T triangles, V vertices, E entries (a vertex and a joint it
+    follows, vertex by vertex), L leaves, B blocks: the triangles of a leaf are ``start`` to ``+ count``, its vertices
+    ``vertices_from[l]`` to ``vertices_from[l + 1]``, the leaves of a block ``leaves_from`` to ``+ leaves``, the
+    entries of vertex v ``entries_from[v]`` to ``entries_from[v + 1]``."""
+
+    corners: np.ndarray  # T × 3: each triangle's vertices
+    local: np.ndarray  # T × 3: the same, counted from its leaf's first
+    joint: np.ndarray  # E: the joint an entry's vertex follows
+    weight: np.ndarray  # E: how much (a vertex's sum to 1)
+    weighted: np.ndarray  # E × 4: where the vertex is in the joint's frame at rest, and 1, times the weight
+    opens: np.ndarray  # E: whether it is its vertex's first
+    entries_from: np.ndarray  # V + 1
+    vertices_from: np.ndarray  # L + 1
+    leaf_entries_from: np.ndarray  # L + 1: the entries of a leaf's vertices
+    start: np.ndarray  # L
+    count: np.ndarray  # L
+    vertex_count: np.ndarray  # L
+    leaf_balls: SkinBalls
+    leaves_from: np.ndarray  # B
+    leaves: np.ndarray  # B
+    block_balls: SkinBalls
+
+    @classmethod
+    def of(cls, faces: tuple[SkinFaces, ...]) -> DrawnSkin | None:
+        """The drawn skin of the triangles each joint carries (but those of no area); None if none carries any. A
+        corner that follows no joint is taken to follow the joint that carries its triangle, where it is."""
+        parts: list[tuple[int, np.ndarray]] = []  # (joint, its triangles of one leaf), leaf by leaf
+        blocks: list[tuple[int, int]] = []  # (first leaf, leaves)
+        for j, carried in enumerate(faces):
+            corners = carried.corners
+            area = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+            kept = np.flatnonzero(area > 1e-12)
+            middles = corners.mean(axis=1)
+            first = len(parts)
+            waiting = [kept] if len(kept) else []
+            while waiting:  # split by the middle of the way the triangles' middles spread most till a leaf is small;
+                part = waiting.pop()  # the leaves come one after another through the space they split (near ones
+                if len(part) > LEAF:  # in a row), so a block of leaves in a row is of one place
+                    order = np.argsort(middles[part, int(np.argmax(np.ptp(middles[part], axis=0)))], kind="stable")
+                    half = len(part) // 2
+                    waiting += [part[order[half:]], part[order[:half]]]
+                    continue
+                parts.append((j, part))
+            blocks += [(b, min(BLOCK, len(parts) - b)) for b in range(first, len(parts), BLOCK)]
+        if not parts:
+            return None
+        k = max(f.joints.shape[2] for f in faces if len(f))
+
+        def padded(a: np.ndarray, value: float) -> np.ndarray:
+            return np.pad(a, ((0, 0), (0, 0), (0, k - a.shape[2]), *([(0, 0)] * (a.ndim - 3))),
+                          constant_values=value)
+
+        joints = np.concatenate([padded(faces[j].joints[part], -1) for j, part in parts]).reshape(-1, k)
+        weights = np.concatenate([padded(faces[j].weights[part], 0.0) for j, part in parts]).reshape(-1, k)
+        places = np.concatenate([padded(faces[j].places[part], 0.0) for j, part in parts]).reshape(-1, k, 3)
+        counts = np.array([len(part) for _, part in parts])
+        weights = np.where(joints >= 0, weights, 0.0)
+        none = weights.sum(axis=1) <= 0.0  # a corner that follows none: its triangle's joint, where it is
+        joints[none, 0], weights[none, 0] = np.repeat(np.array([j for j, _ in parts]), counts * 3)[none], 1.0
+        places[none, 0] = np.concatenate([faces[j].corners[part] for j, part in parts]).reshape(-1, 3)[none]
+        weights = weights / weights.sum(axis=1, keepdims=True)
+        joints, places = np.where(weights > 0.0, joints, -1), np.where((weights > 0.0)[..., None], places, 0.0)
+        leaf = np.repeat(np.arange(len(parts)), counts * 3)  # each corner's leaf
+        rows = np.concatenate([leaf[:, None], joints, weights, places.reshape(-1, 3 * k)], axis=1)
+        rows, corner_vertex = np.unique(rows, axis=0, return_inverse=True)  # by leaf, so a leaf's in a row
+        vertex_leaf = rows[:, 0].astype(np.int64)
+        vertex, slot = np.nonzero(rows[:, 1: 1 + k] >= 0)  # the entries, vertex by vertex
+        joint = rows[vertex, 1 + slot].astype(np.int64)
+        weight = rows[vertex, 1 + k + slot]
+        place = rows.reshape(len(rows), -1)[:, 1 + 2 * k:].reshape(-1, k, 3)[vertex, slot]
+        first = np.array([b for b, _ in blocks])
+        many = np.array([n for _, n in blocks])
+        block = np.repeat(np.arange(len(blocks)), many)[vertex_leaf[vertex]]
+        entries_from = np.searchsorted(vertex, np.arange(len(rows) + 1))
+        vertices_from = np.searchsorted(vertex_leaf, np.arange(len(parts) + 1))
+        corners = corner_vertex.reshape(-1, 3)
+        return cls(corners, corners - np.repeat(vertices_from[:-1], counts)[:, None], joint, weight,
+                   np.concatenate([place, np.ones((len(place), 1))], axis=1) * weight[:, None],
+                   np.r_[True, np.diff(vertex) != 0], entries_from, vertices_from, entries_from[vertices_from],
+                   np.cumsum(counts) - counts, counts, np.diff(vertices_from),
+                   SkinBalls.about(vertex_leaf[vertex], joint, place, len(parts)), first, many,
+                   SkinBalls.about(block, joint, place, len(blocks)))
+
+    def drawn(self, m: np.ndarray, leaves: np.ndarray) -> np.ndarray:
+        """Where the frames ``m`` (``placings``) draw the vertices of ``leaves``, leaf by leaf (V' × 3, the model's
+        frame)."""
+        first = self.leaf_entries_from[leaves]
+        entries = _ranges(first, self.leaf_entries_from[leaves + 1] - first)
+        drawn = _moved(m[self.joint[entries]], self.weighted[entries])
+        return np.add.reduceat(drawn, np.flatnonzero(self.opens[entries]))
+
+    def first_hit(self, a: np.ndarray, rot: np.ndarray, origin: np.ndarray, way: np.ndarray) -> tuple[float, int]:
+        """How far along the line (``origin``, the unit ``way``; the model's frame) it first crosses a triangle (either
+        face) as the joints' frames ``a`` and ``rot`` (n × 3, n × 4, in the model's frame) draw it, and the joint the
+        skin there follows most (its corners' weights by the share of the way the point is between them); or
+        (inf, -1)."""
+        m = placings(a, rot)
+        blocks = self.block_balls.all_passed(m, origin, way)
+        if not len(blocks):
+            return np.inf, -1
+        balls = self.leaf_balls.of
+        starts = balls[self.leaves_from[blocks]]
+        leaves = self.leaf_balls.passed(starts, balls[self.leaves_from[blocks] + self.leaves[blocks]] - starts, m,
+                                        origin, way)
+        if not len(leaves):
+            return np.inf, -1
+        many, count = self.vertex_count[leaves], self.count[leaves]
+        tested = _ranges(self.start[leaves], count)
+        corners = self.drawn(m, leaves)[self.local[tested] + np.repeat(np.cumsum(many) - many, count)[:, None]]
+        first, side, other = corners[:, 0], corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+        wx, wy, wz = way.tolist()
+        by_way = np.array([[0.0, wz, -wy], [-wz, 0.0, wx], [wy, -wx, 0.0]])  # p @ by_way is way × p
+        across = other @ by_way
+        facing = _dotted(side, across)
+        flat = np.abs(facing) < 1e-12  # the line runs in the triangle's plane
+        inverse = 1.0 / np.where(flat, 1.0, facing)
+        s = origin - first
+        u = _dotted(s, across) * inverse  # the share of the second corner: s · (way × other) / facing
+        v = -_dotted(s, side @ by_way) * inverse  # of the third: way · (s × side) / facing
+        t = _dotted(s, _crossed(side, other)) * inverse  # other · (s × side) / facing
+        t = np.where(~flat & (t > 0.0) & (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0), t, np.inf)
+        k = int(np.argmin(t))
+        if not np.isfinite(t[k]):
+            return np.inf, -1
+        vertices = self.corners[tested[k]]
+        counts = self.entries_from[vertices + 1] - self.entries_from[vertices]
+        mine = _ranges(self.entries_from[vertices], counts)
+        share = np.repeat([1.0 - u[k] - v[k], u[k], v[k]], counts) * self.weight[mine]
+        return float(t[k]), int(np.argmax(np.bincount(self.joint[mine], weights=share)))
+
+
 @dataclass(frozen=True)
 class Frames:
     """Where an entity's touch bodies are at one time of the world: each joint's position and rotation in the model's
@@ -268,7 +526,8 @@ class RayHitSystem(SystemNode):
                                   "JointGrabs": JOINT_GRABS, "Contacts": CONTACTS, "LocalToWorld": {}}
     PROPERTIES: ClassVar[dict] = {
         "push": {"description": "Newtons a touch pushes along its line", "data_type": "f64", "default_value": 12.0},
-        "reach": {"description": "Metres added to each capsule's radius for touching (0: the skin)",
+        "reach": {"description": "Metres added to each capsule's radius for touching, on a model without a drawn skin "
+                           "(0: the skin)",
                   "data_type": "f64", "default_value": 0.0},
         "rewind": {"description": "Seconds back a line is tested on the pose its viewer sees (the viewer's lag); "
                    "0: on the newest pose", "data_type": "f64", "default_value": 0.5},
@@ -281,6 +540,8 @@ class RayHitSystem(SystemNode):
         self.rewind = 0.5
         self._past: dict[int, list[Frames]] = {}  # entity -> its touch bodies' frames of the last ticks, oldest first
         self._now: dict[int, Frames] = {}  # row -> its touch bodies' frames as this tick has them (read once a run)
+        self._drawn: dict[int, DrawnSkin | None] = {}  # model -> its drawn skin (None: it has none, or is not read)
+        self._read_at: tuple = ()  # (world, epoch, resources_rev) the drawn skins were read for
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         push = float(properties.get("push", self.push))  # type: ignore[arg-type]  # data_type f64
@@ -310,6 +571,8 @@ class RayHitSystem(SystemNode):
         self._now.clear()
         viewers = world.view("Viewer")
         self._keep_past(world, bodies, ids, len(viewers) > 0)
+        if len(viewers):
+            self._read_drawn(world, ctx, bodies)
         touch = world.col("Viewer", "touch")[viewers]
         let_go = viewers[(touch != GRAB) & world.has("ViewerHold")[viewers]]
         if len(let_go):
@@ -417,6 +680,25 @@ class RayHitSystem(SystemNode):
         now = self._newest(world, row)
         return row, j, now.of_joint(j, held), held, now.to_model(finger)
 
+    def _read_drawn(self, world: World, ctx: Context, bodies: np.ndarray) -> None:
+        """Read the drawn skin of each model of ``bodies`` not read yet (once per reading of the resource table): the
+        triangles of its file's skinned meshes with the joints their corners follow (``skeleton.skin_faces``), in the
+        joints' order of the ``JointCapsules`` that ``Articulation`` writes (``read_joint_table``)."""
+        at = (ctx.world_id, ctx.epoch, ctx.resources_rev)
+        if at != self._read_at:
+            self._read_at = at
+            self._drawn.clear()
+        solved = bodies[world.col("JointCapsules", "count")[bodies] > 0]  # Articulation has read their models
+        for model in set(world.col("Articulated", "model")[solved].tolist()) - self._drawn.keys():
+            drawn = None
+            try:
+                table = read_joint_table(model_file(ctx, int(model)))
+                drawn = DrawnSkin.of(table.faces)
+            except (OSError, ValueError, KeyError) as e:
+                self._warn_once(f"model {model}", "model %d's drawn skin is not read (its capsules are touched): %s",
+                                model, e)
+            self._drawn[int(model)] = drawn
+
     def _newest(self, world: World, row: int) -> Frames:
         """The frames of the entity of ``row`` as ``JointCapsules`` and ``LocalToWorld`` have them now (read once a
         run: the same arrays for every line of the tick, and the newest kept)."""
@@ -470,21 +752,20 @@ class RayHitSystem(SystemNode):
 
     def _nearest(self, world: World, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray,
                  when: float | None = None):
-        """(row, joint, point and direction in the model's frame, metres along the line in the world's frame) of the
-        capsule the line enters first of the joints that may be touched, or None, on the pose at the world's time
-        ``when`` (None: the newest): what the viewer sees under its finger. The point is given where it is now (the
-        same point of the joint's frame on the newest pose) and the distance where the viewer sees it. A joint the
-        model does not let be touched that the line passes through before it stops the line (what is behind a body is
-        not touched through it); one the line is still in where it enters (two bodies that meet at a joint) does
-        not."""
+        """(row, joint, point and direction in the model's frame, metres along the line in the world's frame) of what
+        the line first touches, or None, on the pose at the world's time ``when`` (None: the newest): what the viewer
+        sees under its finger. The point is given where it is now (the same point of the joint's frame on the newest
+        pose) and the distance where the viewer sees it. On a model with a drawn skin, the line touches the first
+        triangle it crosses, if the joint the skin there follows most may be touched: one that may not stops the line
+        (what is behind it is not touched through it). On one without, it touches the capsule it enters first of the
+        joints that may be touched; a joint that may not that the line passes through before it stops the line, one
+        the line is still in where it enters (two bodies that meet at a joint) does not."""
         size = float(np.linalg.norm(direction))
         if size < 1e-9:
             return None
         best, found, shield = np.inf, None, np.inf  # shield: where the line has left a joint not to be touched
-        tip, radius = world.col("JointCapsules", "tip"), world.col("JointCapsules", "radius")
-        base, across = world.col("JointCapsules", "base"), world.col("JointCapsules", "across")
-        thin = world.col("JointCapsules", "thin")
         touch, count = world.col("JointCapsules", "touch"), world.col("JointCapsules", "count")
+        models = world.col("Articulated", "model")
         for row in bodies.tolist():
             n = int(count[row])
             if n == 0:
@@ -494,6 +775,19 @@ class RayHitSystem(SystemNode):
             o = seen.to_model(origin)
             d = quat_rotate(seen.turn * CONJUGATE, direction / size)
             touchable = touch[row, :n] > 0
+            drawn = self._drawn.get(int(models[row]))
+            if drawn is not None:
+                t, j = drawn.first_hit(seen.a, seen.rot, o, d)
+                if j < 0:
+                    continue
+                if not touchable[j]:
+                    shield = min(shield, t * s)
+                elif t * s < best:
+                    best, found = t * s, (row, j, seen, o + t * d)
+                continue
+            tip, radius = world.col("JointCapsules", "tip"), world.col("JointCapsules", "radius")
+            base, across = world.col("JointCapsules", "base"), world.col("JointCapsules", "across")
+            thin = world.col("JointCapsules", "thin")
             reach = radius[row, :n] + np.where(touchable, self.reach / s, 0.0)
             enter, leave = section_spans(o, d, seen, base[row, :n].astype(np.float64),
                                          tip[row, :n].astype(np.float64), across[row, :n].astype(np.float64),
@@ -514,16 +808,18 @@ class RayHitSystem(SystemNode):
     def _push(world: World, entity: int, joint: int, at: np.ndarray, force: np.ndarray) -> None:
         """Add a force at a point to the entity's ``JointForces`` of this tick, in a slot no other force holds."""
         row = int(world.indices(entity)[0])
-        if world.has("JointForces")[row]:
-            joints = world.col("JointForces", "joint")[row].copy()
-            forces = world.col("JointForces", "force")[row].copy()
-            ats, points = world.col("JointForces", "at")[row].copy(), world.col("JointForces", "point")[row].copy()
-        else:
+        if not world.has("JointForces")[row]:
             joints, forces = np.full(MAX_FORCES, -1), np.zeros((MAX_FORCES, 3))
             ats, points = np.zeros(MAX_FORCES), np.zeros((MAX_FORCES, 3))
+            joints[0], forces[0], ats[0], points[0] = joint, force, 1, at
+            world.add(entity, "JointForces", joint=joints, force=forces, at=ats, point=points)
+            return
+        joints = world.col("JointForces", "joint")[row]  # its slots, written where they are
         free = np.flatnonzero(joints < 0)
         if not len(free):
             return
         k = int(free[0])
-        joints[k], forces[k], ats[k], points[k] = joint, force, 1, at
-        world.add(entity, "JointForces", joint=joints, force=forces, at=ats, point=points)
+        joints[k] = joint
+        world.col("JointForces", "force")[row, k] = force
+        world.col("JointForces", "at")[row, k] = 1
+        world.col("JointForces", "point")[row, k] = at
