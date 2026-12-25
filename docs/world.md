@@ -382,8 +382,11 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   crosses (either face), at the point it crosses it, and the joint the skin there follows most (its corners' weights
   by the share of the way the point is between them: cloth over a shoulder that follows the shoulder 0.5 and the
   upper chest 0.3 is the shoulder, though most of its corners follow the upper chest most). If the model does not
-  let that joint be touched, the line touches nothing (what is behind it is not touched through it: a press on the
-  chest does not touch the hair hanging behind it). The triangles a joint carries (two or three of their corners
+  let that joint be touched, the line touches the joint that may be touched the skin follows most, if that has a
+  quarter of it or more and the joints that may not be touched but are not above it have 0.05 or less (skin where a
+  joint bends off those above it: cloth over a shoulder that follows the upper chest 0.6 and the shoulder 0.3 is the
+  shoulder's, cloth that follows a breast's joint beside it as well is not); else it touches nothing (what is behind
+  it is not touched through it: a press on the chest does not touch the hair hanging behind it). The triangles a joint carries (two or three of their corners
   follow it most) are in leaves of 16 near one another and the leaves in blocks of 16; a leaf or block has a ball in
   the frame of each joint its vertices follow, and on a pose it is in the box about those balls where their joints
   are. The joints' frames are turned into the line's frame (the line is its third axis), where a box holds the line

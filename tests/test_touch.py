@@ -38,11 +38,13 @@ from nonoha_game_engine.touch import (
     RayHitSystem,
     ViewersSystem,
     frames_between,
+    joints_above,
     line_capsule_spans,
     line_capsules,
     line_frame,
     placings,
     section_spans,
+    touched_joint,
     view_lag,
 )
 
@@ -594,10 +596,12 @@ def test_the_drawn_skin_is_drawn_by_the_joints_each_corner_follows_and_gives_the
     way = np.array([0.0, 0.0, -1.0])
     for share, joint in (((0.1, 0.1, 0.8), 1), ((0.1, 0.8, 0.1), 0), ((0.8, 0.1, 0.1), 0)):
         x, y = np.array(share) @ drawn_at
-        assert drawn.first_hit(a, rot, np.array([x, y, 2.0]), way) == (pytest.approx(2.0), joint)
-    assert drawn.first_hit(a, rot, np.array([-0.5, 1.2, 2.0]), way) == (np.inf, -1)  # in the one-piece triangle
-    assert drawn.first_hit(a, rot, np.array([0.8, 1.8, 2.0]), way) == (np.inf, -1)
-    assert drawn.first_hit(a, rot, np.array([0.84, 1.06, -1.0]), way) == (np.inf, -1)  # the triangle is behind it
+        t, shares = drawn.first_hit(a, rot, np.array([x, y, 2.0]), way)
+        assert t == pytest.approx(2.0) and shares is not None and int(np.argmax(shares)) == joint
+        assert shares.sum() == pytest.approx(1.0)
+    assert drawn.first_hit(a, rot, np.array([-0.5, 1.2, 2.0]), way) == (np.inf, None)  # in the one-piece triangle
+    assert drawn.first_hit(a, rot, np.array([0.8, 1.8, 2.0]), way) == (np.inf, None)
+    assert drawn.first_hit(a, rot, np.array([0.84, 1.06, -1.0]), way) == (np.inf, None)  # the triangle is behind it
     assert DrawnSkin.of((SkinFaces.none(),)) is None
 
 
@@ -635,8 +639,24 @@ def test_a_triangle_drawn_between_two_joints_is_touched_by_a_line_that_passes_be
     a = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     rot = np.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]])
     way = np.array([0.0, 0.0, -1.0])
-    assert drawn.first_hit(a, rot, np.array([0.05, 0.0, 2.0]), way) == (pytest.approx(2.0), 0)
-    assert drawn.first_hit(a, rot, np.array([0.0, 0.5, 2.0]), way) == (np.inf, -1)
+    t, shares = drawn.first_hit(a, rot, np.array([0.05, 0.0, 2.0]), way)
+    assert t == pytest.approx(2.0) and shares is not None and shares.tolist() == pytest.approx([0.5, 0.5])
+    assert drawn.first_hit(a, rot, np.array([0.0, 0.5, 2.0]), way) == (np.inf, None)
+
+
+def test_skin_followed_most_by_a_joint_not_to_be_touched_is_touched_where_a_joint_bends_off_it():
+    """Joints 0 (the trunk, not to be touched), 1 (a shoulder under it) and 2 (a breast beside the shoulder, not to be
+    touched): skin that follows the trunk most is the shoulder's where the shoulder has a quarter of it and the other
+    joints not to be touched have little of it; skin that follows the breast much, or the shoulder little, stops the
+    line; skin that follows a joint that may be touched most is that joint's."""
+    above = joints_above((-1, 0, 0))
+    assert above.tolist() == [[False, False, False], [True, False, False], [True, False, False]]
+    touchable = np.array([False, True, False])
+    assert touched_joint(np.array([0.61, 0.28, 0.02]), touchable, above) == 1  # the shoulder's top
+    assert touched_joint(np.array([0.6, 0.25, 0.15]), touchable, above) == -1  # beside the breast
+    assert touched_joint(np.array([0.8, 0.2, 0.0]), touchable, above) == -1  # the trunk's
+    assert touched_joint(np.array([0.3, 0.7, 0.0]), touchable, above) == 1
+    assert touched_joint(np.array([0.2, 0.0, 0.8]), touchable, above) == -1
 
 
 def test_a_drawn_triangle_of_a_joint_not_to_be_touched_stops_the_line(world_of, tmp_path):
