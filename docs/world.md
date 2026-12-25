@@ -161,7 +161,7 @@ The model is an entry of the resource table's list `models`:
 | `radii` | By kind: the radius (metres) of the capsule from a joint to its children (density 1000 kg/m³) |
 | `gravity` | By kind: the part of gravity (0 to 1) the bodies feel. Not written: 0, and a joint holds its target |
 | `contacts` | `true` (the arms, hands and fingers against the hips, spine, chest and thighs) or a list of pairs of groups, each a list of parts of VRM humanoid bone names: a body of one group is pushed out of a body of the other (below). Not written: no contacts |
-| `fit` | The quantile (0 to 1, 0.5) of the skin's distance from a contact or touch body's line taken as its radius |
+| `fit` | The quantile (0 to 1, 0.5) of the skin's distance from a contact body's line taken as its radius (and from a touch body's joint, for one with no line) |
 | `clearance` | Metres (0.02) a held body's target is kept from the bodies it is paired with (below); `null`: the targets are not held |
 | `ground` | Parts of the names of the joints the model stands on (`["Foot", "Toes"]`): the root joints are placed each tick so they stand on the floor and a foot that bears does not slide (below). Not written: the roots are held at their rest places |
 | `balance` | A part of the name of a joint high in the body (`"head"`; with `ground`): the roots are tilted so it leans over the feet as it does at rest (below). Not written: not tilted |
@@ -368,15 +368,18 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   newest pose. The point hit is given where the same point of the joint's frame is now (the contact, the push, the
   dent and the press's point), and a grab's distance along the line where the viewer saw it. Each capsule is as wide as its radius plus `reach` (0 m), only the joints the model
   lets be touched. A joint's touch body is its contact body where `contacts` fits that to the skin (a hand's covers its
-  fingers), else a capsule along its body whose radius is the `fit` quantile of the distance of the vertices it follows
-  most from its line (when at least 12 follow it) and whose round end covers the 0.95 quantile of those within that
-  radius, no further than its body's (a tapered tip of hair ends a radius short of its farthest vertex, a blunt end at
-  it; a joint whose vertices lie about it, as a twist bone's, is a ball there). That capsule's line runs through the
-  middle of their section (the median of their offsets across the joint's line: a strip of hair hangs to one side of
-  its bone), and its section is as flat as theirs: `thin` times as thick across the way they spread least as it is
-  wide (the ratio of the `fit` quantiles of their distances from the middle those two ways, 0.1 to 1), its radius and
-  end fitted where the section is stretched round, so a strip of hair is touched where it is drawn and not where a
-  sleeve is drawn beside it. Else its body (`radii`): a touch is taken on the drawn skin, where
+  fingers), else a capsule fitted to the vertices it follows most (when at least 12 follow it), along its body's
+  line. Its line runs through the middle of their section (midway between their sides, the 0.05 and 0.95 quantiles of
+  their offsets across the joint's line either way: a strip of hair hangs to one side of its bone, a head is fuller
+  behind its bone than before it), and its section is as flat as theirs: `thin` times as thick across the way they
+  spread least as it is wide (the ratio of the distances between their sides those two ways, 0.1 to 1), and its
+  radius is half the distance between their sides the way they spread most: the ellipse between the sides, so a strip
+  of hair is covered to its edges and a limb to its skin. Where the section is stretched round, its line spans them:
+  it begins where its round start covers the 0.05 quantile of those within its radius along the line and ends where
+  its round end covers the 0.95 quantile, no further than its body's end (a tapered tip of hair ends a radius short of
+  its farthest vertex, a blunt end at it; the skin of a twist bone along its limb behind it is covered where it is,
+  as wide as the limb; skin about one point is a ball there). So a strip of hair is touched where it is drawn and not
+  where a sleeve is drawn beside it, and a forearm not a ball's width beside it. Else its body (`radii`): a touch is taken on the drawn skin, where
   the page draws the dent. An end of a chain no vertex follows (`JointTable.undrawn` with no child: a VRM's end bone
   of hair or cloth, its body past the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor
   is stopped by it, so a hand drawn in front of a strand's tip is what a press there touches. A joint the model does not let be touched stops a line that passes through it: a press

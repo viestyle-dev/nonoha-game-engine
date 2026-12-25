@@ -37,9 +37,8 @@ from nonoha_game_engine.articulation import (
     blend_rotations,
     capsules_apart,
     clearance_push,
-    fitted_radius,
     fitted_section,
-    fitted_tip,
+    fitted_touch_body,
     kept_while_round,
     model_to_rest,
     quat_mul,
@@ -1089,10 +1088,12 @@ def test_skin_points_are_the_vertices_a_joint_follows_most_in_its_frame_at_rest(
     assert np.abs(found[4] - (ring((0.17, 0.38), 0.04) - ARM_AT[4])).max() < 1e-6
 
 
-def test_a_touch_body_ends_where_its_round_end_covers_the_skin():
+def test_a_touch_body_spans_its_skin_where_its_round_ends_cover_it():
     """A tapered tip (hair's) ends a radius short of its farthest vertex, so a line past the drawn tip does not touch
     it; a blunt end (a cylinder's) ends at it; and the end covers the REACH share of the vertices, no further than the
-    joint's own tip and not behind the joint."""
+    joint's own tip. The start covers them the same way from the other side: the skin of a twist bone that lies along
+    its limb behind the joint is covered where it is, by a body as wide as the limb (not a ball about the joint as wide
+    as its farthest vertex), and that of a sleeve's bone that begins down its line begins there."""
     tip = np.array([0.0, 0.1, 0.0])
     turn = 2.0 * np.pi * np.arange(16) / 16
     def rings(radii: np.ndarray, ys: np.ndarray) -> np.ndarray:
@@ -1100,47 +1101,66 @@ def test_a_touch_body_ends_where_its_round_end_covers_the_skin():
                                for r, y in zip(radii, ys, strict=True)])
     ys = np.linspace(0.0, 0.1, 21)
     for points, short in ((rings(0.03 * (1.0 - ys / 0.1), ys), True), (rings(np.full(21, 0.03), ys), False)):
-        radius = fitted_radius(points, tip, 0.5)
-        end = fitted_tip(points, tip, radius)
-        assert end[0] == 0.0 and end[2] == 0.0 and 0.0 <= end[1] <= 0.1
+        base, end, _, thin, radius = fitted_touch_body(points, tip, 0.5)
+        assert thin == pytest.approx(1.0) and np.abs(base[[0, 2]]).max() < 1e-9 and np.abs(end[[0, 2]]).max() < 1e-9
+        assert 0.0 <= base[1] <= end[1] <= 0.1
         reach = float(points[:, 1].max())
         if short:  # the cone: its round end is about at its point, not a radius past it
             assert end[1] + radius == pytest.approx(reach, abs=0.25 * radius)
             assert end[1] + radius < reach + 0.25 * radius
         else:  # the cylinder: at its vertices' REACH quantile along the line, a radius past the cone's
+            assert radius == pytest.approx(0.03)
             assert end[1] == pytest.approx(float(np.quantile(points[:, 1], REACH)), abs=1e-9)
-        apart = np.linalg.norm(points - np.clip(points[:, 1:2], 0.0, end[1]) * np.array([0.0, 1.0, 0.0]), axis=1)
+            assert base[1] == pytest.approx(float(np.quantile(points[:, 1], 1.0 - REACH)), abs=1e-9)
+        apart = np.linalg.norm(points - np.clip(points[:, 1:2], base[1], end[1]) * np.array([0.0, 1.0, 0.0]), axis=1)
         inside = np.abs(np.linalg.norm(points[:, [0, 2]], axis=1)) <= radius + 1e-9
-        assert (apart[inside] <= radius + 1e-9).mean() >= REACH - 0.02  # the end covers the skin within the radius
-    behind = rings(np.full(5, 0.04), np.linspace(-0.02, 0.0, 5))  # a roll joint's skin about and behind the joint
-    assert fitted_tip(behind, tip, fitted_radius(behind, tip, 0.5)).tolist() == [0.0, 0.0, 0.0]
-    assert fitted_tip(behind, np.zeros(3), 0.04).tolist() == [0.0, 0.0, 0.0]  # no line: as it is
+        assert (apart[inside] <= radius + 1e-9).mean() >= REACH - 0.06  # the ends cover the skin within the radius
+    forearm = rings(np.full(15, 0.03), np.linspace(-0.08, -0.01, 15))  # a twist bone's skin, behind it along the limb
+    base, end, _, _, radius = fitted_touch_body(forearm, tip, 0.5)
+    assert radius == pytest.approx(0.03)  # as wide as the limb
+    assert base[1] == pytest.approx(float(np.quantile(forearm[:, 1], 1.0 - REACH)), abs=1e-9)
+    assert end[1] == pytest.approx(float(np.quantile(forearm[:, 1], REACH)), abs=1e-9)
+    sleeve = rings(np.full(9, 0.02), np.linspace(0.08, 0.16, 9))  # a sleeve's skin, down a longer bone's line
+    base, end, _, _, _ = fitted_touch_body(sleeve, np.array([0.0, 0.2, 0.0]), 0.5)
+    assert base[1] == pytest.approx(0.08, abs=0.01) and end[1] == pytest.approx(0.16, abs=0.01)
+    ball = rings(np.full(3, 0.02), np.full(3, 0.05))  # about one point: a ball there, its two ends met
+    base, end, _, _, _ = fitted_touch_body(ball, tip, 0.5)
+    assert base.tolist() == end.tolist() and base[1] == pytest.approx(0.05)
+    base, end, _, _, _ = fitted_touch_body(forearm, np.zeros(3), 0.04)
+    assert base.tolist() == [0.0, 0.0, 0.0] and end.tolist() == [0.0, 0.0, 0.0]  # no line: a ball at the joint
 
 
 def test_a_touch_body_runs_through_the_middle_of_a_flat_strip_beside_its_bone_and_is_as_flat():
-    """A strip of hair 5 cm wide and 1 cm thick that hangs to one side of its bone: the section's middle is the strip's,
-    it is thinnest across the strip's faces, as thin as the strip, and stretched there it is round; a tube about its
-    bone is round and on it."""
+    """A strip of hair 5 cm wide and 1 cm thick that hangs to one side of its bone: the section's middle is midway
+    between its sides, it is thinnest across the strip's faces, as thin as the strip, stretched there it is as thick as
+    wide, and its body is as wide as the strip; a tube about its bone is round and on it; a head fuller behind its bone
+    than before it has its middle behind the bone, so its body reaches the face and not before it."""
     tip = np.array([0.0, 0.1, 0.0])
     grid = np.stack(np.meshgrid(np.linspace(0.01, 0.06, 11), np.linspace(0.0, 0.1, 11), [-0.005, 0.005]),
                     axis=-1).reshape(-1, 3)
-    base, across, thin = fitted_section(grid, tip, 0.5)
+    base, across, thin = fitted_section(grid, tip)[:3]
     assert base == pytest.approx([0.035, 0.0, 0.0], abs=1e-9)
     assert abs(float(across[2])) == pytest.approx(1.0, abs=1e-6)  # across the faces
-    assert thin == pytest.approx(0.005 / float(np.median(np.abs(grid[:, 0] - 0.035))))  # their median distances
+    assert thin == pytest.approx(0.01 / 0.05)
     round_ = section_round(grid, base, across, thin)
-    assert float(np.median(np.abs(round_[:, 2]))) == pytest.approx(float(np.median(np.abs(round_[:, 0]))), rel=0.05)
-    radius = fitted_radius(round_, tip, 0.5)
-    assert radius < 0.03  # no wider than the strip's half
+    assert np.ptp(round_[:, 2]) == pytest.approx(np.ptp(round_[:, 0]))
+    assert fitted_touch_body(grid, tip, 0.5)[4] == pytest.approx(0.025)  # its half width: covered to its edges
     turn = 2.0 * np.pi * np.arange(16) / 16
-    tube = np.concatenate([np.stack([0.03 * np.sin(turn), np.full(16, y), 0.03 * np.cos(turn)], axis=1)
-                           for y in np.linspace(0.0, 0.1, 11)])
-    base, _, thin = fitted_section(tube, tip, 0.5)
+    def ring(front: float, back: float) -> np.ndarray:  # a section 0.1 m wide, reaching front and back of the bone
+        z = np.where(np.cos(turn) > 0, front, back) * np.cos(turn)
+        return np.concatenate([np.stack([0.05 * np.sin(turn), np.full(16, y), z], axis=1)
+                               for y in np.linspace(0.0, 0.1, 11)])
+    base, _, thin = fitted_section(ring(0.05, 0.05), tip)[:3]
     assert np.abs(base).max() < 1e-9 and thin == pytest.approx(1.0, abs=1e-6)
+    head = ring(0.04, 0.06)  # 4 cm before the bone, 6 cm behind it
+    base, across, thin = fitted_section(head, tip)[:3]
+    assert base[2] == pytest.approx(-0.01, abs=1e-3) and thin == pytest.approx(1.0, abs=1e-6)
+    radius = fitted_touch_body(head, tip, 0.5)[4]
+    assert base[2] + radius == pytest.approx(0.04, abs=1e-3)  # at the face, not before it
     one_face = grid[grid[:, 2] > 0]  # drawn one face thick: as thin as THINNEST
-    assert fitted_section(one_face, tip, 0.5)[2] == pytest.approx(THINNEST)
-    assert fitted_section(grid[:2], tip, 0.5)[2] == 1.0  # too few to have a section: round, on the line
-    assert fitted_section(grid, np.zeros(3), 0.5)[0].tolist() == [0.0, 0.0, 0.0]
+    assert fitted_section(one_face, tip)[2] == pytest.approx(THINNEST)
+    assert fitted_section(grid[:2], tip)[2] == 1.0  # too few to have a section: round, on the line
+    assert fitted_section(grid, np.zeros(3))[0].tolist() == [0.0, 0.0, 0.0]
 
 
 def test_contact_bodies_are_fitted_to_the_skin_and_a_hand_covers_its_fingers(tmp_path):
