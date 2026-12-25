@@ -29,6 +29,7 @@ from nonoha_game_engine.articulation import (
     REACH,
     SKEW_PARTS,
     SKEW_SIGNS,
+    THINNEST,
     ArticulationSystem,
     Body,
     BodyValues,
@@ -37,12 +38,14 @@ from nonoha_game_engine.articulation import (
     capsules_apart,
     clearance_push,
     fitted_radius,
+    fitted_section,
     fitted_tip,
     kept_while_round,
     model_to_rest,
     quat_mul,
     quat_rotate,
     rotation_of,
+    section_round,
     turned_by,
     unit_rotations,
 )
@@ -1112,6 +1115,32 @@ def test_a_touch_body_ends_where_its_round_end_covers_the_skin():
     behind = rings(np.full(5, 0.04), np.linspace(-0.02, 0.0, 5))  # a roll joint's skin about and behind the joint
     assert fitted_tip(behind, tip, fitted_radius(behind, tip, 0.5)).tolist() == [0.0, 0.0, 0.0]
     assert fitted_tip(behind, np.zeros(3), 0.04).tolist() == [0.0, 0.0, 0.0]  # no line: as it is
+
+
+def test_a_touch_body_runs_through_the_middle_of_a_flat_strip_beside_its_bone_and_is_as_flat():
+    """A strip of hair 5 cm wide and 1 cm thick that hangs to one side of its bone: the section's middle is the strip's,
+    it is thinnest across the strip's faces, as thin as the strip, and stretched there it is round; a tube about its
+    bone is round and on it."""
+    tip = np.array([0.0, 0.1, 0.0])
+    grid = np.stack(np.meshgrid(np.linspace(0.01, 0.06, 11), np.linspace(0.0, 0.1, 11), [-0.005, 0.005]),
+                    axis=-1).reshape(-1, 3)
+    base, across, thin = fitted_section(grid, tip, 0.5)
+    assert base == pytest.approx([0.035, 0.0, 0.0], abs=1e-9)
+    assert abs(float(across[2])) == pytest.approx(1.0, abs=1e-6)  # across the faces
+    assert thin == pytest.approx(0.005 / float(np.median(np.abs(grid[:, 0] - 0.035))))  # their median distances
+    round_ = section_round(grid, base, across, thin)
+    assert float(np.median(np.abs(round_[:, 2]))) == pytest.approx(float(np.median(np.abs(round_[:, 0]))), rel=0.05)
+    radius = fitted_radius(round_, tip, 0.5)
+    assert radius < 0.03  # no wider than the strip's half
+    turn = 2.0 * np.pi * np.arange(16) / 16
+    tube = np.concatenate([np.stack([0.03 * np.sin(turn), np.full(16, y), 0.03 * np.cos(turn)], axis=1)
+                           for y in np.linspace(0.0, 0.1, 11)])
+    base, _, thin = fitted_section(tube, tip, 0.5)
+    assert np.abs(base).max() < 1e-9 and thin == pytest.approx(1.0, abs=1e-6)
+    one_face = grid[grid[:, 2] > 0]  # drawn one face thick: as thin as THINNEST
+    assert fitted_section(one_face, tip, 0.5)[2] == pytest.approx(THINNEST)
+    assert fitted_section(grid[:2], tip, 0.5)[2] == 1.0  # too few to have a section: round, on the line
+    assert fitted_section(grid, np.zeros(3), 0.5)[0].tolist() == [0.0, 0.0, 0.0]
 
 
 def test_contact_bodies_are_fitted_to_the_skin_and_a_hand_covers_its_fingers(tmp_path):

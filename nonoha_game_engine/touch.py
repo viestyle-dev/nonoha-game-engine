@@ -60,6 +60,7 @@ from .articulation import (
     MAX_FORCES,
     MAX_GRABS,
     quat_rotate,
+    section_round,
 )
 from .ecs import World
 from .step import PHASE_UPDATE
@@ -175,12 +176,13 @@ def line_capsules(origin: np.ndarray, direction: np.ndarray, a: np.ndarray, b: n
 
 def line_capsule_spans(origin: np.ndarray, direction: np.ndarray, a: np.ndarray, b: np.ndarray,
                        radius: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """How far along the line (``origin``, unit ``direction``) it enters and leaves each capsule (a, b: n × 3,
-    radius: n), about the line's nearest point to the capsule's segment; inf where it misses, or the capsule is
-    behind it."""
+    """How far along the line (``origin``, unit ``direction``: 3, or one for each capsule, n × 3) it enters and leaves
+    each capsule (a, b: n × 3, radius: n), about the line's nearest point to the capsule's segment; inf where it
+    misses, or the capsule is behind it."""
     v, w = b - a, origin - a
-    c, bb = np.einsum("ij,ij->i", v, v), v @ direction
-    d, e = w @ direction, np.einsum("ij,ij->i", v, w)
+    along = np.broadcast_to(direction, v.shape)
+    c, bb = np.einsum("ij,ij->i", v, v), np.einsum("ij,ij->i", v, along)
+    d, e = np.einsum("ij,ij->i", w, along), np.einsum("ij,ij->i", v, w)
     den = np.maximum(c - bb * bb, 1e-12)  # |direction| = 1
     s = np.where(c - bb * bb > 1e-12, (bb * e - c * d) / den, 0.0)
     s = np.clip(s, 0.0, FAR)
@@ -220,6 +222,22 @@ class Frames:
     def of_joint(self, j: int, point: np.ndarray) -> np.ndarray:
         """``point`` (joint ``j``'s frame) in the model's frame."""
         return self.a[j] + quat_rotate(self.rot[j], point)
+
+
+def section_spans(origin: np.ndarray, direction: np.ndarray, frames: Frames, base: np.ndarray, tip: np.ndarray,
+                  across: np.ndarray, thin: np.ndarray, radius: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """How far along the line (``origin``, unit ``direction``, the model's frame) it enters and leaves each joint's
+    touch body on ``frames``: a capsule's line from ``base`` to ``tip`` (n × 3, the joint's frame), its section
+    ``radius`` wide (n) and ``thin`` times as thick along ``across`` (n × 3, unit; 1: round). In each joint's frame,
+    the line is stretched ``1 / thin`` times along ``across`` (``articulation.section_round``), where the body is a
+    capsule; the spans are given back in metres along the line as it is."""
+    n = len(base)
+    back = frames.rot[:n] * CONJUGATE
+    at = section_round(quat_rotate(back, origin - frames.a[:n]), base, across, thin)
+    way = section_round(quat_rotate(back, np.broadcast_to(direction, (n, 3))), np.zeros(3), across, thin)
+    size = np.maximum(np.linalg.norm(way, axis=1), 1e-12)
+    enter, leave = line_capsule_spans(at, way / size[:, None], np.zeros((n, 3)), tip - base, radius)
+    return enter / size, leave / size
 
 
 def frames_between(before: Frames, after: Frames, time: float) -> Frames:
@@ -464,6 +482,8 @@ class RayHitSystem(SystemNode):
             return None
         best, found, shield = np.inf, None, np.inf  # shield: where the line has left a joint not to be touched
         tip, radius = world.col("JointCapsules", "tip"), world.col("JointCapsules", "radius")
+        base, across = world.col("JointCapsules", "base"), world.col("JointCapsules", "across")
+        thin = world.col("JointCapsules", "thin")
         touch, count = world.col("JointCapsules", "touch"), world.col("JointCapsules", "count")
         for row in bodies.tolist():
             n = int(count[row])
@@ -475,8 +495,9 @@ class RayHitSystem(SystemNode):
             d = quat_rotate(seen.turn * CONJUGATE, direction / size)
             touchable = touch[row, :n] > 0
             reach = radius[row, :n] + np.where(touchable, self.reach / s, 0.0)
-            end = seen.a + quat_rotate(seen.rot, tip[row, :n].astype(np.float64))
-            enter, leave = line_capsule_spans(o, d, seen.a, end, reach)
+            enter, leave = section_spans(o, d, seen, base[row, :n].astype(np.float64),
+                                         tip[row, :n].astype(np.float64), across[row, :n].astype(np.float64),
+                                         thin[row, :n].astype(np.float64), reach)
             shield = min(shield, float(np.where(touchable, np.inf, leave).min()) * s)
             enter = np.where(touchable, enter, np.inf)
             j = int(np.argmin(enter))

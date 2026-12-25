@@ -181,7 +181,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
 | `JointGrabs` | (none: written at every tick; `RayHit` gives it to every `Articulated` entity and writes the viewers' grabs) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
-| `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` f32[256, 3] (the capsule's end in the joint's frame), `radius` f32[256], `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
+| `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
 | `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
@@ -371,7 +371,12 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   fingers), else a capsule along its body whose radius is the `fit` quantile of the distance of the vertices it follows
   most from its line (when at least 12 follow it) and whose round end covers the 0.95 quantile of those within that
   radius, no further than its body's (a tapered tip of hair ends a radius short of its farthest vertex, a blunt end at
-  it; a joint whose vertices lie about it, as a twist bone's, is a ball there), else its body (`radii`): a touch is taken on the drawn skin, where
+  it; a joint whose vertices lie about it, as a twist bone's, is a ball there). That capsule's line runs through the
+  middle of their section (the median of their offsets across the joint's line: a strip of hair hangs to one side of
+  its bone), and its section is as flat as theirs: `thin` times as thick across the way they spread least as it is
+  wide (the ratio of the `fit` quantiles of their distances from the middle those two ways, 0.1 to 1), its radius and
+  end fitted where the section is stretched round, so a strip of hair is touched where it is drawn and not where a
+  sleeve is drawn beside it. Else its body (`radii`): a touch is taken on the drawn skin, where
   the page draws the dent. An end of a chain no vertex follows (`JointTable.undrawn` with no child: a VRM's end bone
   of hair or cloth, its body past the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor
   is stopped by it, so a hand drawn in front of a strand's tip is what a press there touches. A joint the model does not let be touched stops a line that passes through it: a press

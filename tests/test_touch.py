@@ -36,7 +36,9 @@ from nonoha_game_engine.touch import (
     RayHitSystem,
     ViewersSystem,
     frames_between,
+    line_capsule_spans,
     line_capsules,
+    section_spans,
     view_lag,
 )
 
@@ -116,6 +118,35 @@ def test_line_enters_the_capsules_it_crosses_and_misses_the_others():
     assert math.isinf(enter[2])  # 2 m above the line
     behind = line_capsules(np.array([0.5, 0, 3]), np.array([0.0, 0, 1]), a[:1], b[:1], np.array([0.1]))
     assert math.isinf(behind[0])
+
+
+def test_a_line_enters_a_flat_strip_at_its_face_and_passes_by_it_where_a_round_body_about_its_bone_was():
+    """A strip 6 cm wide and 1.2 cm thick beside its bone: a line onto its face enters it at the face, one beside the
+    bone on the other side (inside a round body of its width about the bone) misses it, and one along its width enters
+    at its edge; the same on a joint turned and moved; a round section from the joint is ``line_capsule_spans``."""
+    base, tip = np.array([[0.035, 0.0, 0.0]]), np.array([[0.035, 0.1, 0.0]])
+    across, thin, radius = np.array([[0.0, 0.0, 1.0]]), np.array([0.2]), np.array([0.03])
+    still = Frames(0.0, np.zeros((1, 3)), np.array([[0.0, 0.0, 0.0, 1.0]]), np.zeros(3), np.array([0.0, 0, 0, 1]), 1.0)
+    onto = section_spans(np.array([0.035, 0.05, 1.0]), np.array([0.0, 0, -1]), still, base, tip, across, thin, radius)
+    assert onto[0][0] == pytest.approx(1.0 - 0.006) and onto[1][0] == pytest.approx(1.0 + 0.006)
+    beside = section_spans(np.array([-0.02, 0.05, 1.0]), np.array([0.0, 0, -1]), still, base, tip, across, thin, radius)
+    assert math.isinf(beside[0][0])
+    assert line_capsules(np.array([-0.02, 0.05, 1.0]), np.array([0.0, 0, -1]), np.zeros((1, 3)), tip - base,
+                         radius)[0] < 1.0  # a round body about the bone took it
+    edge = section_spans(np.array([1.0, 0.05, 0.004]), np.array([-1.0, 0, 0]), still, base, tip, across, thin, radius)
+    assert edge[0][0] == pytest.approx(1.0 - 0.035 - 0.03 * math.sqrt(1.0 - (0.004 / 0.006) ** 2))
+    half = math.sqrt(0.5)  # the joint turned a quarter about y (x to -z) and 1 m up
+    turned = Frames(0.0, np.array([[0.0, 1.0, 0.0]]), np.array([[0.0, half, 0.0, half]]), np.zeros(3),
+                    np.array([0.0, 0, 0, 1]), 1.0)
+    again = section_spans(np.array([1.0, 1.05, -0.035]), np.array([-1.0, 0, 0]), turned, base, tip, across, thin,
+                          radius)  # onto its face, now facing +x
+    assert again[0][0] == pytest.approx(1.0 - 0.006)
+    a, b = np.zeros((2, 3)), np.array([[0.0, 0.1, 0.0], [0.1, 0.0, 0.0]])
+    two = Frames(0.0, np.zeros((2, 3)), np.tile([0.0, 0.0, 0.0, 1.0], (2, 1)), np.zeros(3), np.array([0.0, 0, 0, 1]), 1.0)
+    origin, way = np.array([0.02, 0.03, 1.0]), np.array([0.0, -0.6, -0.8])
+    plain = line_capsule_spans(origin, way, a, b, np.array([0.04, 0.04]))
+    sections = section_spans(origin, way, two, a, b, np.tile([0.0, 0.0, 1.0], (2, 1)), np.ones(2), np.array([0.04, 0.04]))
+    assert np.allclose(sections[0], plain[0]) and np.allclose(sections[1], plain[1])
 
 
 def test_a_viewer_is_an_entity_at_its_eye_drawn_as_the_kind_and_taken_out_after_the_timeout(world_of):

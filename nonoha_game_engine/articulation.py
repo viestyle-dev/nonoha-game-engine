@@ -31,7 +31,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
 | ``JointGrabs`` | (none: written at every tick; ``touch.RayHitSystem`` gives it to every Articulated entity and writes the viewers' grabs) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
-| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``Body.touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count``, ``time`` f64 (the world's seconds of the tick the frames are of) |
+| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``touch_base``, ``touch_across``, ``touch_thin``, ``touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` and ``base`` f32[MAX_JOINTS, 3] (the end and the start of its capsule's line, in the joint's frame; ``base`` 0: the joint), ``across`` f32[MAX_JOINTS, 3] and ``thin`` f32[MAX_JOINTS] (its section is ``thin`` times as thick along the unit ``across`` as it is wide; 1: round), ``radius`` f32[MAX_JOINTS] (its section's half width), ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count``, ``time`` f64 (the world's seconds of the tick the frames are of) |
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
@@ -216,6 +216,7 @@ HUMAN_CONTACTS = ((LIMBS, TRUNK),)
 DEFAULT_FIT = 0.5  # the quantile of the skin's distance from a contact or touch body's line taken as its radius
 MIN_SKIN = 12  # the vertices a joint must follow most for its contact or touch body to be fitted to them
 REACH = 0.95  # the quantile of a covering contact body's skin along its line taken as its end
+THINNEST = 0.1  # the least share of its width a touch body's section is thick (a strip of hair drawn one face thick)
 CONTACT_DAMPING = 2.0  # the damping ratio of a contact's push (MuJoCo's solref): at 1 a hand held on a thigh taps it
 DEFAULT_CLEARANCE = 0.02  # metres a target pose's paired bodies are held apart (see the module)
 CONTACT_CORE = 0.5  # with held targets, the share of a contact body's radius that MuJoCo's contacts push out of
@@ -257,6 +258,9 @@ JOINT_GRABS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_GRABS], "defau
                           "point": {"dtype": "f32", "shape": [MAX_GRABS, 3]}, "to": {"dtype": "f32", "shape": [MAX_GRABS, 3]}}}
 JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
                              "tip": {"dtype": "f32", "shape": [MAX_JOINTS, 3]},
+                             "base": {"dtype": "f32", "shape": [MAX_JOINTS, 3]},
+                             "across": {"dtype": "f32", "shape": [MAX_JOINTS, 3]},
+                             "thin": {"dtype": "f32", "shape": [MAX_JOINTS], "default": [1.0] * MAX_JOINTS},
                              "radius": {"dtype": "f32", "shape": [MAX_JOINTS]}, "touch": {"dtype": "u8", "shape": [MAX_JOINTS]},
                              "count": {"dtype": "u16"}, "time": {"dtype": "f64"}}}
 DENTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
@@ -369,6 +373,42 @@ def fitted_tip(points: np.ndarray, tip: np.ndarray, radius: float) -> np.ndarray
         along, off = along[within], off[within]
     need = along - np.sqrt(np.maximum(radius * radius - off * off, 0.0))
     return axis * float(np.clip(np.quantile(need, REACH), 0.0, size))
+
+
+def fitted_section(points: np.ndarray, tip: np.ndarray, fit: float) -> tuple[np.ndarray, np.ndarray, float]:
+    """The section of a touch body along a joint's line toward ``tip`` (its frame), fitted to ``points`` (its frame,
+    count × 3): its middle (the median of their offsets across the line, across it: a strip of hair hangs to one side of
+    its bone), the unit direction across the line the points spread least (``across``) and how thick the section is
+    that way as a share of how wide it is the other (``thin``: the ratio of the ``fit`` quantiles of their distances
+    from the middle those two ways, ``THINNEST`` to 1; 1 a round section, as is that of fewer than 3 points or no
+    line)."""
+    size = float(np.linalg.norm(tip))
+    if size < 1e-6 or len(points) < 3:
+        return np.zeros(3), np.array([1.0, 0.0, 0.0]), 1.0
+    axis = tip / size
+    off = points - np.outer(points @ axis, axis)
+    middle = np.median(off, axis=0)
+    middle = middle - (middle @ axis) * axis
+    off = off - middle
+    side = np.cross(axis, np.array([1.0, 0.0, 0.0]) if abs(float(axis[0])) < 0.9 else np.array([0.0, 1.0, 0.0]))
+    side /= float(np.linalg.norm(side))
+    other = np.cross(axis, side)
+    flat = np.stack([off @ side, off @ other], axis=1)
+    _, turns = np.linalg.eigh(flat.T @ flat)  # ascending: the first column is the way they spread least
+    across = turns[0, 0] * side + turns[1, 0] * other
+    wide = float(np.quantile(np.abs(off @ np.cross(axis, across)), fit))
+    thick = float(np.quantile(np.abs(off @ across), fit))
+    thin = min(max(thick / wide, THINNEST), 1.0) if wide > 1e-6 else 1.0
+    return middle, across, thin
+
+
+def section_round(points: np.ndarray, base: np.ndarray, across: np.ndarray,
+                  thin: float | np.ndarray) -> np.ndarray:
+    """``points`` (count × 3, or one point) from ``base``, stretched ``1 / thin`` times along ``across`` (one section
+    for them all, or ``base``, ``across`` n × 3 and ``thin`` n, a section for each of n points): a section fitted by
+    ``fitted_section`` is round there, so its body is a capsule from 0."""
+    rel = points - base
+    return rel + (np.sum(rel * across, axis=-1) * (1.0 / thin - 1.0))[..., None] * across
 
 
 def capsules_apart(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray) -> float:
@@ -600,17 +640,25 @@ class Body:
         # each joint's touch body (what ``touch.RayHitSystem`` tests, in ``JointCapsules``): its contact body where
         # that is fitted to the skin (a hand's covers its fingers), else a capsule along its body fitted to the
         # vertices it follows most (its radius and how far it reaches: ``fitted_tip``, so a tapered tip of hair is not
-        # touched a radius past where it is drawn), else its body; a touch is then taken on the drawn skin, where a
-        # dent shows. An end
+        # touched a radius past where it is drawn; its line through the middle of their section and the section as
+        # flat as theirs: ``fitted_section``, so a strip of hair beside its bone is not touched where a sleeve is
+        # drawn next to it), else its body; a touch is then taken on the drawn skin, where a dent shows. An end
         # of a chain no vertex follows (``JointTable.undrawn`` with no child: the end bone of hair or cloth, its body
         # past the drawn tip) draws nothing where its body is: it has no touch body, so a line neither touches it nor
         # is stopped by it, and what is drawn in front is what is touched (``touch_body``: the joints a line may
         # touch). An undrawn joint between others keeps its body (the skin of the joints about it is drawn there)
         self.touch_tip, self.touch_radius = self.contact_tip.copy(), self.contact_radius.copy()
+        self.touch_base = np.zeros((n, 3))  # where each touch body's line begins (the joint's frame; 0: the joint)
+        self.touch_across = np.tile(np.array([1.0, 0.0, 0.0]), (n, 1))  # the way across it its section is thinnest
+        self.touch_thin = np.ones(n)  # how thick its section is that way, as a share of its radius (1: round)
         for i in np.flatnonzero(self.touch).tolist():
             if i not in self.contact_fitted and i < len(table.skin) and len(table.skin[i]) >= MIN_SKIN:
-                self.touch_radius[i] = fitted_radius(table.skin[i], self.tip[i], values.fit)
-                self.touch_tip[i] = fitted_tip(table.skin[i], self.tip[i], float(self.touch_radius[i]))
+                base, across, thin = fitted_section(table.skin[i], self.tip[i], values.fit)
+                points = section_round(table.skin[i], base, across, thin)
+                radius = fitted_radius(points, self.tip[i], values.fit)
+                self.touch_tip[i] = base + fitted_tip(points, self.tip[i], radius)
+                self.touch_radius[i], self.touch_base[i], self.touch_across[i], self.touch_thin[i] = \
+                    radius, base, across, thin
         bare = undrawn & ~parent_of_some
         bare[list(self.contact_fitted)] = False  # a contact body fitted to the skin covers the joints below it
         self.touch_body = self.touch & ~bare
@@ -1936,10 +1984,13 @@ class ArticulationSystem(SystemNode):
 
     @staticmethod
     def _capsule_shapes(world, row: int, body: Body) -> None:
-        """Write what does not move of the entity's capsules (when its solver is made): each capsule's end in its
-        joint's frame (turned only when a line is tested), radius, and whether it may be touched."""
+        """Write what does not move of the entity's capsules (when its solver is made): each capsule's line and
+        section in its joint's frame (turned only when a line is tested), radius, and whether it may be touched."""
         n = body.size
         world.col("JointCapsules", "tip")[row, :n] = body.touch_tip
+        world.col("JointCapsules", "base")[row, :n] = body.touch_base
+        world.col("JointCapsules", "across")[row, :n] = body.touch_across
+        world.col("JointCapsules", "thin")[row, :n] = body.touch_thin
         world.col("JointCapsules", "radius")[row, :n] = body.touch_radius
         world.col("JointCapsules", "touch")[row, :n] = body.touch_body
         world.col("JointCapsules", "touch")[row, n:] = 0
