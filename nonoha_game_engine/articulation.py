@@ -84,7 +84,10 @@ side of a body while its own target (the pose without the turns) lies clear of t
 arc a tick, and its chain's turns do not go back meanwhile (for ``AROUND_KEEP`` seconds at most: where the pushes of
 the bodies about it hold the point against its way round, they would hold it there for good); round the side the top
 of its chain is on (the other way would wrap the limb round the body). Which points go round is found where the turns
-carried hold them, before any goes back; the pushes, where the turns not kept have gone back. MuJoCo's contacts then
+carried hold them, before any goes back; the pushes, where the turns not kept have gone back. A target in a body is
+held out on the side its limb came from, so a grab, which turns the targets, would decide where the limb rests once
+let go: while one holds, a second clearance steps the targets as written, and the grab let go, its turns are taken
+(``Solver.advance``). MuJoCo's contacts then
 push out only what goes deeper than the core of the bodies (``CONTACT_CORE`` of their radius): a force or the drive's
 lag, not every touch of a hand on a thigh. ``clearance`` is
 metres (default ``DEFAULT_CLEARANCE``); null: the targets are not held, and the contacts are the whole bodies. An upper
@@ -771,6 +774,11 @@ class Clearance:
         self.offset = np.zeros((len(self.turned), 3))  # each turned joint's turn on top of its target (rotation vector)
         self.kept_for = np.zeros((len(self.turned), 1))  # seconds each turn has been kept (less the seconds since)
         self.rounds = 0  # the ticks that found a point within the band (since made)
+
+    def take(self, other: Clearance) -> None:
+        """Go on from ``other``'s turns (a clearance of the same body): those it holds and the seconds each is kept."""
+        self.offset[:] = other.offset
+        self.kept_for[:] = other.kept_for
 
     def hold(self, targets: np.ndarray, pose: np.ndarray, dt: float) -> np.ndarray:
         """``targets`` (size × 4, unit) with the joints of the chains turned so their bodies are held out (a constrained
@@ -1518,6 +1526,10 @@ class Solver:
                 + np.arange(3)
         self.clear = Clearance(body, hz, self.bodies, self.qpos) \
             if body.contact_pairs and body.contact_chains and body.clearance is not None else None
+        # while a grab is held: the clearance of the targets as written (without the grab's turns), its turns going on
+        # as with no grab; the grab let go, ``clear`` takes them (see advance)
+        self._clear_written = Clearance(body, hz, self.bodies, self.qpos) if self.clear is not None else None
+        self._grabbing = False
         self.ground = Ground(body) if len(body.ground) else None
         self._plants = [] if self.ground is None else \
             [mj_name2id(self.model, mjtObj.mjOBJ_EQUALITY, f"plant{leg[0]}") for leg in self.ground.legs]
@@ -1551,6 +1563,19 @@ class Solver:
             moved_from = self.data.mocap_pos[self._mocap].copy(), self.data.mocap_quat[self._mocap].copy()
             self.data.mocap_pos[self._mocap] = self._root_places + self.ground.offset
         held = self._held(grabs)
+        if self.clear is not None and self._clear_written is not None:
+            # a target held out of a body on one side or the other stays on the side it came from (Clearance), so the
+            # grab's turns would decide where the limb rests after it: the clearance of the targets as written goes on
+            # meanwhile, and the grab let go, the limb is held out where it would be had it not been grabbed
+            # (stepped each tick as the clearance is with no grab: stepped each 6 ticks, it held a waving hand let
+            # go behind the hips again)
+            if held and not self._grabbing:
+                self._clear_written.take(self.clear)
+            elif not held and self._grabbing:
+                self.clear.take(self._clear_written)
+            if held:
+                self._clear_written.hold(targets, self._pose, dt)
+            self._grabbing = bool(held)
         if held or self.reach.turning:
             targets = self.reach.aim(targets, self._pose, self.root(), held)
         if self.clear is not None:

@@ -2,9 +2,11 @@
 
 import numpy as np
 from test_articulation import (  # noqa: F401  # world_of: a fixture
+    FOREARM_IN,
     HEAD,
     HZ,
     SPINE,
+    about_y,
     about_z,
     angle,
     arm_doc,
@@ -187,3 +189,45 @@ def test_a_hung_limb_kept_as_far_as_its_limits_let_it():
     out = solver.reach.aim(targets, pose, root, [(0, hand, HAND_POINT, finger)])
     assert angle(out[other]) > 5.0  # kept as far as it goes
     assert float(limits.beyond(out[limits.joints]).max()) < 1e-3  # degrees
+
+
+def let_go_run(grab: bool) -> tuple[Solver, list[np.ndarray], list[np.ndarray]]:
+    """3 s of the left arm's targets bent into the chest (``FOREARM_IN``, the clearance holding the hand out of it), the
+    hand grabbed from 0.5 s to 1.5 s by a finger 25 cm above and 20 cm behind it (``grab``): the solver, and each
+    tick's turns of the clearance and the hand's place."""
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    hand = joint["leftHand"]
+    solver = Solver(Body(table, BodyValues.read({"contacts": True})), HZ)
+    n = solver.body.size
+    targets = np.zeros((n, 4))
+    targets[:, 3] = 1.0
+    targets[joint["leftUpperArm"]] = about_y(FOREARM_IN[0])
+    targets[joint["leftLowerArm"]] = about_y(FOREARM_IN[1])
+    finger: np.ndarray | None = None
+    turns, hands = [], []
+    for k in range(round(3.0 * HZ)):
+        grabs = None
+        if grab and round(0.5 * HZ) <= k < round(1.5 * HZ):
+            if finger is None:
+                finger = hand_at(solver, hand) + np.array([0.0, 0.25, -0.2])
+            grabs = Grabs(np.array([hand, -1]), np.array([HAND_POINT, HAND_POINT]), np.array([finger, finger]))
+        solver.advance(1.0 / HZ, targets, np.zeros((n, 3)), 4, grabs=grabs)
+        assert solver.clear is not None
+        turns.append(solver.clear.offset.copy())
+        hands.append(hand_at(solver, hand))
+    return solver, turns, hands
+
+
+def test_a_limb_let_go_is_held_out_of_the_body_as_if_it_had_not_been_grabbed():
+    # the clearance holds a target in a body out on the side its limb comes from, so where a grab let a limb go would
+    # decide where it rests (a waving hand let go behind the hips stayed there): the clearance of the targets as
+    # written goes on while the grab holds, and the grab let go, its turns are taken
+    none, none_turns, none_hands = let_go_run(False)
+    held, held_turns, held_hands = let_go_run(True)
+    let_go = round(1.5 * HZ)
+    assert not np.array_equal(held_turns[let_go - 1], none_turns[let_go - 1])  # the grabbed arm held out its own way
+    assert all(np.array_equal(a, b) for a, b in zip(held_turns[let_go:], none_turns[let_go:]))
+    assert np.linalg.norm(held_hands[let_go - 1] - none_hands[let_go - 1]) > 0.1  # the grab took the hand away
+    assert np.linalg.norm(held_hands[-1] - none_hands[-1]) < 0.005  # and it came back
+    assert held.resets == 0 and none.resets == 0

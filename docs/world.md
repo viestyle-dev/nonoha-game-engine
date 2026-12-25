@@ -258,6 +258,11 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   a joint out of its limits (a pull on the point, MuJoCo's connect, did against the limits and made the body
   unstable). A finger more than 0.3 m off draws the point as from 0.3 m. Let go, the targets turn back to the written
   ones as `max_turn` lets; with `Clearance`, a limb let go in front of the body is held out of it on its way back.
+  The clearance holds a target that lies in a body out on the side its limb comes from, so where a grab lets a limb go
+  would decide where it rests (a waving hand let go 12 cm behind the hips stayed there, the motion's target in them):
+  while a grab holds, a second clearance steps the targets as written each tick, its turns going on as with no grab,
+  and the grab let go, the solver's clearance takes them, so the limb is held out where it would be had it not been
+  grabbed. The second clearance is stepped only while a grab holds.
 - A force with `at` acts at its point, so it turns the body too. Slot k of `JointForces` with `at` presses dent k: its
   depth goes toward `|force| × per_newton` (at most `most`) while the force acts and back to 0 after it, a spring of
   `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. A model's entry
