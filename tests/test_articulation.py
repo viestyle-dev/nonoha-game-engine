@@ -135,6 +135,25 @@ def run(solver: Solver, seconds: float, targets=None, forces=None) -> list[np.nd
     return poses
 
 
+# -- rotations --
+
+@pytest.mark.parametrize(("q_shape", "v_shape"), [((), ()), ((154,), (154,)), ((154,), ()), ((), (154,)),
+                                                   ((2, 5), (2, 5))])
+def test_quat_rotate_gives_the_bits_of_the_cross_products_for_every_broadcast(q_shape, v_shape):
+    rng = np.random.default_rng(3)
+    q = rng.normal(size=q_shape + (4,))
+    q /= np.linalg.norm(q, axis=-1, keepdims=True)
+    v = rng.normal(size=v_shape + (3,))
+    for dtype in (np.float64, np.float32):
+        qd, vd = q.astype(dtype), v.astype(dtype)
+        u, w = qd[..., :3], qd[..., 3:4]
+        t = 2.0 * np.cross(u, vd)
+        expected = vd + w * t + np.cross(u, t)
+        out = quat_rotate(qd, vd)
+        assert out.shape == expected.shape and out.dtype == expected.dtype
+        assert np.array_equal(out, expected)
+
+
 # -- the joint table --
 
 def test_table_orders_parents_first_and_composes_through_nodes_that_are_not_joints(tmp_path):
