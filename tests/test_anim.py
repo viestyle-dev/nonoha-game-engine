@@ -83,6 +83,36 @@ def test_each_interpolation_gives_its_values():
     assert anim.sample(pos, 0.5).dtype == np.float32
 
 
+def test_a_stack_of_tracks_gives_what_sample_gives_each_to_the_bit():
+    rng = np.random.default_rng(7)
+
+    def rotations(n):
+        q = rng.normal(size=(n, 4))
+        return (q / np.linalg.norm(q, axis=1, keepdims=True)).tolist()
+
+    shared = [0.0, 0.4, 0.9, 1.3, 2.0]
+    docs = [{"joint": "a", "interp": "nlerp", "times": shared, "values": rotations(5)},
+            {"joint": "b", "interp": "nlerp", "times": [0.0, 2.0], "values": [[0, 0, 0, 1], [0, 0, 0, -1]]},  # q, -q
+            {"joint": "c", "interp": "nlerp", "times": shared, "values": rotations(5)},  # the times of "a"
+            {"joint": "d", "interp": "nlerp", "times": [0.0], "values": rotations(1)},  # one key
+            {"joint": "e", "interp": "nlerp", "times": sorted(rng.uniform(0, 2, 9).tolist()), "values": rotations(9)},
+            {"path": "", "type": "LocalTransform", "field": "rot", "interp": "linear", "times": [0.0, 0.5, 2.0],
+             "values": rng.normal(size=(3, 4)).tolist()},
+            {"path": "", "type": "LocalTransform", "field": "rot", "interp": "step", "times": shared,
+             "values": rng.normal(size=(5, 4)).tolist()}]
+    tracks = anim.read_tracks(docs, 2.0)
+    stack = anim.TrackStack(tracks)
+    # before the first key, on keys, between them, after the last, and the times of a world's ticks
+    for t in [-0.5, 0.0, 0.4, 0.41, 1.3, 1.999, 2.0, 2.5, *np.arange(0.0, 2.0, 1 / 60).tolist()]:
+        got = stack.at(t)
+        assert got.dtype == np.float32 and got.shape == (len(tracks), 4)
+        for row, track in zip(got, tracks):
+            assert row.tobytes() == anim.sample(track, t)[0].tobytes()
+    assert anim.TrackStack([]).at(0.3).shape == (0, 0)
+    with pytest.raises(ValueError, match="as many numbers"):
+        anim.TrackStack(anim.read_tracks([docs[0], dict(docs[5], values=[[0, 0, 0]] * 3)], 2.0))
+
+
 def test_a_track_that_does_not_fit_the_world_is_refused(run):
     node = run({})
     track = WAVE["tracks"][0]

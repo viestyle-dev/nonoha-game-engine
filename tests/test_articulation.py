@@ -675,6 +675,36 @@ def test_node_plays_the_joint_tracks_of_the_animator_clip_and_warns_once_for_a_j
     assert node.errors == 0
 
 
+def test_node_plays_a_clip_read_again_as_it_is_now(world_of):
+    world_id, entry = world_of()
+    data = entry.ctx.data_dir
+    (data / "anims").mkdir()
+
+    def write_bow(degrees: float) -> None:
+        (data / "anims" / "bow.anim.json").write_text(json.dumps({"format": 1, "duration": 1.0, "tracks": [
+            {"joint": "spine", "interp": "nlerp", "times": [0, 1], "values": [about_z(degrees)] * 2}]}))
+
+    write_bow(30)
+    (data / "resources.json").write_text(json.dumps({"format": 1, "kinds": ["none"], "anims": ["bow"],
+                                                     "models": [{"name": "m", "file": "models/m.vrm"}]}))
+    requests.load_resources(entry.ctx)
+    animation, node = AnimationSystem("animation"), ArticulationSystem("articulation")
+    for system in (animation, node):  # the first steps register the types
+        tick(system, world_id, entry)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    world.add(e, "Animator", clip=0, flags=FLAG_LOOP)
+    tick(node, world_id, entry, 2)
+    row = int(world.indices(e)[0])
+    assert np.allclose(world.col("JointTargets", "rot")[row, SPINE], about_z(30), atol=1e-6)
+    write_bow(50)
+    requests.anim_table(entry.ctx).forget(entry.ctx)  # the op reload: the clip is read from its file again
+    tick(node, world_id, entry, 2)
+    assert np.allclose(world.col("JointTargets", "rot")[row, SPINE], about_z(50), atol=1e-6)
+    assert node.errors == 0
+
+
 def test_blend_rotations_goes_the_short_way_and_stays_unit():
     a, b = np.array([about_z(0)]), -np.array([about_z(40)])  # the same turn as about_z(40), written the long way round
     half = blend_rotations(a, b, 0.5)

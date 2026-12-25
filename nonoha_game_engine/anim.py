@@ -24,6 +24,8 @@ A clip is the file ``anims/<name>.anim.json`` of the data folder, read through t
 - ``sample(track, t)``: the values of a track at the times ``t`` (seconds of the clip, an array of n): (n, k) float32.
   Before the first time it is the first row, after the last it is the last. Loops and speed are the caller's
   (``t`` is already in the clip).
+- ``TrackStack(tracks)``: tracks of one width sampled together at one clip time, ``at(t)``: (tracks, k) float32, row for
+  row what ``sample`` gives (a model's joint tracks, ``articulation``).
 
 Playing a clip on an entity (``AnimationSystem``, a system of update; not in the world template). The type ``Animator``
 (format 1, marked ``persist``: the scene's data, so ``save`` and the copy a run goes back to keep it) is
@@ -50,6 +52,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from bisect import bisect_right
 from dataclasses import dataclass
 from typing import TypeGuard
 
@@ -178,14 +181,86 @@ def sample(track: Track, t) -> np.ndarray:
         i = np.clip(np.searchsorted(times, t, side="right") - 1, 0, len(times) - 1)
         return values[i].astype(np.float32)
     j = np.clip(np.searchsorted(times, t, side="right"), 1, len(times) - 1)
-    a, b = values[j - 1], values[j]
     w = np.clip((t - times[j - 1]) / (times[j] - times[j - 1]), 0.0, 1.0)[:, None]
-    if track.interp == "nlerp":
+    return _between(values[j - 1], values[j], w, track.interp)
+
+
+def _between(a: np.ndarray, b: np.ndarray, w: np.ndarray, interp: str) -> np.ndarray:
+    """Each row of ``a`` the share ``w`` (a column) of the way to the same row of ``b`` (n × k): float32. ``nlerp``: the
+    short way round, made unit length."""
+    if interp == "nlerp":
         b = np.where((a * b).sum(axis=1, keepdims=True) < 0, -b, b)  # the short way round
         q = a + (b - a) * w
         n = np.linalg.norm(q, axis=1, keepdims=True)
         return (q / np.where(n > 0, n, 1.0)).astype(np.float32)
     return (a + (b - a) * w).astype(np.float32)
+
+
+@dataclass(frozen=True)
+class _Keyed:
+    """The tracks of one interp with more than one key in a ``TrackStack``: their rows in it, their keys padded to the
+    most of any (times: +inf after the last; values: 0), the index of each one's last key, and each one's times as a
+    list (the tracks of the same times share one, so the key before ``t`` is found once for them)."""
+    interp: str
+    rows: np.ndarray
+    times: np.ndarray  # tracks × keys
+    values: np.ndarray  # tracks × keys × k
+    last: np.ndarray
+    lists: tuple[list[float], ...]
+    list_of: np.ndarray  # per track, its list in ``lists``
+    every: np.ndarray  # 0 .. tracks - 1
+
+
+class TrackStack:
+    """Tracks of one width sampled together at one clip time, in a few numpy steps whatever their count (a model's joint
+    tracks sampled one at a time took half of the Articulation's tick). Row for row, ``at(t)`` is ``sample(track, t)``
+    of each track, to the bit."""
+
+    def __init__(self, tracks: tuple[Track, ...] | list[Track]):
+        widths = {int(tr.values.shape[1]) for tr in tracks}
+        if len(widths) > 1:
+            raise ValueError(f"the tracks of a stack hold as many numbers each, got {sorted(widths)}")
+        self.size = len(tracks)
+        self.width = width = widths.pop() if widths else 0
+        held = [i for i, tr in enumerate(tracks) if len(tr.times) == 1]  # one key: the same at every time
+        self._held_rows = np.array(held, dtype=np.intp)
+        self._held = np.array([tracks[i].values[0] for i in held], dtype=np.float64).reshape(len(held), width) \
+            .astype(np.float32)
+        self._keyed: list[_Keyed] = []
+        for interp in INTERPS:
+            rows = [i for i, tr in enumerate(tracks) if tr.interp == interp and len(tr.times) > 1]
+            if not rows:
+                continue
+            most = max(len(tracks[i].times) for i in rows)
+            times = np.full((len(rows), most), np.inf)
+            values = np.zeros((len(rows), most, width))
+            lists: dict[bytes, int] = {}
+            for r, i in enumerate(rows):
+                n = len(tracks[i].times)
+                times[r, :n], values[r, :n] = tracks[i].times, tracks[i].values
+                lists.setdefault(tracks[i].times.tobytes(), r)
+            firsts = list(lists.values())
+            list_of = [firsts.index(lists[tracks[i].times.tobytes()]) for i in rows]
+            self._keyed.append(_Keyed(interp, np.array(rows, dtype=np.intp), times, values,
+                                      np.array([len(tracks[i].times) - 1 for i in rows], dtype=np.intp),
+                                      tuple(tracks[rows[r]].times.tolist() for r in firsts),
+                                      np.array(list_of, dtype=np.intp), np.arange(len(rows))))
+
+    def at(self, t: float) -> np.ndarray:
+        """The values of the tracks at the clip time ``t``: (tracks, k) float32."""
+        out = np.empty((self.size, self.width), dtype=np.float32)
+        out[self._held_rows] = self._held
+        for keyed in self._keyed:
+            # the keys at or before t, as np.searchsorted(times, t, side="right") counts them
+            found = np.array([bisect_right(keys, t) for keys in keyed.lists], dtype=np.intp)[keyed.list_of]
+            if keyed.interp == "step":
+                out[keyed.rows] = keyed.values[keyed.every, np.minimum(np.maximum(found - 1, 0), keyed.last)]
+                continue
+            j = np.minimum(np.maximum(found, 1), keyed.last)
+            before, after = keyed.times[keyed.every, j - 1], keyed.times[keyed.every, j]
+            w = np.minimum(np.maximum((t - before) / (after - before), 0.0), 1.0)[:, None]
+            out[keyed.rows] = _between(keyed.values[keyed.every, j - 1], keyed.values[keyed.every, j], w, keyed.interp)
+        return out
 
 
 FLAG_LOOP = 1

@@ -222,7 +222,9 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 - A clip's joint tracks (`{"joint": "leftUpperArm", "interp": "nlerp", ...}`, see [`anim.py`](../nonoha_game_engine/anim.py))
   name a joint by its VRM humanoid bone or its node name, with rotations in the model's frame. `Articulation` writes
   them to the targets of an entity whose `Animator` plays the clip, made relative to each joint's rest rotation, so one
-  clip plays on any model with those joints. The other joints keep their targets.
+  clip plays on any model with those joints. The other joints keep their targets. A clip's joint tracks on a model are
+  gathered once (`anim.TrackStack`, again when the clip is read again) and sampled together each tick, to the bit what
+  each track gives alone (one at a time, they took half of the node's tick).
 - A clip may play a motion file instead of holding tracks (`{"format": 1, "motion": {"file": ..., "animation": ...,
   "joints": ...}}`, see [`motion_files.py`](../nonoha_game_engine/motion_files.py)): an animation of a glTF, glb or VRM
   animation (`.vrma`), a BVH motion capture (`.bvh`, read as a glTF by [`bvh.py`](../nonoha_game_engine/bvh.py)),

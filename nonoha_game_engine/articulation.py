@@ -189,6 +189,7 @@ import numpy as np
 from nonoha_core.data_type import PropertyDataType
 
 from . import datafiles
+from .anim import Clip, Track, TrackStack, clip_times
 from .joint_constraints import JointConstraints
 from .joint_limits import Box, JointLimits, read_limits
 from .skeleton import MODEL_SUFFIXES, JointTable, read_joint_table
@@ -1749,6 +1750,17 @@ class Playing:
     since: float
 
 
+@dataclass(frozen=True)
+class ClipJoints:
+    """A clip's joint tracks on a body, made once: whether the clip has any, the body's joints they turn, those joints'
+    rest rotations in the model's frame and the tracks to sample together (``anim.TrackStack``), row for row."""
+    clip: Clip
+    any: bool
+    rows: np.ndarray
+    rest: np.ndarray
+    tracks: TrackStack
+
+
 class ArticulationSystem(SystemNode):
     """Solve the joints of the Articulated entities as one body: targets, forces, gravity and springs (MuJoCo)"""
 
@@ -1780,6 +1792,7 @@ class ArticulationSystem(SystemNode):
         self._solvers: dict[tuple[int, int, int], tuple[int, Solver]] = {}  # (world, epoch, id) -> (model, solver)
         self._playing: dict[tuple[int, int, int], Playing] = {}  # (world, epoch, id) -> the clip its Animator plays
         self._bodies: dict[tuple[int, int], Body | None] = {}  # (world, model) -> its body; None: it cannot be read
+        self._clip_joints: dict[tuple[str, Body], ClipJoints] = {}  # (clip name, body) -> its joint tracks on the body
         self._read_at: tuple[int, int, int] = (0, 0, -1)  # the world, epoch and resources_rev the bodies were read at
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
@@ -1831,6 +1844,7 @@ class ArticulationSystem(SystemNode):
         if at != self._read_at:  # another run, or the table read again: bodies and solvers are made again
             self._read_at = at
             self._bodies.clear()
+            self._clip_joints.clear()
             self._solvers.clear()
             self._playing.clear()
         rows = world.view("Articulated", "JointTargets", "JointPose")
@@ -1976,28 +1990,35 @@ class ArticulationSystem(SystemNode):
         """Write the joint tracks of the clip ``played`` at ``ctx.now`` to ``out`` (a row of targets, n × 4); whether it
         wrote. ``only_while_written``: not after a clip without FLAG_LOOP has ended (``anim.clip_times``)."""
         from . import requests  # here: requests -> anim
-        from .anim import clip_times, sample
         name, t0, speed, flags = played
         clip = requests.anim_table(ctx).get(name) if name else None
         if clip is None:  # the AnimationSystem says why
             return False
-        tracks = [tr for tr in clip.tracks if tr.joint]
-        if not tracks:
+        joints = self._clip_joints.get((name, body))
+        if joints is None or joints.clip is not clip:
+            joints = self._clip_joints[(name, body)] = self._joints_of(name, clip, body)
+        if not joints.any:
             return False
         u, written = clip_times(ctx.now, ctx.dt, np.array([t0]), np.array([speed]), np.array([flags]), clip.duration)
         if only_while_written and not written[0]:
             return False
-        joints: list[int] = []
-        turns: list[np.ndarray] = []
+        if len(joints.rows):  # sampled and turned to the joints' rest frames together: one at a time, most of a tick
+            out[joints.rows] = model_to_rest(joints.rest, joints.tracks.at(float(u[0])).astype(np.float64))
+        return True
+
+    def _joints_of(self, name: str, clip: Clip, body: Body) -> ClipJoints:
+        """The joint tracks of ``clip`` on the joints of ``body`` (a track naming a joint the body lacks is passed over,
+        said once)."""
+        tracks = [tr for tr in clip.tracks if tr.joint]
+        kept: list[Track] = []
+        rows: list[int] = []
         for tr in tracks:
             joint = body.joint_of.get(tr.joint)
             if joint is None:
                 self._warn_once(f"clip {name} joint {tr.joint}", "the clip %r names a joint %r the model does not have",
                                 name, tr.joint)
                 continue
-            joints.append(joint)
-            turns.append(sample(tr, u)[0])
-        if joints:  # turned to the joints' rest frames together: one at a time, this took most of a tick
-            rows = np.array(joints, dtype=np.int64)
-            out[rows] = model_to_rest(body.rest_world[rows], np.array(turns, dtype=np.float64))
-        return True
+            kept.append(tr)
+            rows.append(joint)
+        at = np.array(rows, dtype=np.int64)
+        return ClipJoints(clip, bool(tracks), at, body.rest_world[at], TrackStack(kept))
