@@ -181,7 +181,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
 | `JointGrabs` | (none: written at every tick; `RayHit` gives it to every `Articulated` entity and writes the viewers' grabs) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
-| `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` f32[256, 3] (the capsule's end in the joint's frame), `radius` f32[256], `touch` u8[256] (1: a line may touch it), `count` |
+| `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` f32[256, 3] (the capsule's end in the joint's frame), `radius` f32[256], `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
 | `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
@@ -347,12 +347,19 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
 
 - `Viewers` (update) takes on its input `viewer` (f32[12], a row per viewer, in the world's frame): number, eye x y z,
   touch (1 while a finger presses, 2 while it grabs, 0 else), the line under the finger (origin x y z, direction x y
-  z), 0. Each viewer is an
-  entity with `Viewer` (`number`, `touch`, `origin`, `dir`, `seen`) and `LocalTransform` at the eye, and `Renderable`
+  z), and the world's time of what the viewer sees when it sent the row (the poses its page draws, modulo 1000 s, so
+  an f32 keeps a tenth of a millisecond however long the world runs; 0: not given). Each viewer is an
+  entity with `Viewer` (`number`, `touch`, `origin`, `dir`, `seen`, `lag`: how many seconds the world it sees is
+  behind the world's time, the nearest time with that remainder; 0 when not given or ahead) and `LocalTransform` at the eye, and `Renderable`
   of the kind named by the property `kind` (`viewer`) when the resource table has it. A viewer silent for `timeout`
   (2) seconds is taken out. These entities belong to a run: `Viewer` is not persist.
 - `RayHit` (update, before `Articulation`) tests each pressing line against the `JointCapsules` of the `Articulated`
-  entities (the pose of the tick before), each as wide as its radius plus `reach` (0 m), only the joints the model
+  entities on the pose its viewer sees: while a viewer is there, it keeps each entity's capsules of the last `rewind`
+  (0.5) seconds, by their `time`, and tests the line on those of the world's time `lag` seconds back, between the two
+  kept ticks around it (the newest pose, the tick before's, when the lag is 0 or `rewind` is 0). A page draws a little
+  behind the engine (between two bundles), so a hand that moves 1.3 m/s is 13 cm off the line under the finger on the
+  newest pose. The point hit is given where the same point of the joint's frame is now (the contact, the push, the
+  dent and the press's point), and a grab's distance along the line where the viewer saw it. Each capsule is as wide as its radius plus `reach` (0 m), only the joints the model
   lets be touched. A joint's touch body is its contact body where `contacts` fits that to the skin (a hand's covers its
   fingers), else a capsule along its body whose radius is the `fit` quantile of the distance of the vertices it follows
   most from its line (when at least 12 follow it), else its body (`radii`): a touch is taken on the drawn skin, where

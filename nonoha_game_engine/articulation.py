@@ -31,7 +31,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
 | ``JointGrabs`` | (none: written at every tick; ``touch.RayHitSystem`` gives it to every Articulated entity and writes the viewers' grabs) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
-| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``Body.touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count`` |
+| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``Body.touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count``, ``time`` f64 (the world's seconds of the tick the frames are of) |
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
@@ -254,7 +254,7 @@ JOINT_GRABS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_GRABS], "defau
 JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
                              "tip": {"dtype": "f32", "shape": [MAX_JOINTS, 3]},
                              "radius": {"dtype": "f32", "shape": [MAX_JOINTS]}, "touch": {"dtype": "u8", "shape": [MAX_JOINTS]},
-                             "count": {"dtype": "u16"}}}
+                             "count": {"dtype": "u16"}, "time": {"dtype": "f64"}}}
 DENTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
                     "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]}, "radius": {"dtype": "f32", "shape": [MAX_FORCES]},
                     "depth": {"dtype": "f32", "shape": [MAX_FORCES]}, "speed": {"dtype": "f32", "shape": [MAX_FORCES]}}}
@@ -1865,7 +1865,7 @@ class ArticulationSystem(SystemNode):
             world.col("JointPose", "root")[row] = solver.root()
             count[row] = n
             positions, rotations = solver.frames()
-            self._capsules(world, row, solver.body, positions, rotations)
+            self._capsules(world, row, solver.body, positions, rotations, ctx.now)
             self._dents(world, row, solver.body, positions, rotations, presses, steps * solver.h)
             alive.add(key)
         for key in [k for k in self._solvers if k not in alive]:
@@ -1885,10 +1885,12 @@ class ArticulationSystem(SystemNode):
         world.col("JointCapsules", "count")[row] = n
 
     @staticmethod
-    def _capsules(world, row: int, body: Body, positions: np.ndarray, rotations: np.ndarray) -> None:
-        """Write the joints' frames of the entity's capsules (what ``touch.RayHitSystem`` tests), in the model's frame."""
+    def _capsules(world, row: int, body: Body, positions: np.ndarray, rotations: np.ndarray, seconds: float) -> None:
+        """Write the joints' frames of the entity's capsules (what ``touch.RayHitSystem`` tests), in the model's frame,
+        and the world's time of the pose they are of."""
         world.col("JointCapsules", "a")[row, :body.size] = positions
         world.col("JointCapsules", "rot")[row, :body.size] = rotations
+        world.col("JointCapsules", "time")[row] = seconds
 
     @staticmethod
     def _dents(world, row: int, body: Body, positions: np.ndarray, rotations: np.ndarray,

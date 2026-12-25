@@ -1,16 +1,19 @@
 """The people who look at a world, and what they touch: ``Viewers`` and ``RayHit`` (update).
 
 ``Viewers`` takes, on its input ``viewer`` (f32[12], one row per viewer), what a page sends of the person in front of
-it: the viewer's number, the eye's position, whether a finger presses or grabs, and the line under the finger
-(``VIEWER``, in the world's frame: the root the page draws the world under). Each viewer is an entity with ``Viewer`` and
-``LocalTransform`` at the eye, and ``Renderable`` of the kind named by the property ``kind`` (with ``Params``, so it is
+it: the viewer's number, the eye's position, whether a finger presses or grabs, the line under the finger (``VIEWER``,
+in the world's frame: the root the page draws the world under), and the world's time of what the viewer sees (the
+poses its page draws, modulo ``VIEW_TIME_TURN``; its ``Viewer.lag`` is how far behind the world's time that is).
+Each viewer is an entity with ``Viewer`` and ``LocalTransform`` at the eye, and ``Renderable`` of the kind named by the property ``kind`` (with ``Params``, so it is
 a row of the scene) when the resource table has it (so a page can show where the viewers are). A viewer that sends nothing for ``timeout`` seconds is taken out.
 
 ``RayHit`` tests the line of each pressing viewer against the capsules of the ``Articulated`` entities
-(``JointCapsules``, written by ``Articulation`` after its tick, so the test is on the pose of the tick before: each
-joint's touch body, fitted to the model's skin where the joint has skin), as wide as their radius and ``reach`` (0: the
-skin), and only the joints the model's entry lets be touched (a line that passes through one of the others before
-does not touch what is behind it). The nearest capsule along
+(``JointCapsules``, written by ``Articulation`` after its tick: each joint's touch body, fitted to the model's skin
+where the joint has skin), each as wide as its radius and ``reach`` (0: the skin), and only the joints the model's
+entry lets be touched (a line that passes through one of the others before does not touch what is behind it). The
+test is on the pose the viewer sees: RayHit keeps the capsules of the last ``rewind`` seconds and tests the line on
+those of the world's time ``Viewer.lag`` back (a page draws behind the engine, and a fast hand is elsewhere on the
+newest pose); the point hit is given where the same point of the joint's frame is now. The nearest capsule along
 the line is the viewer's contact: it is written to the entity's ``Contacts`` and pushes the joint's body with ``push``
 newtons along the line, at the point hit (``JointForces`` with ``at``), so ``Articulation`` moves the body and dents
 the surface there in the same solver.
@@ -31,7 +34,7 @@ Types:
 
 | Type | Declared by | Fields |
 | --- | --- | --- |
-| ``Viewer`` | Viewers | ``number`` u16, ``touch`` u8 (0: none, 1: a finger presses, 2: it grabs), ``origin``, ``dir`` f32[3] (the line, world frame), ``seen`` f64 (world seconds) |
+| ``Viewer`` | Viewers | ``number`` u16, ``touch`` u8 (0: none, 1: a finger presses, 2: it grabs), ``origin``, ``dir`` f32[3] (the line, world frame), ``seen`` f64 (world seconds), ``lag`` f32 (seconds the world it sees is behind the world's time; 0: the newest) |
 | ``ViewerPress`` | RayHit (on a pressing viewer, from the tick its line first touches a body till it lets go or grabs) | ``entity`` u32 (the entity touched), ``joint`` i16 (-1: none), ``point`` f32[3] (the point the press first touched, metres in the joint's frame), ``since`` f32 (world seconds the press first touched it) |
 | ``ViewerHold`` | RayHit (on a grabbing viewer, from the tick the grab begins) | ``entity`` u32 (the entity held), ``joint`` i16 (-1: the grab began off the bodies), ``point`` f32[3] (the point held, metres in the joint's frame), ``distance`` f32 (metres along the line, world frame) |
 | ``Contacts`` | RayHit (given to every Articulated entity, with ``JointGrabs``) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (model frame), ``viewer`` u16[MAX_FORCES], ``since`` f32[MAX_FORCES] (world seconds the touch began) |
@@ -39,6 +42,7 @@ Types:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
@@ -63,11 +67,14 @@ from .system_node import SystemNode
 from .systems import Context
 
 # a row of the input ``viewer``: where each value is
-VIEWER = {"number": 0, "eye": slice(1, 4), "touch": 4, "origin": slice(5, 8), "dir": slice(8, 11)}
-VIEWER_VALUES = 12  # the last value is kept for later use
+VIEWER = {"number": 0, "eye": slice(1, 4), "touch": 4, "origin": slice(5, 8), "dir": slice(8, 11), "view_time": 11}
+VIEWER_VALUES = 12
+# the row's view_time is the world's time of what the viewer sees modulo this many seconds (an f32 keeps its tenth of a
+# millisecond below it however long the world runs), taken back to the world's time about its own now
+VIEW_TIME_TURN = 1000.0
 VIEWER_TYPE = {"fields": {"number": {"dtype": "u16"}, "touch": {"dtype": "u8"},
                           "origin": {"dtype": "f32", "shape": [3]}, "dir": {"dtype": "f32", "shape": [3]},
-                          "seen": {"dtype": "f64"}}}
+                          "seen": {"dtype": "f64"}, "lag": {"dtype": "f32"}}}
 CONTACTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
                        "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]},
                        "viewer": {"dtype": "u16", "shape": [MAX_FORCES]},
@@ -97,7 +104,8 @@ class ViewersSystem(SystemNode):
     def describe(cls, properties=None):
         doc = super().describe(properties)
         inputs = {**doc.inputs, "viewer": "f32[12]: number, eye x y z, touch (0: none, 1: pressed, 2: grabbing), "
-                                          "line origin x y z, line direction x y z, 0 (the world's frame)"}
+                                          "line origin x y z, line direction x y z (the world's frame), the world's "
+                                          f"time of what the viewer sees modulo {VIEW_TIME_TURN:g} s (0: the newest)"}
         return NodeDoc(description=doc.description, category=doc.category, inputs=inputs, outputs=doc.outputs)
 
     def __init__(self, name: str):
@@ -139,13 +147,23 @@ class ViewersSystem(SystemNode):
                     world.add(entity, "Renderable", kind=kind)
                     world.add(entity, "Params")
             touch = min(max(round(float(value[VIEWER["touch"]])), 0), GRAB)
-            world.add(entity, "Viewer", number=number, touch=touch,
-                      origin=value[VIEWER["origin"]], dir=value[VIEWER["dir"]], seen=ctx.now)
+            world.add(entity, "Viewer", number=number, touch=touch, origin=value[VIEWER["origin"]],
+                      dir=value[VIEWER["dir"]], seen=ctx.now, lag=view_lag(float(value[VIEWER["view_time"]]), ctx.now))
             world.col("LocalTransform", "pos")[world.indices(entity)] = value[VIEWER["eye"]]
         rows = world.view("Viewer")
         gone = world.ids(rows)[ctx.now - world.col("Viewer", "seen")[rows] > self.timeout]
         if len(gone):
             world.destroy(gone)
+
+
+def view_lag(view_time: float, now: float) -> float:
+    """How many seconds the world a viewer sees is behind ``now``: from its row's view_time (the world's time of what
+    it sees, modulo ``VIEW_TIME_TURN``), the nearest time to ``now`` with that remainder; 0 for a view_time of 0 (not
+    given) or one ahead of ``now``."""
+    if view_time == 0.0:
+        return 0.0
+    half = VIEW_TIME_TURN / 2.0
+    return max((now - view_time + half) % VIEW_TIME_TURN - half, 0.0)
 
 
 def line_capsules(origin: np.ndarray, direction: np.ndarray, a: np.ndarray, b: np.ndarray,
@@ -174,6 +192,52 @@ def line_capsule_spans(origin: np.ndarray, direction: np.ndarray, a: np.ndarray,
     return np.where(inside, np.maximum(s - half, 0.0), np.inf), np.where(inside, s + half, np.inf)
 
 
+@dataclass(frozen=True)
+class Frames:
+    """Where an entity's touch bodies are at one time of the world: each joint's position and rotation in the model's
+    frame (``a`` n × 3, ``rot`` n × 4, as ``JointCapsules`` has them) and the model's frame in the world's (``pos``,
+    ``turn``, a uniform ``scale``)."""
+
+    time: float
+    a: np.ndarray
+    rot: np.ndarray
+    pos: np.ndarray
+    turn: np.ndarray
+    scale: float
+
+    def to_world(self, at: np.ndarray) -> np.ndarray:
+        """``at`` (the model's frame) in the world's frame."""
+        return self.pos + quat_rotate(self.turn, at * self.scale)
+
+    def to_model(self, at: np.ndarray) -> np.ndarray:
+        """``at`` (the world's frame) in the model's frame."""
+        return quat_rotate(self.turn * CONJUGATE, at - self.pos) / max(self.scale, 1e-9)
+
+    def in_joint(self, j: int, at: np.ndarray) -> np.ndarray:
+        """``at`` (the model's frame) in joint ``j``'s frame."""
+        return quat_rotate(self.rot[j] * CONJUGATE, at - self.a[j])
+
+    def of_joint(self, j: int, point: np.ndarray) -> np.ndarray:
+        """``point`` (joint ``j``'s frame) in the model's frame."""
+        return self.a[j] + quat_rotate(self.rot[j], point)
+
+
+def frames_between(before: Frames, after: Frames, time: float) -> Frames:
+    """The frames at ``time`` between two kept ones: positions along a straight line, rotations along the shorter way
+    (normalized), the share of the way the time is."""
+    span = after.time - before.time
+    u = min(max((time - before.time) / span, 0.0), 1.0) if span > 0 else 1.0
+
+    def turned(p: np.ndarray, q: np.ndarray) -> np.ndarray:
+        q = np.where((np.sum(p * q, axis=-1) < 0.0)[..., None], -q, q)
+        out = p + (q - p) * u
+        return out / np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-12)
+
+    return Frames(time, before.a + (after.a - before.a) * u, turned(before.rot, after.rot),
+                  before.pos + (after.pos - before.pos) * u, turned(before.turn, after.turn),
+                  before.scale + (after.scale - before.scale) * u)
+
+
 class RayHitSystem(SystemNode):
     """Touch the Articulated entities with the lines of the viewers: a pressing line is a contact and a push at the
     point hit, a grabbing one holds the point it first touches and draws it toward the finger"""
@@ -188,19 +252,25 @@ class RayHitSystem(SystemNode):
         "push": {"description": "Newtons a touch pushes along its line", "data_type": "f64", "default_value": 12.0},
         "reach": {"description": "Metres added to each capsule's radius for touching (0: the skin)",
                   "data_type": "f64", "default_value": 0.0},
+        "rewind": {"description": "Seconds back a line is tested on the pose its viewer sees (the viewer's lag); "
+                   "0: on the newest pose", "data_type": "f64", "default_value": 0.5},
     }
 
     def __init__(self, name: str):
         super().__init__(name)
         self.push = 12.0
         self.reach = 0.0
+        self.rewind = 0.5
+        self._past: dict[int, list[Frames]] = {}  # entity -> its touch bodies' frames of the last ticks, oldest first
+        self._now: dict[int, Frames] = {}  # row -> its touch bodies' frames as this tick has them (read once a run)
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         push = float(properties.get("push", self.push))  # type: ignore[arg-type]  # data_type f64
         reach = float(properties.get("reach", self.reach))  # type: ignore[arg-type]  # data_type f64
-        if not (push >= 0 and reach >= 0):
-            raise ValueError("push and reach must be 0 or more")
-        self.push, self.reach = push, reach
+        rewind = float(properties.get("rewind", self.rewind))  # type: ignore[arg-type]  # data_type f64
+        if not (push >= 0 and reach >= 0 and rewind >= 0):
+            raise ValueError("push, reach and rewind must be 0 or more")
+        self.push, self.reach, self.rewind = push, reach, rewind
         self.properties.update(properties)
 
     def run(self, world: World, ctx: Context) -> None:
@@ -219,7 +289,9 @@ class RayHitSystem(SystemNode):
             before[(row, number)] = float(since[row, k])
         joint[bodies] = -1
         world.col("JointGrabs", "joint")[bodies] = -1
+        self._now.clear()
         viewers = world.view("Viewer")
+        self._keep_past(world, bodies, ids, len(viewers) > 0)
         touch = world.col("Viewer", "touch")[viewers]
         let_go = viewers[(touch != GRAB) & world.has("ViewerHold")[viewers]]
         if len(let_go):
@@ -238,9 +310,11 @@ class RayHitSystem(SystemNode):
             origin = world.col("Viewer", "origin")[v].astype(np.float64)
             direction = world.col("Viewer", "dir")[v].astype(np.float64)
             number = int(world.col("Viewer", "number")[v])
+            lag = float(world.col("Viewer", "lag")[v])
+            when = ctx.now - lag if lag > 0.0 and self.rewind > 0.0 else None  # the world as the viewer sees it
             press = self._press(world, v, row_of)
             if world.col("Viewer", "touch")[v] == GRAB:
-                held = self._held(world, v, bodies, origin, direction, row_of, press)
+                held = self._held(world, v, bodies, origin, direction, row_of, press, when)
                 if world.has("ViewerPress")[v]:
                     world.remove(world.ids(np.array([v])), "ViewerPress")  # a grab is the press's end
                 if held is None or grabs[held[0]] >= MAX_GRABS or filled[held[0]] >= MAX_FORCES:
@@ -252,7 +326,7 @@ class RayHitSystem(SystemNode):
                 world.col("JointGrabs", "point")[row, slot] = in_joint
                 world.col("JointGrabs", "to")[row, slot] = finger
             else:
-                hit = self._nearest(world, bodies, origin, direction)
+                hit = self._nearest(world, bodies, origin, direction, when)
                 if hit is None or filled[hit[0]] >= MAX_FORCES:
                     continue
                 row, j, at, along, _ = hit
@@ -291,91 +365,129 @@ class RayHitSystem(SystemNode):
         world.add(int(world.ids(np.array([v]))[0]), "ViewerPress", **values)
 
     def _held(self, world: World, v: int, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray,
-              row_of: dict[int, int], press: tuple[int, int, np.ndarray, float] | None
+              row_of: dict[int, int], press: tuple[int, int, np.ndarray, float] | None, when: float | None
               ) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None:
         """What grabbing viewer ``v`` holds: the entity's row, the joint, the point (where it is now, the model's
         frame; and in the joint's frame) and the finger (the model's frame); or None (it holds nothing). The hold is
         taken where the grab begins: where the point its press first touched is now (``press``: row, joint, point in the
         joint's frame, since; the press pushed the body, or the body moved, off its line), at that point's distance
-        along the line, else the point its line enters first."""
+        along the line as the viewer sees it (``when``: the world's time it sees, None: the newest), else the point its
+        line enters first there."""
         viewer_id = int(world.ids(np.array([v]))[0])
+        size = max(float(np.linalg.norm(direction)), 1e-9)
         if not world.has("ViewerHold")[v]:
             if press is not None:  # where the point it first pressed is now
                 row, j, in_joint, _ = press
-                a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
-                turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
-                at = a + quat_rotate(turn, in_joint)
-                size = max(float(np.linalg.norm(direction)), 1e-9)
-                distance = max(float((self._to_world(world, row, at) - origin) @ direction) / size, 0.0)
+                seen = self._frames(world, row, when)
+                distance = max(float((seen.to_world(seen.of_joint(j, in_joint)) - origin) @ direction) / size, 0.0)
             else:
-                hit = self._nearest(world, bodies, origin, direction)
+                hit = self._nearest(world, bodies, origin, direction, when)
                 if hit is None:
                     world.add(viewer_id, "ViewerHold")  # began off the bodies: holds nothing till the finger is lifted
                     return None
                 row, j, at, _, distance = hit
-            a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
-            turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
+                in_joint = self._newest(world, row).in_joint(j, at)
             world.add(viewer_id, "ViewerHold", entity=int(world.ids(np.array([row]))[0]), joint=j,
-                      point=quat_rotate(turn * CONJUGATE, at - a), distance=distance)
+                      point=in_joint, distance=distance)
         j = int(world.col("ViewerHold", "joint")[v])
         entity = int(world.col("ViewerHold", "entity")[v])
         row = row_of.get(entity)
         if j < 0 or row is None:
             return None
         held = world.col("ViewerHold", "point")[v].astype(np.float64)
-        size = max(float(np.linalg.norm(direction)), 1e-9)
         finger = origin + direction / size * float(world.col("ViewerHold", "distance")[v])
-        a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
-        turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
-        return row, j, a + quat_rotate(turn, held), held, self._to_model(world, row, finger)
+        now = self._newest(world, row)
+        return row, j, now.of_joint(j, held), held, now.to_model(finger)
+
+    def _newest(self, world: World, row: int) -> Frames:
+        """The frames of the entity of ``row`` as ``JointCapsules`` and ``LocalToWorld`` have them now (read once a
+        run: the same arrays for every line of the tick, and the newest kept)."""
+        frames = self._now.get(row)
+        if frames is None:
+            frames = self._now[row] = self._read(world, row)
+        return frames
 
     @staticmethod
-    def _to_world(world: World, row: int, at: np.ndarray) -> np.ndarray:
-        """``at`` (the frame of the model of ``row``) in the world's frame."""
-        rot = world.col("LocalToWorld", "rot")[row].astype(np.float64)
-        s = float(world.col("LocalToWorld", "scale")[row, 0])
-        return world.col("LocalToWorld", "pos")[row] + quat_rotate(rot, at * s)
+    def _read(world: World, row: int) -> Frames:
+        """The frames of the entity of ``row``, read from its ``JointCapsules`` and ``LocalToWorld``."""
+        n = int(world.col("JointCapsules", "count")[row])
+        return Frames(float(world.col("JointCapsules", "time")[row]),
+                      world.col("JointCapsules", "a")[row, :n].astype(np.float64),
+                      world.col("JointCapsules", "rot")[row, :n].astype(np.float64),
+                      world.col("LocalToWorld", "pos")[row].astype(np.float64),
+                      world.col("LocalToWorld", "rot")[row].astype(np.float64),
+                      float(world.col("LocalToWorld", "scale")[row, 0]))
 
-    @staticmethod
-    def _to_model(world: World, row: int, at: np.ndarray) -> np.ndarray:
-        """``at`` (the world's frame) in the frame of the model of ``row`` (its ``LocalToWorld``, a uniform scale)."""
-        rot = world.col("LocalToWorld", "rot")[row].astype(np.float64)
-        s = max(float(world.col("LocalToWorld", "scale")[row, 0]), 1e-9)
-        return quat_rotate(rot * CONJUGATE, at - world.col("LocalToWorld", "pos")[row]) / s
+    def _keep_past(self, world: World, bodies: np.ndarray, ids: np.ndarray, watched: bool) -> None:
+        """Keep the frames of each entity's touch bodies of the last ``rewind`` seconds, while a viewer is there (a
+        line is tested on the pose its viewer sees), and one before them (the frames between it and the next)."""
+        if not watched or self.rewind <= 0.0:
+            self._past.clear()
+            return
+        for entity, row in zip(ids.tolist(), bodies.tolist(), strict=True):
+            past = self._past.setdefault(entity, [])
+            newest = self._newest(world, row)
+            if past and (newest.time < past[-1].time or newest.a.shape != past[-1].a.shape):
+                past.clear()  # the world ran again from its start, or the entity has another model
+            if past and newest.time == past[-1].time:
+                past[-1] = newest  # no new tick of the body (the model's place may have moved): the newest as it is
+            else:
+                past.append(newest)
+            while len(past) > 2 and past[1].time <= newest.time - self.rewind:
+                past.pop(0)
+        here = set(ids.tolist())
+        for entity in [e for e in self._past if e not in here]:
+            del self._past[entity]
 
-    def _nearest(self, world: World, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray):
+    def _frames(self, world: World, row: int, when: float | None) -> Frames:
+        """The frames of the entity of ``row`` at the world's time ``when`` (None: the newest), between the two kept
+        ticks around it; the oldest kept for a time before them, the newest for one after."""
+        past = self._past.get(int(world.ids(np.array([row]))[0]))
+        if when is None or not past or when >= past[-1].time:
+            return self._newest(world, row)
+        if when <= past[0].time:
+            return past[0]
+        after = next(k for k, f in enumerate(past) if f.time > when)
+        return frames_between(past[after - 1], past[after], when)
+
+    def _nearest(self, world: World, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray,
+                 when: float | None = None):
         """(row, joint, point and direction in the model's frame, metres along the line in the world's frame) of the
-        capsule the line enters first of the joints that may be touched, or None. A joint the model does not let be
-        touched that the line passes through before it stops the line (what is behind a body is not touched through
-        it); one the line is still in where it enters (two bodies that meet at a joint) does not."""
+        capsule the line enters first of the joints that may be touched, or None, on the pose at the world's time
+        ``when`` (None: the newest): what the viewer sees under its finger. The point is given where it is now (the
+        same point of the joint's frame on the newest pose) and the distance where the viewer sees it. A joint the
+        model does not let be touched that the line passes through before it stops the line (what is behind a body is
+        not touched through it); one the line is still in where it enters (two bodies that meet at a joint) does
+        not."""
         size = float(np.linalg.norm(direction))
         if size < 1e-9:
             return None
         best, found, shield = np.inf, None, np.inf  # shield: where the line has left a joint not to be touched
-        pos, rot = world.col("LocalToWorld", "pos"), world.col("LocalToWorld", "rot")
-        scale = world.col("LocalToWorld", "scale")
-        a, turn, tip = world.col("JointCapsules", "a"), world.col("JointCapsules", "rot"), world.col("JointCapsules", "tip")
-        radius, touch = world.col("JointCapsules", "radius"), world.col("JointCapsules", "touch")
-        count = world.col("JointCapsules", "count")
+        tip, radius = world.col("JointCapsules", "tip"), world.col("JointCapsules", "radius")
+        touch, count = world.col("JointCapsules", "touch"), world.col("JointCapsules", "count")
         for row in bodies.tolist():
             n = int(count[row])
             if n == 0:
                 continue
-            inverse = rot[row].astype(np.float64) * CONJUGATE
-            s = max(float(scale[row, 0]), 1e-9)  # a uniform scale
-            o = quat_rotate(inverse, origin - pos[row]) / s
-            d = quat_rotate(inverse, direction / size)
+            seen = self._frames(world, row, when)
+            s = max(seen.scale, 1e-9)
+            o = seen.to_model(origin)
+            d = quat_rotate(seen.turn * CONJUGATE, direction / size)
             touchable = touch[row, :n] > 0
             reach = radius[row, :n] + np.where(touchable, self.reach / s, 0.0)
-            start = a[row, :n].astype(np.float64)
-            end = start + quat_rotate(turn[row, :n].astype(np.float64), tip[row, :n].astype(np.float64))
-            enter, leave = line_capsule_spans(o, d, start, end, reach)
+            end = seen.a + quat_rotate(seen.rot, tip[row, :n].astype(np.float64))
+            enter, leave = line_capsule_spans(o, d, seen.a, end, reach)
             shield = min(shield, float(np.where(touchable, np.inf, leave).min()) * s)
             enter = np.where(touchable, enter, np.inf)
             j = int(np.argmin(enter))
             if enter[j] * s < best:
-                best, found = enter[j] * s, (row, j, o + enter[j] * d, d, enter[j] * s)
-        return found if found is not None and shield > best else None
+                best, found = enter[j] * s, (row, j, seen, o + enter[j] * d)
+        if found is None or shield <= best:
+            return None
+        row, j, seen, at = found
+        now = seen if when is None else self._newest(world, row)
+        return (row, j, now.of_joint(j, seen.in_joint(j, at)), quat_rotate(now.turn * CONJUGATE, direction / size),
+                best)
 
     @staticmethod
     def _push(world: World, entity: int, joint: int, at: np.ndarray, force: np.ndarray) -> None:

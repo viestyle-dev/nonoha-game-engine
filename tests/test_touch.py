@@ -30,19 +30,25 @@ from nonoha_game_engine.snapshot import SCENE_FORM, form_components
 from nonoha_game_engine.step import PHASE_UPDATE, make_step
 from nonoha_game_engine.touch import (
     GRAB,
+    VIEW_TIME_TURN,
     VIEWER_VALUES,
+    Frames,
     RayHitSystem,
     ViewersSystem,
+    frames_between,
     line_capsules,
+    view_lag,
 )
 
 DT = 1.0 / 60.0
 
 
-def viewer_row(number: int, eye, touch: int = 0, origin=(0, 0, 0), direction=(0, 0, -1)) -> np.ndarray:
-    """A row of the input ``viewer``; touch: 0 none, 1 (True) a press, 2 a grab."""
+def viewer_row(number: int, eye, touch: int = 0, origin=(0, 0, 0), direction=(0, 0, -1),
+               view_time: float = 0.0) -> np.ndarray:
+    """A row of the input ``viewer``; touch: 0 none, 1 (True) a press, 2 a grab; view_time: the world's seconds of
+    what the viewer sees (0: not given)."""
     row = np.zeros((1, VIEWER_VALUES), dtype=np.float32)
-    row[0, :11] = [number, *eye, float(touch), *origin, *direction]
+    row[0] = [number, *eye, float(touch), *origin, *direction, view_time % VIEW_TIME_TURN]
     return row
 
 
@@ -478,3 +484,79 @@ def test_a_body_that_may_not_be_touched_hides_what_is_behind_it_but_not_where_bo
     chain.tick(row=viewer_row(1, (0, 1.55, -1), touch=True, origin=(0, 1.55, -1), direction=(0, 0, 1)))
     assert world.col("Contacts", "joint")[behind, 0] == HAIR  # from behind: the hair, though the line is still in
     # the head that it meets when it enters the hair
+
+
+SIDE = np.array([0.5, 0.0, 0.0], dtype=np.float32)  # a move of every joint, in the model's frame
+
+
+def test_the_view_time_is_taken_back_to_the_lag_behind_now_across_the_turn_of_its_remainder():
+    assert view_lag(12.2, 12.3) == pytest.approx(0.1)
+    assert view_lag(999.95, 1000.05) == pytest.approx(0.1)  # the remainder turned between the two
+    assert view_lag(float(np.float32(3456.75 % VIEW_TIME_TURN)), 3456.875) == pytest.approx(0.125, abs=1e-4)
+    assert view_lag(0.0, 12.3) == 0.0  # not given: the newest
+    assert view_lag(12.32, 12.3) == 0.0  # ahead of now (a viewer's clock a little ahead): the newest
+
+
+def test_the_frames_between_two_ticks_go_the_share_of_the_way_the_time_is():
+    half = np.array([[0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4)]])
+    before = Frames(1.0, np.zeros((1, 3)), np.array([[0.0, 0.0, 0.0, 1.0]]), np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]), 1.0)
+    after = Frames(2.0, np.ones((1, 3)), -half, np.array([2.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.0, 1.0]), 1.0)
+    between = frames_between(before, after, 1.25)
+    assert between.a.tolist() == [[0.25, 0.25, 0.25]] and between.pos.tolist() == [0.5, 0.0, 0.0]
+    assert np.linalg.norm(between.rot[0]) == pytest.approx(1.0)
+    turned = 2.0 * math.degrees(math.atan2(between.rot[0, 2], between.rot[0, 3]))
+    assert 0.0 < turned < 45.0  # a quarter of the way along the shorter way (-half is the same turn as half)
+
+
+def test_a_line_is_tested_on_the_pose_its_viewer_sees_and_the_point_is_given_where_it_is_now(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    world = entry.world
+    eye = (0, 1.53, 1)
+    chain.tick(30, row=viewer_row(1, eye))  # a viewer looks on: the touch bodies of its last ticks are kept
+    seen = entry.ctx.now - 0.2
+    chain.tick(row=viewer_row(9, eye, touch=True, origin=eye))  # a press on the head where it stands (to compare)
+    pressing = next(v for v in world.view("Viewer").tolist() if world.col("Viewer", "number")[v] == 9)
+    still = world.col("ViewerPress", "point")[pressing].astype(np.float64)
+    chain.tick(row=viewer_row(9, eye))
+    for _ in range(3):  # the body has moved 0.5 m to the side since (as a fast hand does in a few ticks)
+        world.col("JointCapsules", "a")[row] += SIDE
+        chain.tick(row=viewer_row(1, eye))
+    world.col("JointCapsules", "a")[row] += SIDE
+    chain.tick(row=viewer_row(2, eye, touch=True, origin=eye))  # where it was: on the newest pose, nothing
+    assert world.col("Contacts", "joint")[row].tolist() == [-1, -1, -1, -1]
+    world.col("JointCapsules", "a")[row] += SIDE
+    chain.tick(row=viewer_row(3, eye, touch=True, origin=eye, view_time=seen))  # on the pose its viewer sees: the head
+    viewer = next(v for v in world.view("Viewer").tolist() if world.col("Viewer", "number")[v] == 3)
+    assert world.col("Viewer", "lag")[viewer] == pytest.approx(entry.ctx.now - seen, abs=1e-4)
+    assert world.col("Contacts", "joint")[row].tolist() == [HEAD, -1, -1, -1]
+    assert world.col("ViewerPress", "point")[viewer] == pytest.approx(still, abs=1e-4)  # where the finger was put
+    assert held_at(world, row)[0] == pytest.approx(0.5, abs=0.01)  # the point where the head is now
+    assert world.col("JointForces", "point")[row, 0][0] == pytest.approx(0.5, abs=0.01)  # pushed there
+    chain.tick(row=viewer_row(3, eye))
+    rewinds = RayHitSystem("hits")
+    rewinds.set_properties({"rewind": 0.0})
+    chain.hits = rewinds
+    world.col("JointCapsules", "a")[row] += SIDE
+    chain.tick(row=viewer_row(4, eye, touch=True, origin=eye, view_time=seen))  # rewind 0: the newest pose only
+    assert world.col("Contacts", "joint")[row].tolist() == [-1, -1, -1, -1]
+
+
+def test_a_grab_begun_on_the_pose_its_viewer_sees_holds_that_point_at_the_distance_it_saw(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    world = entry.world
+    eye = (0, 1.53, 1)
+    chain.tick(30, row=viewer_row(1, eye))
+    seen = entry.ctx.now - 0.2
+    world.col("JointCapsules", "a")[row] += SIDE
+    chain.tick(row=viewer_row(6, eye, touch=GRAB, origin=eye, view_time=seen))
+    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]  # not a grab begun off the bodies
+    viewer = next(v for v in world.view("Viewer").tolist() if world.col("Viewer", "number")[v] == 6)
+    distance = float(world.col("ViewerHold", "distance")[viewer])
+    assert 0.8 < distance < 1.0  # the front of the head where the viewer saw it, about 0.9 m from the eye
+    assert world.col("JointGrabs", "to")[row, 0][2] == pytest.approx(1.0 - distance, abs=1e-4)  # the finger on the line
