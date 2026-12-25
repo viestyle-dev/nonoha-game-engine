@@ -357,9 +357,14 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   one, as where two bodies meet, does not). The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
   f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
+  While it presses, the viewer keeps the point its press last touched: `ViewerPress` on the viewer (`entity` u32,
+  `joint` i16, `point` f32[3] in the joint's frame, `since` f32), also after the line has left the body (the push
+  moved it, or a motion carried it on). A press is one touch till the finger is lifted: where its line enters the
+  same entity again, the contact keeps its `since`.
 - A grabbing line (touch 2) holds, where the grab begins, the point the viewer pressed in the tick before (a press
-  that goes on as a grab: the push has moved the body off the line), else the point the line enters first:
-  `ViewerHold` on the viewer
+  that goes on as a grab: the push has moved the body off the line), else the point its press last touched, where
+  that point is now (a long press on a moving hand: the hand has left the line), else the point the line enters
+  first: `ViewerHold` on the viewer
   (`entity` u32, `joint` i16, `point` f32[3] in the joint's frame, `distance` f32: metres along the line). At each
   tick after, the finger is that far along the line, wherever the line has gone (a drag on a screen moves it on a
   sphere about the eye; a phone moved carries it), and `RayHit` writes it to the entity's `JointGrabs` (by the

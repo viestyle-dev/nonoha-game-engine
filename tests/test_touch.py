@@ -320,6 +320,53 @@ def test_a_press_that_goes_on_as_a_grab_is_one_touch(world_of):
     assert world.col("JointGrabs", "to")[row, 0].tolist() == pytest.approx([0.5, 1.53, pressed[2]], abs=0.01)
 
 
+def test_a_press_whose_line_left_the_body_goes_on_as_a_grab_of_the_point_it_last_touched(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    eye = (0, 1.53, 1)
+    off = (0.5, 1.53, 1)
+    chain.tick(6, row=viewer_row(5, eye, touch=True, origin=eye))  # a long press on the head ...
+    began = float(world.col("Contacts", "since")[row, 0])
+    viewer = int(world.view("Viewer")[0])
+    assert world.col("ViewerPress", "joint")[viewer] == HEAD
+    chain.tick(12, row=viewer_row(5, eye, touch=True, origin=off))  # ... whose line the head has left (it moved on)
+    assert world.col("Contacts", "joint")[row, 0] == -1
+    assert world.col("ViewerPress", "joint")[viewer] == HEAD  # the press keeps the point it last touched
+    chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=off))  # and goes on as a grab
+    assert world.col("JointGrabs", "joint")[row].tolist() == [HEAD, -1]  # it holds what it pressed, not nothing
+    assert world.col("Contacts", "since")[row, 0] == pytest.approx(began)  # one touch: the face does not startle
+    assert not world.has("ViewerPress")[viewer]
+    start = held_at(world, row)
+    for _ in range(60):
+        chain.tick(row=viewer_row(5, eye, touch=GRAB, origin=off))
+    assert held_at(world, row)[0] - start[0] > 0.04  # drawn toward the finger
+
+
+def test_a_press_slid_off_and_back_onto_a_body_is_one_touch_and_a_lifted_one_is_forgotten(world_of):
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    eye = (0, 1.53, 1)
+    off = (0.5, 1.53, 1)
+    chain.tick(4, row=viewer_row(3, eye, touch=True, origin=eye))
+    began = float(world.col("Contacts", "since")[row, 0])
+    chain.tick(4, row=viewer_row(3, eye, touch=True, origin=off))
+    chain.tick(2, row=viewer_row(3, eye, touch=True, origin=eye))  # back on the head, still pressed
+    assert world.col("Contacts", "since")[row, 0] == pytest.approx(began)
+    chain.tick(row=viewer_row(3, eye, origin=eye))  # lifted
+    viewer = int(world.view("Viewer")[0])
+    assert not world.has("ViewerPress")[viewer]
+    chain.tick(row=viewer_row(3, eye, touch=GRAB, origin=off))  # a new grab off the bodies
+    assert world.col("JointGrabs", "joint")[row].tolist() == [-1, -1]
+
+
 def test_a_grab_that_begins_off_the_bodies_holds_nothing_till_the_finger_is_lifted(world_of):
     world_id, entry = world_of(touch=["Head"])
     chain = Chain(world_id, entry)

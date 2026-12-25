@@ -15,8 +15,11 @@ the line is the viewer's contact: it is written to the entity's ``Contacts`` and
 newtons along the line, at the point hit (``JointForces`` with ``at``), so ``Articulation`` moves the body and dents
 the surface there in the same solver.
 
-A grabbing viewer (``touch`` 2) holds, where the grab begins, the point it pressed in the tick before (a press that
-goes on as a grab: the press has pushed the body off the line) or else the point its line first enters
+A pressing viewer keeps the point its press last touched (``ViewerPress``, the joint's frame) while it presses, also
+when the line has left the body since (the press pushed it, or it moved on): a press is one touch until the finger is
+lifted, its ``since`` kept where the line enters the same entity again. A grabbing viewer (``touch`` 2) holds, where
+the grab begins, the point its press last touched (a press that goes on as a grab: on a moving hand, the line may have
+left it in the long press) or else the point its line first enters
 (``ViewerHold``: the joint, the point in the joint's frame and how far along the line it was); at each tick after, the finger is that far
 along the line, wherever the line has gone, and ``RayHit`` writes it to the entity's ``JointGrabs`` (``Articulation``
 turns the targets above the joint to bring the point there) and to its ``Contacts`` (the point where it is now), with
@@ -28,6 +31,7 @@ Types:
 | Type | Declared by | Fields |
 | --- | --- | --- |
 | ``Viewer`` | Viewers | ``number`` u16, ``touch`` u8 (0: none, 1: a finger presses, 2: it grabs), ``origin``, ``dir`` f32[3] (the line, world frame), ``seen`` f64 (world seconds) |
+| ``ViewerPress`` | RayHit (on a pressing viewer, from the tick its line first touches a body till it lets go or grabs) | ``entity`` u32 (the entity touched), ``joint`` i16 (-1: none), ``point`` f32[3] (the point the press last touched, metres in the joint's frame), ``since`` f32 (world seconds the press first touched it) |
 | ``ViewerHold`` | RayHit (on a grabbing viewer, from the tick the grab begins) | ``entity`` u32 (the entity held), ``joint`` i16 (-1: the grab began off the bodies), ``point`` f32[3] (the point held, metres in the joint's frame), ``distance`` f32 (metres along the line, world frame) |
 | ``Contacts`` | RayHit (given to every Articulated entity, with ``JointGrabs``) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (model frame), ``viewer`` u16[MAX_FORCES], ``since`` f32[MAX_FORCES] (world seconds the touch began) |
 """
@@ -69,6 +73,8 @@ CONTACTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default
                        "since": {"dtype": "f32", "shape": [MAX_FORCES]}}}
 VIEWER_HOLD = {"fields": {"entity": {"dtype": "u32"}, "joint": {"dtype": "i16", "default": -1},
                           "point": {"dtype": "f32", "shape": [3]}, "distance": {"dtype": "f32"}}}
+VIEWER_PRESS = {"fields": {"entity": {"dtype": "u32"}, "joint": {"dtype": "i16", "default": -1},
+                           "point": {"dtype": "f32", "shape": [3]}, "since": {"dtype": "f32"}}}
 FAR = 100.0  # metres: how far a line reaches
 PRESS, GRAB = 1, 2  # a viewer's touch
 
@@ -173,7 +179,8 @@ class RayHitSystem(SystemNode):
 
     NODE_TYPE = "RayHit"
     PHASES = (PHASE_UPDATE,)
-    COMPONENTS: ClassVar[dict] = {"Viewer": VIEWER_TYPE, "ViewerHold": VIEWER_HOLD, "Articulated": ARTICULATED,
+    COMPONENTS: ClassVar[dict] = {"Viewer": VIEWER_TYPE, "ViewerPress": VIEWER_PRESS, "ViewerHold": VIEWER_HOLD,
+                                  "Articulated": ARTICULATED,
                                   "JointCapsules": JOINT_CAPSULES, "JointForces": JOINT_FORCES, "Dents": DENTS,
                                   "JointGrabs": JOINT_GRABS, "Contacts": CONTACTS, "LocalToWorld": {}}
     PROPERTIES: ClassVar[dict] = {
@@ -218,6 +225,9 @@ class RayHitSystem(SystemNode):
         let_go = viewers[(touch != GRAB) & world.has("ViewerHold")[viewers]]
         if len(let_go):
             world.remove(world.ids(let_go), "ViewerHold")
+        lifted = viewers[(touch == 0) & world.has("ViewerPress")[viewers]]
+        if len(lifted):
+            world.remove(world.ids(lifted), "ViewerPress")
         touching = viewers[touch > 0]
         if not len(touching):
             return
@@ -229,8 +239,11 @@ class RayHitSystem(SystemNode):
             origin = world.col("Viewer", "origin")[v].astype(np.float64)
             direction = world.col("Viewer", "dir")[v].astype(np.float64)
             number = int(world.col("Viewer", "number")[v])
+            press = self._press(world, v, row_of)
             if world.col("Viewer", "touch")[v] == GRAB:
-                held = self._held(world, v, bodies, origin, direction, row_of, touched.get(number))
+                held = self._held(world, v, bodies, origin, direction, row_of, touched.get(number), press)
+                if world.has("ViewerPress")[v]:
+                    world.remove(world.ids(np.array([v])), "ViewerPress")  # a grab is the press's end
                 if held is None or grabs[held[0]] >= MAX_GRABS or filled[held[0]] >= MAX_FORCES:
                     continue
                 row, j, at, in_joint, finger = held
@@ -245,20 +258,61 @@ class RayHitSystem(SystemNode):
                     continue
                 row, j, at, along, _ = hit
                 self._push(world, int(world.ids(np.array([row]))[0]), j, at, along * self.push)
+            began = before.get((row, number))
+            if began is None:  # the line enters the entity: the press's touch goes on if it touched it before
+                began = press[3] if press is not None and press[0] == row else ctx.now
+            if world.col("Viewer", "touch")[v] != GRAB:
+                self._keep_press(world, v, row, j, at, began)
             k = filled[row]
             filled[row] = k + 1
             joint[row, k], point[row, k], viewer[row, k] = j, at, number
-            since[row, k] = before.get((row, number), ctx.now)
+            since[row, k] = began
+
+    @staticmethod
+    def _press(world: World, v: int, row_of: dict[int, int]) -> tuple[int, int, np.ndarray, float] | None:
+        """The point viewer ``v``'s press last touched: the entity's row, the joint, the point in the joint's frame and
+        when the press first touched the entity (world seconds); None if it touched none, or the entity is gone."""
+        if not world.has("ViewerPress")[v]:
+            return None
+        j = int(world.col("ViewerPress", "joint")[v])
+        row = row_of.get(int(world.col("ViewerPress", "entity")[v]))
+        if j < 0 or row is None:
+            return None
+        return (row, j, world.col("ViewerPress", "point")[v].astype(np.float64),
+                float(world.col("ViewerPress", "since")[v]))
+
+    @staticmethod
+    def _keep_press(world: World, v: int, row: int, j: int, at: np.ndarray, began: float) -> None:
+        """Keep on pressing viewer ``v`` the point it touches now: ``at`` (the model's frame) of joint ``j`` of the
+        entity of ``row``, in the joint's frame."""
+        a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
+        turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
+        values = {"entity": int(world.ids(np.array([row]))[0]), "joint": j,
+                  "point": quat_rotate(turn * CONJUGATE, at - a), "since": began}
+        viewer_id = int(world.ids(np.array([v]))[0])
+        if world.has("ViewerPress")[v]:
+            for name, value in values.items():
+                world.col("ViewerPress", name)[v] = value
+        else:
+            world.add(viewer_id, "ViewerPress", **values)
 
     def _held(self, world: World, v: int, bodies: np.ndarray, origin: np.ndarray, direction: np.ndarray,
-              row_of: dict[int, int], pressed: tuple[int, int, np.ndarray] | None
+              row_of: dict[int, int], pressed: tuple[int, int, np.ndarray] | None,
+              press: tuple[int, int, np.ndarray, float] | None
               ) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None:
         """What grabbing viewer ``v`` holds: the entity's row, the joint, the point (where it is now, the model's
         frame; and in the joint's frame) and the finger (the model's frame); or None (it holds nothing). The hold is
         taken where the grab begins: the point the viewer pressed in the tick before (``pressed``: row, joint, point in
-        the model's frame; a press pushes the body off its line), else the point its line enters first."""
+        the model's frame; a press pushes the body off its line), else the point its press last touched (``press``:
+        row, joint, point in the joint's frame, since; the line left the body while it pressed), else the point its
+        line enters first."""
         viewer_id = int(world.ids(np.array([v]))[0])
         if not world.has("ViewerHold")[v]:
+            if pressed is None and press is not None:  # where the point it last pressed is now
+                row, j, in_joint, _ = press
+                a = world.col("JointCapsules", "a")[row, j].astype(np.float64)
+                turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
+                pressed = row, j, a + quat_rotate(turn, in_joint)
             if pressed is not None:
                 row, j, at = pressed
                 size = max(float(np.linalg.norm(direction)), 1e-9)
