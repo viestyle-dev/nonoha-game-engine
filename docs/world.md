@@ -316,15 +316,19 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 - Clearance: with `contacts`, the targets are held out of the trunk before the joints are driven toward them, so an
   arm is not driven into the body and stopped there (each stop jerked the arm and flung the fingers: with contacts
   alone the arms' angular acceleration rose by half and the fingers' nearly tripled). The lower arms and hands are
-  held, each by turning its hand, lower and upper arm: each tick, points along the body's line in the target pose
+  held, each by turning its hand, lower and upper arm: each step, points along the body's line in the target pose
   (MuJoCo's kinematics, not stepped) closer than `clearance` + 1 cm to touching are pushed out by weighted damped
   least squares, from 0 at the edge of that band smoothly to the whole way to `clearance` off. The turns are carried
-  from tick to tick (at most 3 rad/s, back to 0 in 0.5 s when not needed), so a target found deep in the trunk is
-  not solved at once in a direction that flips from tick to tick. Going back alone, a turn takes its point the way
+  from step to step (at most 3 rad/s, back to 0 in 0.5 s when not needed), so a target found deep in the trunk is
+  not solved at once in a direction that flips from tick to tick. A step is taken at each 1 / `hz` of the world's
+  time, however its ticks cut it (at most `max_steps` in a tick), toward the targets blended from the tick before's
+  to the tick's at that time: stepped at each tick by its time, a hand passing the hips into a motion behind the
+  back went round them in one run and stayed on their side in another, at ticks of about 1/43 s. At a world of
+  `hz` ticks a second, a step is a tick, as before. Going back alone, a turn takes its point the way
   the target came, through the body, where the push holds it: a hand whose target swung from before the hips to
   behind them (a motion changing from hands at the sides to hands behind the back) stayed 10 cm before them. So a
   held point whose own target (the pose without the turns) lies clear of the body more than 60° round it (wholly from
-  90°) is also moved round the body toward that side, a share of the arc a tick (the arc in 0.5 s), and its chain's
+  90°) is also moved round the body toward that side, a share of the arc a step (the arc in 0.5 s), and its chain's
   turns do not go back meanwhile, for 2 s at most; the way round is the one that does not pass the body's side away
   from the top of its chain (the arm's shoulder: the arm would wrap round the body). Which points go round is found
   where the carried turns hold them, before any turn goes back, and the pushes where the turns have gone back. The

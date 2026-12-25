@@ -1063,6 +1063,45 @@ def test_a_hand_whose_target_swings_behind_the_trunk_goes_round_its_shoulders_si
     assert deepest < CLEARANCE_BAND
 
 
+def held_hand_behind_trunk(ticks: np.ndarray) -> np.ndarray:
+    """The left hand's held target (the targets of ``swing_hand_behind_trunk`` through ``Clearance``) at each 0.05 s of
+    the first 3 s, the world's time cut into ticks ending at ``ticks`` (seconds)."""
+    table = joint_table(arm_doc())
+    joint = table.humanoid
+    solver = Solver(Body(table, BodyValues.read({"contacts": True})), HZ)
+    clear = solver.clear
+    assert clear is not None
+    held, last = [], 0.0
+    for now in ticks:
+        share = min(max((now - 1.0) / 0.8, 0.0), 1.0)
+        twist = -60.0 - 90.0 * share * share * (3.0 - 2.0 * share)
+        targets = np.zeros((solver.body.size, 4))
+        targets[:, 3] = 1.0
+        targets[joint["leftUpperArm"]] = quat_mul(np.array([about_y(twist)]), np.array([about_z(-90.0)]))[0]
+        targets[joint["leftLowerArm"]] = about_y(-90.0)
+        out = clear.hold(targets, targets, float(now - last), 4)
+        last = float(now)
+        held.append(solver.body.frames(out)[0][joint["leftHand"]])
+    places = np.array(held)
+    times = np.arange(0.05, 3.0, 0.05)
+    return np.stack([np.interp(times, ticks, places[:, j]) for j in range(3)], axis=1)
+
+
+def test_held_targets_go_the_same_way_however_the_world_cuts_its_time_into_ticks():
+    # stepped at each tick by its time, a hand passing the hips into a motion behind the back went round them in one
+    # run of the bundled model's world and stayed on their side in another (ticks of a real-time clock, about 1/43 s)
+    # (here, stepped at each tick: 1.8 to 12.5 cm off the hand of ticks of 1/60 s while it swings, one 5.2 cm at the end)
+    fixed = held_hand_behind_trunk(np.arange(1, round(3.2 * HZ)) / HZ)
+    for seed in (1, 2, 3, 4):
+        rng = np.random.default_rng(seed)
+        lengths = np.clip(rng.normal(1.0 / 43.0, 0.003, 200), 0.01, 0.035)
+        lengths[rng.random(200) < 0.05] *= 2.0  # some ticks twice as long
+        ticks = np.cumsum(lengths)
+        apart = np.linalg.norm(held_hand_behind_trunk(ticks[ticks < 3.2]) - fixed, axis=1)
+        assert apart.max() < 0.015  # 0.8 to 1.2 cm: the targets blended between ticks, read between ticks
+        assert apart[-1] < 0.005
+
+
 def test_a_turn_is_kept_while_its_point_goes_round_for_a_while_and_then_goes_back():
     # a hand caught at the waist's side (the hips below it, the spine and chest beside it, its target behind the hips)
     # went round every tick of a 6 s motion: its kept turns held it there, 1.2 rad, the whole motion

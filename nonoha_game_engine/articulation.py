@@ -74,7 +74,8 @@ tick the target pose's frames are found in a copy of the model (MuJoCo's kinemat
 ``CLEARANCE_POINTS`` points along each held body's line from the line of each body it is paired with; a point less than
 ``clearance`` + ``CLEARANCE_BAND`` from touching is pushed out (``clearance_push``: from 0 at the edge of the band,
 smoothly, to the whole way to ``clearance`` off), by turning its chain by weighted damped least squares (a point's weight
-grows from 0 with its push, ``CLEARANCE_WEIGHT``; ``CLEARANCE_DAMPING``). The turns are carried from tick to tick, change
+grows from 0 with its push, ``CLEARANCE_WEIGHT``; ``CLEARANCE_DAMPING``). The turns are carried from step to step (each ``1 / hz`` of the world's time, toward the
+targets blended to it, however the world's ticks cut its time: so the same motion holds its limbs the same way), change
 at most ``CLEARANCE_SPEED`` radians per second and go back to 0 in ``CLEARANCE_RELAX`` seconds when no longer needed, so
 the held targets have no jump: a target found deep in the trunk, where the way out is not clear, is never solved at
 once. Going back alone, a turn takes its point the way its target came, through the body, where the push holds it: a
@@ -895,17 +896,47 @@ class Clearance:
         self._damping = CLEARANCE_DAMPING**2 * np.eye(3 * len(self.turned))
         self.offset = np.zeros((len(self.turned), 3))  # each turned joint's turn on top of its target (rotation vector)
         self.kept_for = np.zeros((len(self.turned), 1))  # seconds each turn has been kept (less the seconds since)
-        self.rounds = 0  # the ticks that found a point within the band (since made)
+        self.rounds = 0  # the steps that found a point within the band (since made)
+        self.h = 1.0 / hz  # the turns are stepped every h seconds of the world's time, however its ticks cut it
+        self._since = 0.0  # seconds of the world's time since the last step
+        self._last: np.ndarray | None = None  # the targets of the tick before
 
     def take(self, other: Clearance) -> None:
         """Go on from ``other``'s turns (a clearance of the same body): those it holds and the seconds each is kept."""
         self.offset[:] = other.offset
         self.kept_for[:] = other.kept_for
+        self._since = other._since
 
-    def hold(self, targets: np.ndarray, pose: np.ndarray, dt: float) -> np.ndarray:
+    def hold(self, targets: np.ndarray, pose: np.ndarray, dt: float, max_steps: int) -> np.ndarray:
         """``targets`` (size × 4, unit) with the joints of the chains turned so their bodies are held out (a constrained
-        joint is put where ``pose`` has it), the turns carried from the tick before over ``dt`` seconds."""
+        joint is put where ``pose`` has it), the turns carried from the tick before over ``dt`` seconds: stepped at each
+        ``h`` of the world's time the tick passes (at most ``max_steps``; the time before is dropped), toward the
+        targets blended from the tick before's to these at that time. Stepped at each tick, by its time, the turns came
+        out otherwise as a world's ticks were longer or shorter: a hand passing the hips into a motion behind the back
+        went round them in one run and stayed on their side in another, at the same motion's time."""
         dt = max(float(dt), 0.0)
+        last = targets if self._last is None else self._last
+        self._last = targets.copy()
+        begin = self._since
+        self._since += dt
+        steps = int(self._since / self.h + 1e-6)
+        if not steps:
+            out = targets.copy()
+            out[self.turned] = turned_by(targets[self.turned], self.offset)
+            return out
+        self._since = max(self._since - steps * self.h, 0.0)
+        out = targets
+        for k in range(max(steps - max_steps, 0) + 1, steps + 1):
+            share = (k * self.h - begin) / dt
+            out = self._step(targets if share >= 1.0 - 1e-6 else blend_rotations(last, targets, share), pose)
+        if self._since > 1e-6 * self.h:  # the tick ends after its last step: these targets, turned as the step left them
+            out = targets.copy()
+            out[self.turned] = turned_by(targets[self.turned], self.offset)
+        return out
+
+    def _step(self, targets: np.ndarray, pose: np.ndarray) -> np.ndarray:
+        """``targets`` held out as ``hold`` has it, the turns stepped by ``h``."""
+        dt = self.h
         back = min(dt / CLEARANCE_RELAX, 1.0)  # the share of a turn going back to 0
         arcs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         rounding = np.zeros_like(self.kept_for)
@@ -1698,12 +1729,12 @@ class Solver:
             elif not held and self._grabbing:
                 self.clear.take(self._clear_written)
             if held:
-                self._clear_written.hold(targets, self._pose, dt)
+                self._clear_written.hold(targets, self._pose, dt, max_steps)
             self._grabbing = bool(held)
         if held or self.reach.turning:
             targets = self.reach.aim(targets, self._pose, self.root(), held)
         if self.clear is not None:
-            targets = self.clear.hold(targets, self._pose, dt)
+            targets = self.clear.hold(targets, self._pose, dt, max_steps)
         if max_turn > 0.0:
             targets = turn_toward(self.driven, targets, max_turn * max(float(dt), 0.0))
         if self.limits is not None:
