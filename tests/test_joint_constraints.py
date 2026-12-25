@@ -18,7 +18,6 @@ from nonoha_game_engine.articulation import (
     Solver,
     quat_mul,
     quat_rotate,
-    swung_by,
     unit_rotations,
 )
 from nonoha_game_engine.joint_constraints import (
@@ -239,13 +238,17 @@ def test_the_solver_writes_the_constraints_from_the_solved_pose_and_drives_their
 def test_a_joint_a_constraint_swings_follows_the_joint_that_swings_it():
     # Aim points at the lower arm: it swings with the upper arm; Sleeve hangs on Aim and only rolls; Twist rolls with
     # the upper arm it hangs on (the joints above it swing it); Copy takes the upper arm's turn
-    table = joint_table(arm_doc({4: {"aim": {"source": 3, "aimAxis": "PositiveX"}},
-                                 5: {"rotation": {"source": 2, "weight": 0.5}},
-                                 6: {"roll": {"source": 2, "rollAxis": "X", "weight": 0.5}},
-                                 7: {"roll": {"source": 2, "rollAxis": "X", "weight": 0.5}}}))
-    follows = Body(table, BodyValues.read({})).follows
-    assert follows.tolist() == [ROOT, SHOULDER, UPPER, UPPER, UPPER, LOWER, TWIST, UPPER]
-    assert swung_by([], table.parents).tolist() == list(range(len(table)))
+    constraints = {4: {"aim": {"source": 3, "aimAxis": "PositiveX"}},
+                   5: {"rotation": {"source": 2, "weight": 0.5}},
+                   6: {"roll": {"source": 2, "rollAxis": "X", "weight": 0.5}},
+                   7: {"roll": {"source": 2, "rollAxis": "X", "weight": 0.5}}}
+    doc = arm_doc(constraints)
+    doc["nodes"][4]["translation"] = doc["nodes"][5]["translation"] = [0.1, 0.0, 0.0]  # Aim and Copy on the upper arm
+    assert Body(joint_table(doc), BodyValues.read({})).follows.tolist() == \
+        [ROOT, SHOULDER, UPPER, UPPER, UPPER, LOWER, TWIST, UPPER]
+    # an aim and a rotation away from the joint they follow (5 and 14 cm) swing about their own place: their own, and
+    # so the sleeve under the aim
+    assert Body(joint_table(arm_doc(constraints)), BodyValues.read({})).follows.tolist() == list(range(8))
 
 
 def held_at(solver: Solver, joint: int, point: np.ndarray) -> np.ndarray:

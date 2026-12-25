@@ -200,6 +200,7 @@ MAX_JOINTS = 256
 MAX_FORCES = 4
 MAX_GRABS = 2
 GRAB_REACH = 0.3  # metres a grab's point is drawn toward at most: a finger farther off draws it as from this far
+FOLLOW_NEAR = 0.01  # a constrained joint within this part of the model's size of the joint it follows is held on it
 GRAB_TURNERS = 5  # joints at most a grab turns toward its finger: the grabbed one and those above it, not a root
 GRAB_PASSES = 1  # passes of those turns in a tick: each tick goes on from the turns of the tick before
 GRAB_GIVE = 0.6  # the part of the way to the finger a pass goes: the ticks' passes reach it
@@ -563,25 +564,32 @@ class BodyValues:
                    _clearance(entry), tuple(ground), balance)
 
 
-def swung_by(constraints: Sequence[JointConstraint], parents: Sequence[int]) -> np.ndarray:
+def swung_by(constraints: Sequence[JointConstraint], parents: Sequence[int], places: np.ndarray,
+             near: float) -> np.ndarray:
     """The joint whose turn swings each joint (n): the joint itself, or, for one a node constraint swings, the joint it
     follows. An aim points its joint at its source, so the joint swings with the source's parent (a sleeve aimed at
     the elbow swings with the upper arm); a rotation takes its source's turn; a roll only twists its joint about its
     axis, so a joint under a roll is swung by what swings the roll's parent (a twist bone hung on a shoulder's aim
     swings with the upper arm). A joint whose rolls lead to a joint the constraints do not turn is its own: the joints
-    above it swing it. A source a constraint turns is followed to the joint that turns it."""
+    above it swing it. A source a constraint turns is followed to the joint that turns it. The aim or the rotation must
+    be within ``near`` of the joint it follows (``places``: the joints' rest places, n × 3): a point held fixed in
+    that joint's frame then moves as the constrained joint moves it (a VRM's sleeve and shoulder aims sit on the upper
+    arm); about another place, the constrained joint swings about its own and the point held so does not (on a test
+    arm whose aim sat 5 cm before the upper arm, a point near the aim drew the upper arm 150° round): it is its own."""
     by_joint = {c.joint: c for c in constraints}
     out = np.arange(len(parents), dtype=np.int64)
     for joint in by_joint:
-        at, seen, swung = joint, set[int](), joint
+        at, seen, swung, apart = joint, set[int](), joint, 0.0
         while at in by_joint and at not in seen:
             seen.add(at)
             c = by_joint[at]
             if c.kind == "roll":
                 at = parents[at]
             else:
-                swung = at = parents[c.source] if c.kind == "aim" else c.source
-        if at not in seen and at >= 0:  # not a loop of constraints, nor an aim at a root
+                follows = parents[c.source] if c.kind == "aim" else c.source
+                apart = max(apart, float(np.linalg.norm(places[at] - places[follows]))) if follows >= 0 else np.inf
+                swung = at = follows
+        if at not in seen and at >= 0 and apart <= near:  # not a loop of constraints, nor an aim at a root
             out[joint] = swung
     return out
 
@@ -622,7 +630,9 @@ class Body:
         self.moving = np.flatnonzero(self.jointed)
         self.constraints = JointConstraints(table.constraints, table.parents, table.offsets, table.rotations)
         self.constrained = np.array(self.constraints.joints, dtype=np.int64)
-        self.follows = swung_by(self.constraints.constraints, table.parents)
+        rest_places = self.frames()[0]
+        size = float(np.linalg.norm(rest_places.max(axis=0) - rest_places.min(axis=0))) if n else 0.0
+        self.follows = swung_by(self.constraints.constraints, table.parents, rest_places, FOLLOW_NEAR * size)
 
         # a joint's body runs from the joint to the mean of its children (a tip: on along its own offset, half as long)
         tip = np.zeros((n, 3))
