@@ -246,7 +246,11 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   read ([`joint_constraints.py`](../nonoha_game_engine/joint_constraints.py)).
 - Grabs: a finger holds a point of a joint's body (`JointGrabs`, written at every tick it holds; taken off, it lets go).
   The targets of the grabbed joint and of up to 4 joints above it (not a root nor a constrained joint) are turned to
-  bring the point toward the finger: a pass a tick, a damped least squares step 0.6 of the way weighted by the
+  bring the point toward the finger. A point of a joint a node constraint swings is held on the joint it follows
+  (`Body.follows`: an aim's source's parent, a rotation's source; through the rolls above it), fixed in that joint's
+  frame where it was when the grab took it: a twist bone or a sleeve hung under the shoulder and swung by the upper arm
+  turns the upper arm (exact where the aim sits at the place of the joint it follows, as a VRM's sleeve and shoulder
+  aims sit on the upper arm). The turns are made a pass a tick, a damped least squares step 0.6 of the way weighted by the
   inertia each joint carries (a hand turns before the chest), the limited joints put into their boxes after the pass;
   the turns are kept on the written targets from tick to tick, so a motion plays on under the grab and the passes of
   the ticks reach the finger. A humanoid limb hung off the grab's way on a joint it turns above the grabbed one (the

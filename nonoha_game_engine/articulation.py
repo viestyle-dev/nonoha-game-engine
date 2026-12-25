@@ -190,7 +190,7 @@ from nonoha_core.data_type import PropertyDataType
 
 from . import datafiles
 from .anim import Clip, Track, TrackStack, clip_times
-from .joint_constraints import JointConstraints
+from .joint_constraints import JointConstraint, JointConstraints
 from .joint_limits import Box, JointLimits, read_limits
 from .skeleton import MODEL_SUFFIXES, JointTable, read_joint_table
 from .step import PHASE_UPDATE
@@ -563,6 +563,29 @@ class BodyValues:
                    _clearance(entry), tuple(ground), balance)
 
 
+def swung_by(constraints: Sequence[JointConstraint], parents: Sequence[int]) -> np.ndarray:
+    """The joint whose turn swings each joint (n): the joint itself, or, for one a node constraint swings, the joint it
+    follows. An aim points its joint at its source, so the joint swings with the source's parent (a sleeve aimed at
+    the elbow swings with the upper arm); a rotation takes its source's turn; a roll only twists its joint about its
+    axis, so a joint under a roll is swung by what swings the roll's parent (a twist bone hung on a shoulder's aim
+    swings with the upper arm). A joint whose rolls lead to a joint the constraints do not turn is its own: the joints
+    above it swing it. A source a constraint turns is followed to the joint that turns it."""
+    by_joint = {c.joint: c for c in constraints}
+    out = np.arange(len(parents), dtype=np.int64)
+    for joint in by_joint:
+        at, seen, swung = joint, set[int](), joint
+        while at in by_joint and at not in seen:
+            seen.add(at)
+            c = by_joint[at]
+            if c.kind == "roll":
+                at = parents[at]
+            else:
+                swung = at = parents[c.source] if c.kind == "aim" else c.source
+        if at not in seen and at >= 0:  # not a loop of constraints, nor an aim at a root
+            out[joint] = swung
+    return out
+
+
 class Body:
     """The arrays of a joint table and the bodies, masses and spring gains built from it."""
 
@@ -599,6 +622,7 @@ class Body:
         self.moving = np.flatnonzero(self.jointed)
         self.constraints = JointConstraints(table.constraints, table.parents, table.offsets, table.rotations)
         self.constrained = np.array(self.constraints.joints, dtype=np.int64)
+        self.follows = swung_by(self.constraints.constraints, table.parents)
 
         # a joint's body runs from the joint to the mean of its children (a tip: on along its own offset, half as long)
         tip = np.zeros((n, 3))
@@ -1617,6 +1641,8 @@ class Solver:
             [mj_name2id(self.model, mjtObj.mjOBJ_EQUALITY, f"plant{leg[0]}") for leg in self.ground.legs]
         self._legs = [] if self.ground is None else [self._leg(leg, joints) for leg in self.ground.legs]
         self.reach = GrabReach(body, self.limits)
+        # slot -> (the joint grabbed, its point's bytes, the joint it is held on, the point in that joint's frame)
+        self._held_on: dict[int, tuple[int, bytes, int, np.ndarray]] = {}
         self._root_places = body.offsets[body.roots]  # the roots' rest places (the mocap bodies' with no offset)
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
@@ -1698,23 +1724,41 @@ class Solver:
         return steps
 
     def _held(self, grabs: Grabs | None) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
-        """The grabs of joints of the body: (slot, joint, point in its frame, finger within reach)."""
+        """The grabs of joints of the body: (slot, joint, point in its frame, finger within reach). A point of a joint
+        a node constraint swings is held on the joint it follows (``Body.follows``), fixed in that joint's frame where
+        it was when the grab took it: the grab turns the joints above the one that swings it (a twist bone or a sleeve
+        under the shoulder, swung by the upper arm, swings the arm), not only those above the constrained joint in the
+        joints' tree. Taken again at each tick from where the constrained joint is, the point drifted in the frame it is
+        held on as the constraint turned the joint otherwise than that frame, and the turns the grab keeps ran on
+        (the arm turned 150° for a finger 9 cm off)."""
         held: list[tuple[int, int, np.ndarray, np.ndarray]] = []
         if grabs is None:
+            self._held_on.clear()
             return held
+        follows = self.body.follows
+        taken: dict[int, tuple[int, bytes, int, np.ndarray]] = {}
         for slot, joint in enumerate(grabs.joints[:MAX_GRABS].tolist()):
             if 0 <= joint < self.body.size:
                 point = grabs.points[slot]
-                held.append((slot, joint, point, self._finger(int(self.bodies[joint]), point, grabs.to[slot])))
+                on = int(follows[joint])
+                if on != joint:
+                    key = point.tobytes()
+                    was = self._held_on.get(slot)
+                    if was is None or was[0] != joint or was[1] != key:  # a new grab: where its point is now
+                        body, at = int(self.bodies[on]), self._point(int(self.bodies[joint]), point)
+                        was = (joint, key, on, self.data.xmat[body].reshape(3, 3).T @ (at - self.data.xpos[body]))
+                    taken[slot] = was
+                    point = was[3]
+                held.append((slot, on, point, self._finger(self._point(int(self.bodies[on]), point), grabs.to[slot])))
+        self._held_on = taken
         return held
 
     def _point(self, body: int, point: np.ndarray) -> np.ndarray:
         """Where ``point`` (in MuJoCo's ``body``'s frame) is in the model's frame."""
         return self.data.xpos[body] + self.data.xmat[body].reshape(3, 3) @ point
 
-    def _finger(self, body: int, point: np.ndarray, to: np.ndarray) -> np.ndarray:
-        """``to``, or the point on the way to it ``GRAB_REACH`` from where ``point`` of ``body`` is."""
-        at = self._point(body, point)
+    def _finger(self, at: np.ndarray, to: np.ndarray) -> np.ndarray:
+        """``to``, or the point on the way to it ``GRAB_REACH`` from ``at`` (the point held, the model's frame)."""
         way = to - at
         far = float(np.linalg.norm(way))
         return to if far <= GRAB_REACH else at + way * (GRAB_REACH / far)

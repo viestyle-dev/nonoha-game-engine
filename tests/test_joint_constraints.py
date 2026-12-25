@@ -14,9 +14,11 @@ from nonoha_game_engine.articulation import (
     WXYZ_TO_XYZW,
     Body,
     BodyValues,
+    Grabs,
     Solver,
     quat_mul,
     quat_rotate,
+    swung_by,
     unit_rotations,
 )
 from nonoha_game_engine.joint_constraints import (
@@ -230,3 +232,70 @@ def test_the_solver_writes_the_constraints_from_the_solved_pose_and_drives_their
     for joint in (AIM, COPY):
         address = solver.qpos[int(np.flatnonzero(solver.body.moving == joint)[0])]
         assert degrees_between(solver.data.qpos[address][WXYZ_TO_XYZW], pose[joint]) < 2.0
+
+
+# -- grabs of constrained joints --
+
+def test_a_joint_a_constraint_swings_follows_the_joint_that_swings_it():
+    # Aim points at the lower arm: it swings with the upper arm; Sleeve hangs on Aim and only rolls; Twist rolls with
+    # the upper arm it hangs on (the joints above it swing it); Copy takes the upper arm's turn
+    table = joint_table(arm_doc({4: {"aim": {"source": 3, "aimAxis": "PositiveX"}},
+                                 5: {"rotation": {"source": 2, "weight": 0.5}},
+                                 6: {"roll": {"source": 2, "rollAxis": "X", "weight": 0.5}},
+                                 7: {"roll": {"source": 2, "rollAxis": "X", "weight": 0.5}}}))
+    follows = Body(table, BodyValues.read({})).follows
+    assert follows.tolist() == [ROOT, SHOULDER, UPPER, UPPER, UPPER, LOWER, TWIST, UPPER]
+    assert swung_by([], table.parents).tolist() == list(range(len(table)))
+
+
+def held_at(solver: Solver, joint: int, point: np.ndarray) -> np.ndarray:
+    positions, rotations = solver.frames()
+    return positions[joint] + quat_rotate(rotations[joint], point)
+
+
+def sleeve_doc() -> dict:
+    """The arm with its aim at the upper arm's place (as a VRM's sleeve and shoulder aims are): Aim, under the
+    shoulder, points at the lower arm; Sleeve hangs on Aim and rolls with the upper arm."""
+    doc = arm_doc({4: {"aim": {"source": 3, "aimAxis": "PositiveX"}},
+                   7: {"roll": {"source": 2, "rollAxis": "X", "weight": 0.5}}})
+    doc["nodes"][4]["translation"] = [0.1, 0.0, 0.0]
+    return doc
+
+
+def grab_of(joint: int, point: np.ndarray, way: np.ndarray, on: int | None = None) -> tuple[float, float, float, int]:
+    """A grab of ``point`` of ``joint`` (its frame) by a finger ``way`` off where it rests, 1.5 s, then 3 s let go
+    (``on``: the same point held on that joint instead, taken where it rests): how far the point is from the finger,
+    the upper arm's turn (degrees) at the grab's end, how far the point is from its rest 3 s after, and the solver's
+    resets."""
+    solver = Solver(Body(joint_table(sleeve_doc()), BodyValues.read({})), HZ)
+    n = solver.body.size
+    targets = np.zeros((n, 4))
+    targets[:, 3] = 1.0
+    for _ in range(round(0.5 * HZ)):
+        solver.advance(1.0 / HZ, targets, np.zeros((n, 3)), 4)
+    rest = held_at(solver, joint, point)
+    if on is not None:
+        positions, rotations = solver.frames()
+        joint, point = on, quat_rotate(rotations[on] * np.array([-1.0, -1.0, -1.0, 1.0]), rest - positions[on])
+    finger = rest + way
+    grabs = Grabs(np.array([joint, -1]), np.array([point, point]), np.array([finger, finger]))
+    for _ in range(round(1.5 * HZ)):
+        solver.advance(1.0 / HZ, targets, np.zeros((n, 3)), 4, grabs=grabs)
+    off = float(np.linalg.norm(held_at(solver, joint, point) - finger))
+    turn = degrees_between(solver.pose()[UPPER], (0.0, 0.0, 0.0, 1.0))
+    for _ in range(round(3.0 * HZ)):
+        solver.advance(1.0 / HZ, targets, np.zeros((n, 3)), 4)
+    return off, turn, float(np.linalg.norm(held_at(solver, joint, point) - rest)), solver.resets
+
+
+@pytest.mark.parametrize(("joint", "point"), [(AIM, (0.15, 0.0, 0.0)), (SLEEVE, (0.04, 0.0, 0.0))])
+def test_a_grab_of_a_joint_a_constraint_swings_turns_the_arm_it_follows(joint, point):
+    # a point of the aim or of the sleeve hung on it (under the shoulder in the joints' tree, swung by the upper arm)
+    # drawn down and forward: the upper arm turns as when the upper arm is grabbed at the same place, not only the
+    # shoulder above the aim (before: the upper arm 0°, the shoulder alone 20°)
+    way = np.array([0.0, -0.08, 0.04])
+    off, turn, back, resets = grab_of(joint, np.array(point), way)
+    arm_off, arm_turn, _, _ = grab_of(joint, np.array(point), way, on=UPPER)
+    assert turn > 5.0 and abs(turn - arm_turn) < 0.5
+    assert off < 0.03 and abs(off - arm_off) < 0.01
+    assert back < 0.005 and resets == 0
