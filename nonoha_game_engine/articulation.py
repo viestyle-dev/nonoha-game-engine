@@ -31,7 +31,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
 | ``JointGrabs`` | (none: written at every tick; ``touch.RayHitSystem`` gives it to every Articulated entity and writes the viewers' grabs) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
-| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``Body.touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched), ``count`` |
+| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``Body.touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` f32[MAX_JOINTS, 3] (the end of its capsule, in the joint's frame), ``radius`` f32[MAX_JOINTS], ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count`` |
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
@@ -571,11 +571,19 @@ class Body:
             self._pair_contacts(table, values.contacts, values.fit, positions, rotations)
         # each joint's touch body (what ``touch.RayHitSystem`` tests, in ``JointCapsules``): its contact body where
         # that is fitted to the skin (a hand's covers its fingers), else a capsule along its body fitted to the
-        # vertices it follows most, else its body; a touch is then taken on the drawn skin, where a dent shows
+        # vertices it follows most, else its body; a touch is then taken on the drawn skin, where a dent shows. An end
+        # of a chain no vertex follows (``JointTable.undrawn`` with no child: the end bone of hair or cloth, its body
+        # past the drawn tip) draws nothing where its body is: it has no touch body, so a line neither touches it nor
+        # is stopped by it, and what is drawn in front is what is touched (``touch_body``: the joints a line may
+        # touch). An undrawn joint between others keeps its body (the skin of the joints about it is drawn there)
         self.touch_tip, self.touch_radius = self.contact_tip.copy(), self.contact_radius.copy()
         for i in np.flatnonzero(self.touch).tolist():
             if i not in self.contact_fitted and i < len(table.skin) and len(table.skin[i]) >= MIN_SKIN:
                 self.touch_radius[i] = fitted_radius(table.skin[i], self.tip[i], values.fit)
+        bare = undrawn & ~parent_of_some
+        bare[list(self.contact_fitted)] = False  # a contact body fitted to the skin covers the joints below it
+        self.touch_body = self.touch & ~bare
+        self.touch_tip[bare], self.touch_radius[bare] = 0.0, 0.0
 
     def _pair_contacts(self, table: JointTable, contacts, fit: float, positions: np.ndarray,
                        rotations: np.ndarray) -> None:
@@ -1867,7 +1875,7 @@ class ArticulationSystem(SystemNode):
         n = body.size
         world.col("JointCapsules", "tip")[row, :n] = body.touch_tip
         world.col("JointCapsules", "radius")[row, :n] = body.touch_radius
-        world.col("JointCapsules", "touch")[row, :n] = body.touch
+        world.col("JointCapsules", "touch")[row, :n] = body.touch_body
         world.col("JointCapsules", "touch")[row, n:] = 0
         world.col("JointCapsules", "count")[row] = n
 

@@ -181,7 +181,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
 | `JointGrabs` | (none: written at every tick; `RayHit` gives it to every `Articulated` entity and writes the viewers' grabs) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
-| `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` f32[256, 3] (the capsule's end in the joint's frame), `radius` f32[256], `touch` u8[256], `count` |
+| `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame), `tip` f32[256, 3] (the capsule's end in the joint's frame), `radius` f32[256], `touch` u8[256] (1: a line may touch it), `count` |
 | `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
@@ -356,7 +356,9 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   lets be touched. A joint's touch body is its contact body where `contacts` fits that to the skin (a hand's covers its
   fingers), else a capsule along its body whose radius is the `fit` quantile of the distance of the vertices it follows
   most from its line (when at least 12 follow it), else its body (`radii`): a touch is taken on the drawn skin, where
-  the page draws the dent. A joint the model does not let be touched stops a line that passes through it: a press
+  the page draws the dent. An end of a chain no vertex follows (`JointTable.undrawn` with no child: a VRM's end bone
+  of hair or cloth, its body past the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor
+  is stopped by it, so a hand drawn in front of a strand's tip is what a press there touches. A joint the model does not let be touched stops a line that passes through it: a press
   on the chest does not touch the hair hanging behind it (a joint the line is still in where it enters the touched
   one, as where two bodies meet, does not). The capsule the line enters first is the viewer's contact: `Contacts` (`joint` i16[4], `point`
   f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N

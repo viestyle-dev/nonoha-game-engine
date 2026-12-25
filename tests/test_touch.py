@@ -10,7 +10,17 @@ import math
 
 import numpy as np
 import pytest
-from test_articulation import HAIR, HEAD, SPINE, angle, glb, model_doc, with_skin
+from test_articulation import (
+    HAIR,
+    HEAD,
+    SPINE,
+    TIP,
+    angle,
+    glb,
+    model_doc,
+    skinned,
+    with_skin,
+)
 
 from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.articulation import ArticulationSystem
@@ -186,6 +196,30 @@ def test_a_press_is_taken_on_the_skin_of_a_joint_fitted_to_it(world_of, tmp_path
     assert world.col("Contacts", "joint")[row, 0] == HEAD
     point = world.col("Contacts", "point")[row, 0]
     assert point[2] == pytest.approx(0.08, abs=0.012)  # on the skin's front, where the page draws the dent
+
+
+def test_the_end_of_a_chain_no_vertex_follows_is_neither_touched_nor_stops_the_line(world_of, tmp_path):
+    """The hair's tip bone draws nothing (no vertex follows it; its body lies past the drawn hair, as a VRM's end
+    bones): a line through its body alone touches nothing, one through the drawn hair touches the hair, and where the
+    tip is not to be touched, it does not hide what is behind it."""
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(*skinned(model_doc(), [5, 4, 3, 2])))  # not the ribbon, the tip
+    for touch, behind in ((None, -1), (["Spine", "Head"], SPINE)):
+        world_id, entry = world_of(touch=touch)
+        chain = Chain(world_id, entry)
+        chain.tick()
+        _, row = character(entry)
+        chain.tick(2)
+        world = entry.world
+        assert world.col("JointCapsules", "touch")[row, TIP] == 0
+        assert world.col("JointCapsules", "radius")[row, TIP] == 0.0
+        if touch is None:
+            chain.tick(row=viewer_row(1, (1, 1.47, -0.05), touch=True, origin=(1, 1.47, -0.05), direction=(-1, 0, 0)))
+            assert world.col("Contacts", "joint")[row, 0] == behind  # through the tip's body alone: nothing
+            chain.tick(row=viewer_row(1, (1, 1.55, -0.056), touch=True, origin=(1, 1.55, -0.056), direction=(-1, 0, 0)))
+            assert world.col("Contacts", "joint")[row, 0] == HAIR
+        else:  # from behind, through the tip's body and on into the spine's
+            chain.tick(row=viewer_row(1, (0, 1.47, -1), touch=True, origin=(0, 1.47, -1), direction=(0, 0, 1)))
+            assert world.col("Contacts", "joint")[row, 0] == behind
 
 
 def test_only_the_joints_the_model_lets_be_touched_are_hit(world_of):
