@@ -1659,6 +1659,7 @@ class Solver:
         self.h = float(self.model.opt.timestep)  # the step as the model has it (its MJCF writes 9 digits)
         self.data = MjData(self.model)
         mj_forward(self.model, self.data)  # the frames at rest, before the first step (where a force acts)
+        self._posed = MjData(self.model)  # the frames of the pose given (pose_frames), apart from the solved state
         joints = [mj_name2id(self.model, mjtObj.mjOBJ_JOINT, f"j{i}") for i in body.moving]
         self.qpos = np.array([self.model.jnt_qposadr[j] for j in joints], dtype=np.int64).reshape(-1, 1) + np.arange(4)
         self.bodies = np.array([mj_name2id(self.model, mjtObj.mjOBJ_BODY, f"b{i}") for i in range(body.size)],
@@ -1891,6 +1892,21 @@ class Solver:
         return (self.data.xpos.ravel().take(self._xpos_at).reshape(-1, 3),
                 self.data.xquat.ravel().take(self._xquat_at).reshape(-1, 4))
 
+    def pose_frames(self) -> tuple[np.ndarray, np.ndarray]:
+        """Each joint's position (size × 3) and rotation (size × 4, x y z w) in the model's frame in the pose ``pose``
+        and ``root`` give, as a page draws them. Not ``frames``: MuJoCo's frames after a step are those of the state
+        before its last step (a finger in a quick move 1.5 cm and 3° behind at 60 Hz), and a constrained joint's body
+        is only driven toward its constrained rotation (a twist bone 10° off it, a sleeve under it 2 cm). Taken on data
+        of its own, so the solved state (what the next tick starts from) is as it was."""
+        posed = self._posed
+        posed.qpos[:] = self.data.qpos
+        posed.qpos[self.qpos] = self._pose[self.body.moving][:, XYZW_TO_WXYZ]
+        posed.mocap_pos[:] = self.data.mocap_pos
+        posed.mocap_quat[:] = self.data.mocap_quat
+        self._mj_kinematics(self.model, posed)
+        return (posed.xpos.ravel().take(self._xpos_at).reshape(-1, 3),
+                posed.xquat.ravel().take(self._xquat_at).reshape(-1, 4))
+
     def root(self) -> np.ndarray:
         """Metres the root joints stand off their rest places in the model's frame (``Ground``; 0 without it)."""
         return np.zeros(3) if self.ground is None else self.ground.offset.copy()
@@ -2082,7 +2098,7 @@ class ArticulationSystem(SystemNode):
             pose[row, n:] = 0.0
             world.col("JointPose", "root")[row] = solver.root()
             count[row] = n
-            positions, rotations = solver.frames()
+            positions, rotations = solver.pose_frames()  # what the pages draw: a line is tested on it
             self._capsules(world, row, solver.body, positions, rotations, ctx.now)
             self._dents(world, row, solver.body, positions, rotations, presses, steps * solver.h)
             alive.add(key)

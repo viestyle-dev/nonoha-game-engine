@@ -233,6 +233,26 @@ def test_the_solver_writes_the_constraints_from_the_solved_pose_and_drives_their
         assert degrees_between(solver.data.qpos[address][WXYZ_TO_XYZW], pose[joint]) < 2.0
 
 
+def test_the_frames_of_the_pose_are_those_a_page_draws_and_leave_the_solved_state_as_it_was():
+    # the arm swings up while the constrained joints follow it: MuJoCo's frames after a step are a step behind and its
+    # constrained bodies only driven toward their rotations, the pose's frames are those of the pose as it is drawn
+    table = joint_table(arm_doc())
+    solver = Solver(Body(table, BodyValues.read({})), HZ)
+    targets = np.zeros((solver.body.size, 4))
+    behind = 0.0
+    for k in range(round(HZ / 2)):
+        targets[UPPER] = about("z", 160.0 * k / HZ)
+        solver.advance(1.0 / HZ, targets, np.zeros((solver.body.size, 3)), 4)
+        solved = solver.frames()
+        positions, rotations = solver.pose_frames()
+        drawn_at, drawn_turn = frames(table, solver.pose())
+        assert np.abs(positions - drawn_at).max() < 1e-9
+        assert max(degrees_between(a, b) for a, b in zip(rotations, drawn_turn, strict=True)) < 1e-6
+        assert all(np.array_equal(a, b) for a, b in zip(solver.frames(), solved, strict=True))
+        behind = max(behind, float(np.abs(solved[0] - drawn_at).max()))
+    assert behind > 1e-3  # what RayHit tested before: the solved bodies a step behind, the sleeve off its constraint
+
+
 # -- grabs of constrained joints --
 
 def test_a_joint_a_constraint_swings_follows_the_joint_that_swings_it():
