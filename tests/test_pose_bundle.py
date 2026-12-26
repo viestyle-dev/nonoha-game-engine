@@ -185,9 +185,12 @@ def test_node_sends_the_expressions_wetness_and_dents_the_world_has(world_entry,
     world.add(a, "Articulated", model=0)
     world.add(a, "Expressions", weight=[0.0, 1.0] + [0.0] * (MAX_EXPRESSIONS - 2))
     world.add(a, "Wetness", value=0.5)
-    joint, point, radius, depth = [-1] * MAX_DENTS, [[0, 0, 0]] * MAX_DENTS, [0.0] * MAX_DENTS, [0.0] * MAX_DENTS
+    joint: list[int] = [-1] * MAX_DENTS
+    point: list[list[float]] = [[0.0, 0.0, 0.0]] * MAX_DENTS
+    radius: list[float] = [0.0] * MAX_DENTS
+    depth: list[float] = [0.0] * MAX_DENTS
     joint[1], point[1], radius[1], depth[1] = 2, [0.001, 0.002, 0.003], 0.04, 0.005  # a force's
-    joint[MAX_FORCES], point[MAX_FORCES], radius[MAX_FORCES], depth[MAX_FORCES] = 5, [0, 0.01, 0], 0.04, 0.007  # a grab's
+    joint[MAX_FORCES], point[MAX_FORCES], radius[MAX_FORCES], depth[MAX_FORCES] = 5, [0.0, 0.01, 0.0], 0.04, 0.007  # a grab's
     world.add(a, "Dents", joint=joint, point=point, radius=radius, depth=depth)
     bundle = np.asarray(publish(PoseBundleNode("pose"), world_id, entry, 1, 0.0)[0][1][0]).tobytes()
     at = HEAD.size + ROW.size + ROOT.size  # no joints yet
