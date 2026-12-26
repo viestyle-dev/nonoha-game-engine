@@ -51,6 +51,7 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `RayHit` | update | Touches the `Articulated` entities with the pressing viewers' lines ([below](#viewers-and-touches)) |
 | `Gaze` | update | Turns the neck, head and eyes of the `Articulated` entities with `Gaze` toward a viewer ([below](#gaze)) |
 | `Water` | update | Pours water on the `Articulated` entities along lines; it lies on each joint, runs down, drips off, soaks in and dries, and drops slide down the bodies and fall ([below](#water)) |
+| `Blood` | late | Blood under the skin of the `Articulated` entities: pale where a press or a grab holds it, coming back after it is let go, and a flush where the model shows it after moving ([below](#blood)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -185,6 +186,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame, in the pose `JointPose` gives, as the pages draw it: not MuJoCo's bodies, a step behind after a step and only driven toward a constrained joint's rotation), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
 | `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6], `pressed` u8[6] (1: a press or a grab holds it in this tick): slots 0 to 3 are the forces', 4 and 5 the grabs' |
+| `JointBlood` | persist (`Blood` gives it to every `Articulated` entity) | pale spots, slot `k` following dent `k` of `Dents`: `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius` f32[6], `drained` f32[6] (1: the blood is all out; below 0, more than at rest), `owed` f32[6] (blood the skin held so owes); `flush` f32[256] (0..1 for each joint); `effort` f32 (0..1, how warm the body is from moving) |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
   read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
@@ -520,6 +522,27 @@ Water lies on an entity joint by joint, and runs, drips, soaks in and dries ther
   while any joint of the entity is wet, and the drops while there are any ([delivery.md](delivery.md#pose)).
 - A model entry's `water` is `{"soak": [names]}`; another form, or a model whose joints are not read, stays dry (said
   once).
+
+### Blood
+
+The blood under the skin of an entity, which a page shows as the colour and strength of the light scattered under the
+skin, not as paint on the texture ([`blood.py`](../nonoha_game_engine/blood.py)).
+
+- `Blood` (late, after `Articulation`: it reads the `Dents` and `JointPose` of the tick) gives every `Articulated`
+  entity `JointBlood`.
+- Pale spots: while a press or a grab holds dent `k` (`Dents.pressed`), spot `k` is where the dent is and its blood
+  goes out: `drained` goes toward 1, 1/e left in `drain_s` (0.15 s). The skin held so owes blood: `owed` grows by
+  `drained / owe_s` (4 s) a second, up to 1. After the dent is let go the spot stays where it was and `drained` goes
+  toward `-rush × owed` (`rush` 0.4) in `refill_s` (0.7 s) while `owed` fades in `owed_s` (4 s): a short press comes
+  back to its colour, a long one turns redder than at rest for a while first. The spot is let go (joint -1) when
+  `|drained|` and `rush × owed` are both under 0.01. A dent pressed again at another place takes its spot there.
+- Flush: `effort` rises by `power / effort_full / warm_s` a second (`power`: the mean squared angular speed, rad²/s²,
+  of the joints with a VRM humanoid bone name between this tick's pose and the one before; `effort_full` 1, `warm_s`
+  20 s), up to 1, and falls to 1/e in `cool_s` (40 s). Each joint's `flush` is `effort` times the weight its name (or
+  humanoid bone name) has in the model entry's `blood.flush` (`{"flush": {part: 0..1}}`, the first part it holds); 0
+  elsewhere. An entry with no `blood` flushes nowhere; its pale spots still come. Another form is said once.
+- `PoseBundle` sends the spots that hold a joint, and each joint's flush while any joint flushes
+  ([delivery.md](delivery.md#pose)).
 
 ## Files: scenes, prefabs, clips and the resource table
 
