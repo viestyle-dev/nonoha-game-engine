@@ -41,7 +41,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
 {kind: [hz, damping ratio]}, "bone_gains": {part of a VRM humanoid bone name: [hz, damping ratio]}, "radii": {kind:
 metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
-"dent": {"radius", "per_newton", "most", "grip", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
+"dent": {"radius", "per_newton", "most", "grip", "share", "tip", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
 null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1, "clearance": metres or null, "ground": [parts of joint
 names] or null, "balance": a part of a joint name or null}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
 may be touched (a part of the joint's node name or of its VRM humanoid bone name); without it every joint may be.
@@ -100,10 +100,15 @@ arm whose own target is in the chest is held back only by the core.
 
 Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
 ``JointForces`` presses dent ``k``: while the force acts, the dent's depth is driven toward ``|force| × per_newton``
-(at most ``most`` metres), and after it, back to 0, as a spring of ``hz`` and ``damping`` ratio solved in the same steps
+(at most ``most`` metres, and at most ``share`` of the flesh under the point), and after it, back to 0, as a spring of ``hz`` and ``damping`` ratio solved in the same steps
 as the joints, so a dent sinks, comes back and wobbles a little. Slot ``g`` of ``JointGrabs`` presses dent
 ``MAX_FORCES + g`` at the point it holds, toward ``grip`` metres while it holds (fingers that hold skin press into it;
-the grab itself pushes nothing). A dent at rest with nothing pressing it is let go (joint -1).
+the grab itself pushes nothing; at most ``share`` of the flesh too). A dent's radius is ``tip`` (what presses) and
+the depth of the flesh under the point, at most ``radius``: where a bone is near the skin it is small and shallow, where
+the flesh is deep it is wide and deep. The flesh's depth is the model's own (``flesh.flesh_depths``: from its vertices
+and a person's bones by VRM humanoid bone name), taken at the joint's vertex nearest the point (``Body.flesh_at``); a
+joint with no bone under it (a spring: hair, a hem) or no vertices dents as deep and wide as the values give. A dent at
+rest with nothing pressing it is let go (joint -1).
 
 Constraints: the joint table's constraints (a VRM's ``VRMC_node_constraint``: roll, aim, rotation; ``joint_constraints``)
 give their joints' rotations from the solved pose, in the pose the node writes. A constrained joint's body is driven
@@ -197,6 +202,7 @@ from nonoha_core.data_type import PropertyDataType
 
 from . import datafiles
 from .anim import Clip, Track, TrackStack, clip_times
+from .flesh import flesh_depths
 from .joint_constraints import JointConstraint, JointConstraints
 from .joint_limits import Box, JointLimits, read_limits
 from .skeleton import MODEL_SUFFIXES, JointTable, read_joint_table
@@ -216,8 +222,9 @@ GRAB_PASSES = 1  # passes of those turns in a tick: each tick goes on from the t
 GRAB_GIVE = 0.6  # the part of the way to the finger a pass goes: the ticks' passes reach it
 GRAB_EVEN = 0.01  # the damping of a pass's least squares, a share of its matrix's mean diagonal: no turn grows large
 # where the joints can hardly move the point
-DEFAULT_DENT = {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "grip": 0.007, "hz": 4.0,
-                "damping": 0.3}  # m, m/N, m, m, hz, ratio
+DEFAULT_DENT = {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "grip": 0.007, "share": 0.5, "tip": 0.008,
+                "hz": 4.0, "damping": 0.3}  # m, m/N, m, m, part of the flesh, m, hz, ratio
+FLESH_POINTS = 1024  # the most vertices of a joint the flesh under a point is looked up in (every k-th of them)
 KINDS = ("humanoid", "spring", "other")
 DEFAULT_GAINS = {"humanoid": (4.0, 1.0), "spring": (1.5, 0.3), "other": (3.0, 0.7)}  # hz, damping ratio
 DEFAULT_RADII = {"humanoid": 0.035, "spring": 0.008, "other": 0.01}  # metres
@@ -673,6 +680,13 @@ class Body:
         # the inertia each joint carries: its subtree's bodies about the joint, at rest
         positions, rotations = self.frames()
         self.rest_world = rotations  # each joint's rest rotation in the model's frame
+        skin = [table.skin[i] if i < len(table.skin) else np.zeros((0, 3)) for i in range(n)]
+        depths = flesh_depths([positions[i] + quat_rotate(rotations[i], skin[i]) if len(skin[i]) else skin[i]
+                               for i in range(n)], positions, table.parents, table.humanoid, table.springs)
+        every = [max(1, -(-len(skin[i]) // FLESH_POINTS)) for i in range(n)]
+        # each joint's vertices (every k-th, its frame at rest) and the depth of the flesh under them (flesh_at)
+        self.flesh_skin = tuple(skin[i][::every[i]] for i in range(n))
+        self.flesh_depth = tuple(depths[i][::every[i]] for i in range(n))
         self.humanoid = dict(table.humanoid)
         self.limits = None if values.limits is None else self.limits_of(dict(values.limits))
         centers = positions + quat_rotate(rotations, self.com)
@@ -726,6 +740,15 @@ class Body:
         bare[list(self.contact_fitted)] = False  # a contact body fitted to the skin covers the joints below it
         self.touch_body = self.touch & ~bare
         self.touch_tip[bare], self.touch_radius[bare] = 0.0, 0.0
+
+    def flesh_at(self, joint: int, point: np.ndarray) -> float:
+        """The depth of the flesh (metres) at ``point`` (the joint's frame), at the joint's vertex nearest it; ``inf``
+        where no bone is under it or the joint has no vertices (see the module)."""
+        skin = self.flesh_skin[joint]
+        if not len(skin):
+            return math.inf
+        offset = skin - point
+        return float(self.flesh_depth[joint][int(np.argmin(np.einsum("ij,ij->i", offset, offset)))])
 
     def _pair_contacts(self, table: JointTable, contacts, fit: float, positions: np.ndarray,
                        rotations: np.ndarray) -> None:
@@ -2199,15 +2222,18 @@ class ArticulationSystem(SystemNode):
         depth, speed = world.col("Dents", "depth")[row], world.col("Dents", "speed")[row]
         values = body.dent
         target = np.zeros(MAX_DENTS)
+        radius = world.col("Dents", "radius")[row]
         for slot, j, at, newtons in presses:
             inverse = rotations[j] * CONJUGATE
             joint[slot], point[slot] = j, quat_rotate(inverse, at - positions[j])
-            world.col("Dents", "radius")[row, slot] = values["radius"]
-            target[slot] = min(newtons * values["per_newton"], values["most"])
+            flesh = body.flesh_at(j, point[slot])
+            radius[slot] = min(values["radius"], values["tip"] + flesh)
+            target[slot] = min(newtons * values["per_newton"], values["most"], values["share"] * flesh)
         for slot, j, at in held:  # the point a grab holds is in its joint's frame already
             joint[slot], point[slot] = j, at
-            world.col("Dents", "radius")[row, slot] = values["radius"]
-            target[slot] = values["grip"]
+            flesh = body.flesh_at(j, np.asarray(at))
+            radius[slot] = min(values["radius"], values["tip"] + flesh)
+            target[slot] = min(values["grip"], values["share"] * flesh)
         omega = 2.0 * np.pi * values["hz"]
         steps = max(1, int(np.ceil(seconds * values["hz"] * 20.0))) if seconds > 0 else 0
         for _ in range(steps):  # semi-implicit Euler in steps of 1/20 of the spring's period

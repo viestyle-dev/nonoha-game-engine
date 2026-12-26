@@ -282,8 +282,18 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. Slot g of
   `JointGrabs` presses dent 4 + g at the point it holds, toward `grip` metres while it holds (fingers that hold skin
   press into it; the grab pushes nothing). A model's entry gives `"dent": {"radius": 0.04, "per_newton": 0.0006,
-  "most": 0.012, "grip": 0.007, "hz": 4, "damping": 0.3}` (these are the defaults) and `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM
-  humanoid bone name; without it, every joint).
+  "most": 0.012, "grip": 0.007, "share": 0.5, "tip": 0.008, "hz": 4, "damping": 0.3}` (these are the defaults) and
+  `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM humanoid bone
+  name; without it, every joint).
+- Flesh: a dent goes at most `share` of the flesh under its point deep, and its radius is `tip` (what presses) and
+  that flesh's depth, at most `radius`: over a bone near the skin (the skull, a knuckle, an elbow, a collar bone, the
+  back of a hand) it is small and shallow, where the flesh is deep (a cheek, an upper arm, a palm) wide and deep. The
+  flesh's depth is found once from the model's own vertices (`flesh.flesh_depths`): each vertex is the flesh of the
+  humanoid bone whose line is nearest it, a person's bone is a core in that bone's body (`flesh.PERSON` by VRM humanoid
+  bone name: a share of the body's radius where the vertex is, wider at the bone's ends, moved toward the back of a
+  hand and the front of a shin), and the head's is the skull (`SCALP` of the head's height, `CHEEK` of it in the face
+  below the eyes). It is taken at the joint's vertex nearest the point. A joint with no bone under it (a spring: hair,
+  a hem) or no vertices dents as deep and wide as the values give, as before.
 - Time: the tick's `dt` is solved whole in each tick, in equal steps of at most `1 / hz` seconds (property `hz`, 60),
   so the solved body is the one of the tick's time at any rate of the world (a world of 44 ticks a second: two steps
   of 1/88 s each tick); at most `max_steps` (4) steps of `1 / hz` are taken in one tick and the time beyond is dropped.

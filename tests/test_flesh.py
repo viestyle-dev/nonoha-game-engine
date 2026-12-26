@@ -1,0 +1,121 @@
+"""The depth of a person's flesh over the bones, from a model's vertices (``flesh``), and the dents it shapes."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+import test_touch
+from test_articulation import HEAD, glb, model_doc, with_skin
+from test_touch import Chain, character, viewer_row
+
+from nonoha_game_engine.articulation import DEFAULT_DENT
+from nonoha_game_engine.flesh import CHEEK, SCALP, SKIN, flesh_depths
+
+world_of = test_touch.world_of  # the fixture: a world whose data folder holds the test model
+
+# an arm along +X in a T pose, palms down: shoulder, upper arm, lower arm, hand, a finger's two bones, and a hair joint
+NAMES = ("leftShoulder", "leftUpperArm", "leftLowerArm", "leftHand", "leftIndexProximal", "leftIndexIntermediate")
+PLACES = np.array([[0.05, 1.4, 0.0], [0.15, 1.4, 0.0], [0.40, 1.4, 0.0], [0.62, 1.4, 0.0], [0.72, 1.4, 0.0],
+                   [0.76, 1.4, 0.0], [0.15, 1.45, 0.0]])
+PARENTS = (-1, 0, 1, 2, 3, 4, 0)
+SPRING = 6
+
+
+def ring(x: float, radius: float, thick: float | None = None, count: int = 24) -> np.ndarray:
+    """Vertices round the arm's line at ``x``: a circle of ``radius``, or as flat as ``thick`` up and down (Y)."""
+    turn = 2.0 * np.pi * np.arange(count) / count
+    return np.stack([np.full(count, x), 1.4 + (thick or radius) * np.sin(turn), radius * np.cos(turn)], axis=1)
+
+
+def arm() -> list[np.ndarray]:
+    """Each joint's vertices (model frame): a round arm, a flat hand (1.2 cm up and down, 4 cm across), a finger."""
+    upper = np.concatenate([ring(x, 0.035) for x in np.linspace(0.16, 0.39, 12)])
+    lower = np.concatenate([ring(x, 0.028) for x in np.linspace(0.41, 0.61, 10)])
+    hand = np.concatenate([ring(x, 0.04, 0.012) for x in np.linspace(0.63, 0.71, 6)])
+    finger = np.concatenate([ring(x, 0.009) for x in np.linspace(0.725, 0.755, 4)])
+    tip = np.concatenate([ring(x, 0.008) for x in np.linspace(0.765, 0.79, 4)])
+    shoulder = np.concatenate([ring(x, 0.05) for x in np.linspace(0.06, 0.14, 5)])
+    hair = np.array([[0.15, 1.5, -0.02], [0.16, 1.52, -0.02]])
+    return [shoulder, upper, lower, hand, finger, tip, hair]
+
+
+def depth_at(depths: tuple[np.ndarray, ...], placed: list[np.ndarray], joint: int, at) -> float:
+    """The depth at the joint's vertex nearest ``at``."""
+    return float(depths[joint][np.argmin(np.linalg.norm(placed[joint] - np.asarray(at), axis=1))])
+
+
+def test_the_flesh_is_thin_over_the_ends_of_bones_and_deep_in_the_middle_of_a_limb():
+    placed = arm()
+    depths = flesh_depths(placed, PLACES, PARENTS, {name: i for i, name in enumerate(NAMES)}, springs=(SPRING,))
+    middle = depth_at(depths, placed, 1, (0.27, 1.4 - 0.035, 0.0))  # under the upper arm, halfway
+    elbow = depth_at(depths, placed, 1, (0.39, 1.4, -0.035))  # the back of the elbow
+    assert middle > 0.02  # most of the arm's 3.5 cm is flesh: the bone is 0.3 of it
+    assert elbow < 0.4 * middle  # a bone's end is wide
+    knuckle = depth_at(depths, placed, 4, (0.725, 1.409, 0.0))  # the top of the finger's first knuckle
+    assert knuckle < 0.003
+
+
+def test_the_back_of_a_hand_is_thin_and_its_palm_deep():
+    placed = arm()
+    depths = flesh_depths(placed, PLACES, PARENTS, {name: i for i, name in enumerate(NAMES)}, springs=(SPRING,))
+    back = depth_at(depths, placed, 3, (0.67, 1.412, 0.0))  # palms down: the back is up (+Y)
+    palm = depth_at(depths, placed, 3, (0.67, 1.388, 0.0))
+    assert back == pytest.approx(SKIN)
+    assert palm > back + 0.004
+
+
+def test_a_spring_and_a_joint_with_no_bone_above_have_no_flesh_depth():
+    placed = arm()
+    depths = flesh_depths(placed, PLACES, PARENTS, {name: i for i, name in enumerate(NAMES[1:], start=1)},
+                          springs=(SPRING,))
+    assert np.isinf(depths[SPRING]).all()  # hair: no bone under it
+    assert np.isinf(depths[0]).all()  # the shoulder is no humanoid bone here, and none is above it
+    assert np.isfinite(depths[1]).all() and (depths[1] >= SKIN).all()
+
+
+def head_points() -> np.ndarray:
+    """A head: a sphere of 10 cm about (0, 1.5, 0), its joint at its bottom (0, 1.4, 0)."""
+    rng = np.random.default_rng(3)
+    way = rng.normal(size=(2000, 3))
+    return np.array([0.0, 1.5, 0.0]) + 0.1 * way / np.linalg.norm(way, axis=1, keepdims=True)
+
+
+@pytest.mark.parametrize("eyes", [True, False])
+def test_the_flesh_over_the_skull_is_thin_and_a_cheek_deep(eyes):
+    places = np.array([[0.0, 1.4, 0.0], [0.03, 1.5, 0.07], [-0.03, 1.5, 0.07]])
+    humanoid = {"head": 0, **({"leftEye": 1, "rightEye": 2} if eyes else {})}
+    points = head_points()
+    placed = [points, np.zeros((0, 3)), np.zeros((0, 3))]
+    depths = flesh_depths(placed, places, (-1, 0, 0), humanoid)
+    height = float(np.quantile(points[:, 1] - 1.4, 0.98))
+    forehead = depth_at(depths, placed, 0, (0.0, 1.56, 0.08))
+    crown = depth_at(depths, placed, 0, (0.0, 1.6, 0.0))
+    cheek = depth_at(depths, placed, 0, (0.045, 1.45, 0.08))
+    assert forehead == pytest.approx(SCALP * height) and crown == pytest.approx(SCALP * height)
+    assert cheek == pytest.approx(CHEEK * height, rel=0.15)
+
+
+def test_a_dent_is_as_deep_and_wide_as_the_flesh_under_the_point(world_of, tmp_path):
+    """The test model's head as a sphere of skin: a press on the forehead (skull) dents shallow and small."""
+    skin = {3: head_points() + np.array([0.0, 0.0, 0.0])}  # node 3: Head
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(model_doc(), skin, at={3: (0.0, 1.5, 0.0)})))
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(2)
+    world = entry.world
+    press = viewer_row(1, (0, 1.585, 1), touch=True, origin=(0, 1.585, 1), direction=(0, 0, -1))  # the brow
+    depths = []
+    for _ in range(30):
+        chain.tick(row=press)
+        depths.append(float(world.col("Dents", "depth")[row, 0]))
+    assert world.col("Dents", "joint")[row, 0] == HEAD
+    # the head's joint is at 1.5 and its vertices reach 1.6: the flesh is SCALP of 0.1 m, 2.5 mm
+    flesh = SCALP * float(np.quantile(skin[3][:, 1] - 1.5, 0.98))
+    assert world.col("Dents", "radius")[row, 0] == pytest.approx(DEFAULT_DENT["tip"] + flesh, abs=1e-4)
+    assert max(depths) <= DEFAULT_DENT["share"] * flesh * 1.5  # a spring toward it: it overshoots a little
+    assert max(depths) > 0.5 * DEFAULT_DENT["share"] * flesh
+    assert not math.isclose(world.col("Dents", "radius")[row, 0], DEFAULT_DENT["radius"])
