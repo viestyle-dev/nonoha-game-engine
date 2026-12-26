@@ -160,7 +160,7 @@ loads the model the catalog's `model_defs` names with its own loader:
 
 | Export | What it does |
 | --- | --- |
-| `readPoseBundle(bytes)` | `{ tick, time, rows }`; `rows` maps an ID to `{ model, count, rot, expressions, film, soak, dents }` (`rot`: `Float32Array`, 4 per joint; `dents`: `{ joint, point, radius, depth }` in metres of the joint's frame) |
+| `readPoseBundle(bytes)` | `{ tick, time, rows }`; `rows` maps an ID to `{ model, count, rot, expressions, film, soak, dents }` (`rot`: `Float32Array`, 4 per joint; `dents`: `{ joint, point, radius, depth, pressed }` in metres of the joint's frame; `pressed` while a press or a grab holds it) |
 | `PoseTrack` | `push(bundle)` keeps the last bundles by time; `sample(id, time, out, root?)` takes the pose at `time` between the two around it (nlerp per joint), and the root's offset into `root` (3 numbers, lerp); `surface(id, time)` takes the expressions, each joint's water (`film`, `soak`; empty: dry), the dents and the drops the same way (a drop that falls only in the later bundle is drawn where its fall had put it at `time`, back along its path: `fallenBack`) |
 | `jointOrder(gltf)` | The node numbers of the joints in the order of the engine's joint table (`skeleton.joint_table`) |
 | `facesBack(json)` | Whether the model faces -Z (VRM 0.x): the engine turns it half round about Y to the model's frame, so the page turns its scene too (`scene.rotation.y = Math.PI`) |

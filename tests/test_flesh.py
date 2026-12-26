@@ -116,6 +116,35 @@ def test_a_dent_is_as_deep_and_wide_as_the_flesh_under_the_point(world_of, tmp_p
     # the head's joint is at 1.5 and its vertices reach 1.6: the flesh is SCALP of 0.1 m, 2.5 mm
     flesh = SCALP * float(np.quantile(skin[3][:, 1] - 1.5, 0.98))
     assert world.col("Dents", "radius")[row, 0] == pytest.approx(DEFAULT_DENT["tip"] + flesh, abs=1e-4)
-    assert max(depths) <= DEFAULT_DENT["share"] * flesh * 1.5  # a spring toward it: it overshoots a little
-    assert max(depths) > 0.5 * DEFAULT_DENT["share"] * flesh
+    bone = DEFAULT_DENT["share"] * flesh
+    assert max(depths) <= bone + 1e-7  # the flesh stops it: a spring toward it no longer overshoots there
+    assert max(depths) > 0.9 * bone  # 12 N would go 7.2 mm: it reaches the bone
     assert not math.isclose(world.col("Dents", "radius")[row, 0], DEFAULT_DENT["radius"])
+
+
+def test_a_press_that_slides_onto_thin_flesh_is_no_deeper_than_it_lets(world_of, tmp_path):
+    """A press whose dent is deep (it was on deep flesh) goes on over the skull: from the first tick it is at most
+    `share` of the skull's flesh deep, and it is sent as pressed however shallow; let go, it comes back unpressed."""
+    skin = {3: head_points()}
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(model_doc(), skin, at={3: (0.0, 1.5, 0.0)})))
+    world_id, entry = world_of(touch=["Head"])
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(2)
+    world = entry.world
+    press = viewer_row(1, (0, 1.585, 1), touch=True, origin=(0, 1.585, 1), direction=(0, 0, -1))  # the brow
+    chain.tick(row=press)
+    bone = DEFAULT_DENT["share"] * SCALP * float(np.quantile(skin[3][:, 1] - 1.5, 0.98))
+    world.col("Dents", "depth")[row, 0], world.col("Dents", "speed")[row, 0] = 0.009, 0.05  # deep and sinking
+    depths, pressed = [], []
+    for _ in range(10):
+        chain.tick(row=press)
+        depths.append(float(world.col("Dents", "depth")[row, 0]))
+        pressed.append(int(world.col("Dents", "pressed")[row, 0]))
+    assert max(depths) <= bone + 1e-7
+    assert pressed == [1] * 10
+    assert bone < 0.002  # a dent this shallow is told from one coming back by `pressed`, not by its depth
+    release = viewer_row(1, (0, 1.585, 1))
+    chain.tick(row=release)
+    assert world.col("Dents", "joint")[row, 0] == HEAD and world.col("Dents", "pressed")[row, 0] == 0  # coming back

@@ -29,8 +29,8 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   near(a.film, [128 / 255, 1]);
   near(a.soak, [0, 64 / 255]);
   assert.equal(a.dents.length, 2);
-  assert.deepEqual(a.dents[0], { joint: 1, point: [0.01, -0.02, 0.003], radius: 0.04, depth: 0.0015 });
-  assert.deepEqual(a.dents[1], { joint: 0, point: [0, 0, 0], radius: 0.03, depth: -0.0002 }); // below 0: it bulges
+  assert.deepEqual(a.dents[0], { joint: 1, point: [0.01, -0.02, 0.003], radius: 0.04, depth: 0.0015, pressed: true });
+  assert.deepEqual(a.dents[1], { joint: 0, point: [0, 0, 0], radius: 0.03, depth: -0.0002, pressed: false }); // below 0: it bulges
   assert.deepEqual(a.drops, [ // 0.1 mm, 0.01 mm, mm/s
     { id: 9, falling: false, joint: 1, point: [0.0123, -0.05, 0], radius: 0.0021, velocity: [0, -0.04, 0.001] },
     { id: 200, falling: true, joint: 0, point: [0.1, 0.8, -0.02], radius: 0.0026, velocity: [0, -1.5, 0] },

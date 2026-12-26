@@ -8,21 +8,22 @@
 // rest rotation as i16 x, y, z, w in steps of 1/32767; then the row's surface: expressions u8,
 // dents u8, wet joints u16 (W: the row's joints, or 0 when it is dry), drops u8 and 3 zeros, each expression's weight
 // u8 (1/255), each joint's film then each joint's soak u8 (1/255, W of each), each dent (joint u16, point i16 x y z in
-// mm of the joint's frame, radius u16 mm, depth i16 in 0.1 mm), each drop (id u8, falling u8, joint u16, point i16
+// mm of the joint's frame, radius u16 mm, depth i16 in 0.1 mm, pressed u8: 1 while a press or a grab holds it, and a
+// zero), each drop (id u8, falling u8, joint u16, point i16
 // x y z in 0.1 mm of the joint's frame or, falling, of the model's, radius u16 in 0.01 mm, velocity i16 x y z in mm/s
 // of the same frame), and zeros to a multiple of 8 bytes.
 
-export const POSE_FORMAT = 6;
+export const POSE_FORMAT = 7;
 export const POSE_HEAD_BYTES = 16;
 export const POSE_ROW_BYTES = 24; // id, model, joints, the root's offset
 export const POSE_SURFACE_BYTES = 8;
-export const POSE_DENT_BYTES = 12;
+export const POSE_DENT_BYTES = 14;
 export const POSE_DROP_BYTES = 18;
 export const POSE_ROT_STEP = 1 / 32767;
 
 /** One bundle: { tick, time, rows: Map(id -> { model, count, root: [x, y, z], rot: Float32Array(count * 4), expressions:
  * Float32Array, film: Float32Array, soak: Float32Array (each joint's water, 0..1; empty: dry), dents: [{ joint,
- * point: [x, y, z], radius, depth }], drops: [{ id, falling, joint, point: [x, y, z], radius, velocity: [x, y, z] }]
+ * point: [x, y, z], radius, depth, pressed }], drops: [{ id, falling, joint, point: [x, y, z], radius, velocity: [x, y, z] }]
  * }) } (metres, metres a second). Throws on another format or a length that does not match the rows. */
 export function readPoseBundle(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -68,6 +69,7 @@ export function readPoseBundle(bytes) {
         point: [view.getInt16(d + 2, true) / 1000, view.getInt16(d + 4, true) / 1000, view.getInt16(d + 6, true) / 1000],
         radius: view.getUint16(d + 8, true) / 1000,
         depth: view.getInt16(d + 10, true) / 10000,
+        pressed: view.getUint8(d + 12) === 1,
       });
     }
     const drops = [];

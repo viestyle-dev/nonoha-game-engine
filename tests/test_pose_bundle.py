@@ -34,6 +34,7 @@ from nonoha_game_engine.pose_bundle import (
     ROOT,
     ROW,
     SURFACE,
+    Dent,
     Drop,
     PoseBundleNode,
     Surface,
@@ -52,14 +53,14 @@ HALF = math.sqrt(0.5)
 
 def fixture_bundle() -> bytes:
     """Two rows: a turn of 90° about z beside the identity, its root 12, -34 and 5.6 mm off its rest place, with two
-    expressions, water on its joints (film 0.5 and 1, soak 0 and 0.25), a dent (one that bulges, one that sinks) and
+    expressions, water on its joints (film 0.5 and 1, soak 0 and 0.25), a dent (one that bulges and comes back, one that sinks while pressed) and
     two drops (one sliding on joint 1, one falling); then a -q and a row of zeros (both read as w >= 0), its root in
     place, with no surface (dry)."""
     return pose_bundle(7, 1.25, [3, (1 << 20) | 5], [0, 1],
                        [np.array([[0, 0, HALF, HALF], [0, 0, 0, 1]]),
                         np.array([[0, -HALF, 0, -HALF], [0, 0, 0, 0], [0.5, 0.5, 0.5, 0.5]])],
                        [Surface([1.0, 0.5], [0.5, 1.0], [0.0, 0.25],
-                                [(1, [0.01, -0.02, 0.003], 0.04, 0.0015), (0, [0, 0, 0], 0.03, -0.0002)],
+                                [Dent(1, [0.01, -0.02, 0.003], 0.04, 0.0015, True), Dent(0, [0, 0, 0], 0.03, -0.0002, False)],
                                 [Drop(9, False, 1, [0.0123, -0.05, 0.0], 0.0021, [0.0, -0.04, 0.001]),
                                  Drop(200, True, 0, [0.1, 0.8, -0.02], 0.0026, [0.0, -1.5, 0.0])]),
                         Surface()],
@@ -88,12 +89,12 @@ def test_the_bundle_has_a_head_and_a_row_per_entity_with_its_surface():
     water = surface + SURFACE.size + 2
     assert bundle[water:water + 4] == bytes([128, 255, 0, 64])  # each joint's film, then each joint's soak
     dents = water + 4
-    assert DENT_ROW.unpack_from(bundle, dents) == (1, 10, -20, 3, 40, 15)
-    assert DENT_ROW.unpack_from(bundle, dents + DENT_ROW.size) == (0, 0, 0, 0, 30, -2)
+    assert DENT_ROW.unpack_from(bundle, dents) == (1, 10, -20, 3, 40, 15, 1)  # pressed
+    assert DENT_ROW.unpack_from(bundle, dents + DENT_ROW.size) == (0, 0, 0, 0, 30, -2, 0)  # coming back
     drops = dents + 2 * DENT_ROW.size
     assert DROP_ROW.unpack_from(bundle, drops) == (9, 0, 1, 123, -500, 0, 210, 0, -40, 1)  # 0.1 mm, 0.01 mm, mm/s
     assert DROP_ROW.unpack_from(bundle, drops + DROP_ROW.size) == (200, 1, 0, 1000, 8000, -200, 260, 0, -1500, 0)
-    second = surface + 80  # 8 + 2 + 4 + 2 × 12 + 2 × 18 = 74, padded to 80
+    second = surface + 80  # 8 + 2 + 4 + 2 × 14 + 2 × 18 = 78, padded to 80
     assert ROW.unpack_from(bundle, second) == ((1 << 20) | 5, 1, 3)
     assert ROOT.unpack_from(bundle, second + ROW.size) == (0, 0, 0, 0)
     assert SURFACE.unpack_from(bundle, second + ROW.size + ROOT.size + 3 * 8) == (0, 0, 0, 0)
@@ -206,7 +207,9 @@ def test_node_sends_the_expressions_water_and_dents_the_world_has(world_entry, c
     depth: list[float] = [0.0] * MAX_DENTS
     joint[1], point[1], radius[1], depth[1] = 2, [0.001, 0.002, 0.003], 0.04, 0.005  # a force's
     joint[MAX_FORCES], point[MAX_FORCES], radius[MAX_FORCES], depth[MAX_FORCES] = 5, [0.0, 0.01, 0.0], 0.04, 0.007  # a grab's
-    world.add(a, "Dents", joint=joint, point=point, radius=radius, depth=depth)
+    pressed = [0] * MAX_DENTS
+    pressed[MAX_FORCES] = 1  # the grab holds; the force's dent comes back
+    world.add(a, "Dents", joint=joint, point=point, radius=radius, depth=depth, pressed=pressed)
     bundle = np.asarray(publish(PoseBundleNode("pose"), world_id, entry, 1, 0.0)[0][1][0]).tobytes()
     at = HEAD.size + ROW.size + ROOT.size + 2 * 8  # two joints
     assert SURFACE.unpack_from(bundle, at) == (MAX_EXPRESSIONS, 2, 2, 0)
@@ -214,8 +217,8 @@ def test_node_sends_the_expressions_water_and_dents_the_world_has(world_entry, c
     water = at + SURFACE.size + MAX_EXPRESSIONS
     assert bundle[water:water + 4] == bytes([128, 255, 0, 64])  # film of each joint, then soak of each
     first = water + 4
-    assert DENT_ROW.unpack_from(bundle, first) == (2, 1, 2, 3, 40, 50)
-    assert DENT_ROW.unpack_from(bundle, first + DENT_ROW.size) == (5, 0, 10, 0, 40, 70)
+    assert DENT_ROW.unpack_from(bundle, first) == (2, 1, 2, 3, 40, 50, 0)
+    assert DENT_ROW.unpack_from(bundle, first + DENT_ROW.size) == (5, 0, 10, 0, 40, 70, 1)
 
 
 def test_node_sends_the_drops_the_world_has_and_none_when_there_are_none(world_entry):

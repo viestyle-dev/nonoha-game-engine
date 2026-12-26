@@ -184,7 +184,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointGravity` | (none: the system that gives it writes it every tick; `Water` gives it where the model's entry has `water.weight`) | `part` f32[256]: the part of its weight each joint's body feels on top of its kind's `gravity` (0 to 1; the sum is held to 1), from the tick after it is written. The springs and masses stay as they are |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame, in the pose `JointPose` gives, as the pages draw it: not MuJoCo's bodies, a step behind after a step and only driven toward a constrained joint's rotation), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
-| `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6]: slots 0 to 3 are the forces', 4 and 5 the grabs' |
+| `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6], `pressed` u8[6] (1: a press or a grab holds it in this tick): slots 0 to 3 are the forces', 4 and 5 the grabs' |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
   read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
@@ -286,7 +286,8 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM humanoid bone
   name; without it, every joint).
 - Flesh: a dent goes at most `share` of the flesh under its point deep, and its radius is `tip` (what presses) and
-  that flesh's depth, at most `radius`: over a bone near the skin (the skull, a knuckle, an elbow, a collar bone, the
+  that flesh's depth, at most `radius`; the flesh stops a press, so while pressed it is never deeper than that (the
+  spring's overshoot, and a press that slides from deep flesh onto thin, stop there): over a bone near the skin (the skull, a knuckle, an elbow, a collar bone, the
   back of a hand) it is small and shallow, where the flesh is deep (a cheek, an upper arm, a palm) wide and deep. The
   flesh's depth is found once from the model's own vertices (`flesh.flesh_depths`): each vertex is the flesh of the
   humanoid bone whose line is nearest it, a person's bone is a core in that bone's body (`flesh.PERSON` by VRM humanoid

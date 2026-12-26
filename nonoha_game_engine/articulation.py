@@ -36,7 +36,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``JointGravity`` | (none: the system that gives it writes it at every tick) | ``part`` f32[MAX_JOINTS]: the part of its weight each joint's body feels on top of its kind's ``gravity`` (0..1; the sum is held to 1) |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
 | ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``touch_base``, ``touch_across``, ``touch_thin``, ``touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` and ``base`` f32[MAX_JOINTS, 3] (the end and the start of its capsule's line, in the joint's frame; ``base`` 0: the joint), ``across`` f32[MAX_JOINTS, 3] and ``thin`` f32[MAX_JOINTS] (its section is ``thin`` times as thick along the unit ``across`` as it is wide; 1: round), ``radius`` f32[MAX_JOINTS] (its section's half width), ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count``, ``time`` f64 (the world's seconds of the tick the frames are of) |
-| ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_DENTS] (-1: none), ``point`` f32[MAX_DENTS, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_DENTS]: slots 0 to MAX_FORCES - 1 are the forces', the next MAX_GRABS the grabs' |
+| ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_DENTS] (-1: none), ``point`` f32[MAX_DENTS, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_DENTS], ``pressed`` u8[MAX_DENTS] (1: a press or a grab holds it in this tick): slots 0 to MAX_FORCES - 1 are the forces', the next MAX_GRABS the grabs' |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
 {kind: [hz, damping ratio]}, "bone_gains": {part of a VRM humanoid bone name: [hz, damping ratio]}, "radii": {kind:
@@ -105,7 +105,9 @@ as the joints, so a dent sinks, comes back and wobbles a little. Slot ``g`` of `
 ``MAX_FORCES + g`` at the point it holds, toward ``grip`` metres while it holds (fingers that hold skin press into it;
 the grab itself pushes nothing; at most ``share`` of the flesh too). A dent's radius is ``tip`` (what presses) and
 the depth of the flesh under the point, at most ``radius``: where a bone is near the skin it is small and shallow, where
-the flesh is deep it is wide and deep. The flesh's depth is the model's own (``flesh.flesh_depths``: from its vertices
+the flesh is deep it is wide and deep. The flesh stops a press: while pressed, a dent is never deeper than ``share`` of
+the flesh under its point (the spring's overshoot, and the depth of a press that slides from deep flesh onto thin, stop
+there; where the flesh is deep, it still wobbles as before). The flesh's depth is the model's own (``flesh.flesh_depths``: from its vertices
 and a person's bones by VRM humanoid bone name), taken at the joint's vertex nearest the point (``Body.flesh_at``); a
 joint with no bone under it (a spring: hair, a hem) or no vertices dents as deep and wide as the values give. A dent at
 rest with nothing pressing it is let go (joint -1).
@@ -286,7 +288,8 @@ JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "r
                              "count": {"dtype": "u16"}, "time": {"dtype": "f64"}}}
 DENTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_DENTS], "default": [-1] * MAX_DENTS},
                     "point": {"dtype": "f32", "shape": [MAX_DENTS, 3]}, "radius": {"dtype": "f32", "shape": [MAX_DENTS]},
-                    "depth": {"dtype": "f32", "shape": [MAX_DENTS]}, "speed": {"dtype": "f32", "shape": [MAX_DENTS]}}}
+                    "depth": {"dtype": "f32", "shape": [MAX_DENTS]}, "speed": {"dtype": "f32", "shape": [MAX_DENTS]},
+                    "pressed": {"dtype": "u8", "shape": [MAX_DENTS]}}}
 JOINT_POSE = {"public": True, "persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
                                                           "root": {"dtype": "f32", "shape": [3]}, "count": {"dtype": "u16"}}}
 
@@ -2222,26 +2225,32 @@ class ArticulationSystem(SystemNode):
         depth, speed = world.col("Dents", "depth")[row], world.col("Dents", "speed")[row]
         values = body.dent
         target = np.zeros(MAX_DENTS)
+        bone = np.full(MAX_DENTS, np.inf)  # how deep the flesh lets each pressed dent go (inf: no bone under it)
         radius = world.col("Dents", "radius")[row]
         for slot, j, at, newtons in presses:
             inverse = rotations[j] * CONJUGATE
             joint[slot], point[slot] = j, quat_rotate(inverse, at - positions[j])
             flesh = body.flesh_at(j, point[slot])
             radius[slot] = min(values["radius"], values["tip"] + flesh)
-            target[slot] = min(newtons * values["per_newton"], values["most"], values["share"] * flesh)
+            bone[slot] = values["share"] * flesh
+            target[slot] = min(newtons * values["per_newton"], values["most"], bone[slot])
         for slot, j, at in held:  # the point a grab holds is in its joint's frame already
             joint[slot], point[slot] = j, at
             flesh = body.flesh_at(j, np.asarray(at))
             radius[slot] = min(values["radius"], values["tip"] + flesh)
-            target[slot] = min(values["grip"], values["share"] * flesh)
+            bone[slot] = values["share"] * flesh
+            target[slot] = min(values["grip"], bone[slot])
         omega = 2.0 * np.pi * values["hz"]
         steps = max(1, int(np.ceil(seconds * values["hz"] * 20.0))) if seconds > 0 else 0
         for _ in range(steps):  # semi-implicit Euler in steps of 1/20 of the spring's period
             h = seconds / steps
             speed += h * (omega**2 * (target - depth) - 2.0 * values["damping"] * omega * speed)
             depth += h * speed
+            stopped = depth > bone  # the flesh stops it: no deeper, and it no longer sinks
+            depth[stopped], speed[stopped] = bone[stopped], np.minimum(speed[stopped], 0.0)
         pressed = np.zeros(MAX_DENTS, dtype=bool)
         pressed[[slot for slot, *_ in presses] + [slot for slot, *_ in held]] = True
+        world.col("Dents", "pressed")[row] = pressed
         rest = ~pressed & (np.abs(depth) < 1e-4) & (np.abs(speed) < 1e-3)
         joint[rest], depth[rest], speed[rest] = -1, 0.0, 0.0
 

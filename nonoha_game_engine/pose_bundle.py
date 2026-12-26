@@ -4,7 +4,7 @@ In the publish phase it reads ``JointPose`` (``articulation.py``) of every entit
 bundle on the output ``bundle`` (u8, its length the bundle's), then the step. A page reads it with
 ``static/nge-pose.js`` and draws the pose on the bones of the same model (the catalog's ``model_defs``).
 
-The bundle (little endian; ``FORMAT`` 6):
+The bundle (little endian; ``FORMAT`` 7):
 
 - the head, 16 bytes: tick u32, format u16, rows u16, time f64 (seconds since the world's first tick, the time of the
   signals, so a page places it on the clock it learns from them);
@@ -13,8 +13,9 @@ The bundle (little endian; ``FORMAT`` 6):
   its rotation relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more);
 - then the row's surface: expressions u8, dents u8, wet joints u16 (W: the row's joints where any joint has water,
   else 0), drops u8 and 3 zeros, each expression's weight u8 (steps of 1/255), each joint's film then each joint's soak
-  u8 (W of each, steps of 1/255), each dent (12 bytes): joint u16, point i16 x, y, z (millimetres in the joint's
-  frame), radius u16 (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges), and each drop (18 bytes):
+  u8 (W of each, steps of 1/255), each dent (14 bytes): joint u16, point i16 x, y, z (millimetres in the joint's
+  frame), radius u16 (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges), pressed u8 (1: a press or a
+  grab holds it in this tick, however shallow; 0: it is coming back) and 1 zero, and each drop (18 bytes):
   id u8 (the same drop has the same id from bundle to bundle), falling u8 (1: it fell off, 0: it lies on a joint),
   joint u16, point i16 x, y, z (tenths of a millimetre: in the joint's frame, or the model's while falling), radius u16
   (hundredths of a millimetre), velocity i16 x, y, z (millimetres a second, in the same frame); then zeros to a
@@ -49,13 +50,13 @@ from .system_node import SystemNode
 from .systems import Context
 from .water import JOINT_WATER
 
-FORMAT = 6
+FORMAT = 7
 HEAD = struct.Struct("<IHHd")
 ROW = struct.Struct("<IHH")
 ROOT = struct.Struct("<fffI")  # the root joints' offset x y z (m), 0: in steps of 1 mm, a root that moves slowly
 # jumped a millimetre at a time on a page, and so did the feet its legs hold on the floor
 SURFACE = struct.Struct("<BBHB3x")
-DENT_ROW = struct.Struct("<HhhhHh")  # joint, point x y z (mm), radius (mm), depth (0.1 mm)
+DENT_ROW = struct.Struct("<HhhhHhBx")  # joint, point x y z (mm), radius (mm), depth (0.1 mm), pressed, 0
 DROP_ROW = struct.Struct("<BBHhhhHhhh")  # id, falling, joint, point x y z (0.1 mm), radius (0.01 mm), velocity (mm/s)
 ROT_STEPS = 32767
 MAX_EXPRESSIONS = 16
@@ -83,6 +84,17 @@ class Drop(NamedTuple):
     velocity: Sequence[float]
 
 
+class Dent(NamedTuple):
+    """A dent as a row carries it: the joint it is on, its point (m, the joint's frame), radius and depth (m; below 0
+    it bulges), and whether a press or a grab holds it in this tick (else it is coming back)."""
+
+    joint: int
+    point: Sequence[float]
+    radius: float
+    depth: float
+    pressed: bool
+
+
 class Surface(NamedTuple):
     """What a row carries beside its pose: expression weights (0..1), each joint's water (film and soak, 0..1; none:
     dry), dents and drops."""
@@ -90,7 +102,7 @@ class Surface(NamedTuple):
     expressions: Sequence[float] = ()
     film: Sequence[float] = ()
     soak: Sequence[float] = ()
-    dents: Sequence[tuple[int, Sequence[float], float, float]] = ()  # joint, point (m, joint frame), radius, depth (m)
+    dents: Sequence[Dent] = ()
     drops: Sequence[Drop] = ()
 
 
@@ -105,9 +117,10 @@ def surface_bytes(surface: Surface) -> bytes:
     parts = [SURFACE.pack(len(surface.expressions), len(surface.dents), len(surface.film), len(surface.drops)),
              bytes(_steps(w, 255, 0, 255) for w in surface.expressions),
              bytes(_steps(w, 255, 0, 255) for w in surface.film), bytes(_steps(w, 255, 0, 255) for w in surface.soak)]
-    for joint, point, radius, depth in surface.dents:
-        x, y, z = (_steps(v, 1000, -32768, 32767) for v in point)
-        parts.append(DENT_ROW.pack(joint, x, y, z, _steps(radius, 1000, 0, 65535), _steps(depth, 10000, -32768, 32767)))
+    for dent in surface.dents:
+        x, y, z = (_steps(v, 1000, -32768, 32767) for v in dent.point)
+        parts.append(DENT_ROW.pack(dent.joint, x, y, z, _steps(dent.radius, 1000, 0, 65535),
+                                   _steps(dent.depth, 10000, -32768, 32767), int(dent.pressed)))
     for drop in surface.drops:
         x, y, z = (_steps(v, 10000, -32768, 32767) for v in drop.point)
         vx, vy, vz = (_steps(v, 1000, -32768, 32767) for v in drop.velocity)
@@ -191,11 +204,12 @@ class PoseBundleNode(SystemNode):
             film_of, soak_of = world.col("JointWater", "film")[row, :n], world.col("JointWater", "soak")[row, :n]
             if (film_of > 0.0).any() or (soak_of > 0.0).any():  # dry: none sent
                 film, soak = film_of.tolist(), soak_of.tolist()
-        dents: list[tuple[int, Sequence[float], float, float]] = []
+        dents: list[Dent] = []
         if self._readable(world, "Dents", DENTS) and world.has("Dents")[row]:
             joint, point = world.col("Dents", "joint")[row], world.col("Dents", "point")[row]
             radius, depth = world.col("Dents", "radius")[row], world.col("Dents", "depth")[row]
-            dents = [(int(joint[k]), point[k].tolist(), float(radius[k]), float(depth[k]))
+            pressed = world.col("Dents", "pressed")[row]
+            dents = [Dent(int(joint[k]), point[k].tolist(), float(radius[k]), float(depth[k]), bool(pressed[k]))
                      for k in range(len(joint)) if joint[k] >= 0]
         drops: list[Drop] = []
         if self._readable(world, "WaterDrops", WATER_DROPS) and world.has("WaterDrops")[row]:
