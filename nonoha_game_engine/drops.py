@@ -120,7 +120,10 @@ def on_body(p: np.ndarray, base: np.ndarray, tip: np.ndarray, across: np.ndarray
     middle = base + np.clip(t, 0.0, 1.0)[:, None] * line
     off = p - middle
     size = np.linalg.norm(off, axis=1, keepdims=True)
-    way = np.where(size > 1e-9, off / np.maximum(size, 1e-12), across_line(line))
+    way = off / np.maximum(size, 1e-12)
+    on_line = ~(size > 1e-9)
+    if on_line.any():  # a way across the line only for the points on it (rare)
+        way = np.where(on_line, across_line(line), way)
     shaped = way - ((1.0 - thin) * (way * across).sum(axis=1))[:, None] * across
     return middle + radius[:, None] * shaped, way, t
 
@@ -151,16 +154,24 @@ def move(drops: Drops, bodies: Bodies, film: np.ndarray, dripped: np.ndarray, do
         water = volume(drops.size) * np.exp(-dt / rules.dry_s)
         drops.size[:] = np.where(live, radius_of(water), 0.0)
         drops.joint[live & (drops.size < GONE)] = NO_DROP
-    _slide(drops, bodies, film, held, down, rules, dt)
+    fall = falls(bodies.rot, down)
+    _slide(drops, bodies, film, held, fall, down, rules, dt)
     _fall(drops, down, dt, height_of)
-    _merge(drops, bodies, down)
-    births = _gather(drops, bodies, dripped, down, rules, births)
+    _merge(drops, fall)
+    births = _gather(drops, bodies, dripped, fall, rules, births)
     return film, _born(drops, bodies, film, held, rules, dt, tick, births)
 
 
-def lowest_points(bodies: Bodies, joints: np.ndarray, down: np.ndarray) -> np.ndarray:
-    """The lowest point of the bodies of ``joints`` (each in its frame): under the end that is lower."""
-    fall_way = quat_rotate(bodies.rot[joints] * CONJUGATE, np.broadcast_to(down, (len(joints), 3)))
+def falls(rot: np.ndarray, down: np.ndarray) -> np.ndarray:
+    """The world's down (``down``, the model's frame) in each joint's frame (``rot``, n × 4): n × 3, taken once a
+    tick for all the joints (one turn of n is cheaper than the few of the joints with drops)."""
+    return quat_rotate(rot * CONJUGATE, np.broadcast_to(down, (len(rot), 3)))
+
+
+def lowest_points(bodies: Bodies, joints: np.ndarray, fall: np.ndarray) -> np.ndarray:
+    """The lowest point of the bodies of ``joints`` (each in its frame): under the end that is lower. ``fall`` is the
+    world's down in each joint's frame (``falls``)."""
+    fall_way = fall[joints]
     base, tip = bodies.base[joints], bodies.tip[joints]
     end = np.where(((tip - base) * fall_way).sum(axis=1, keepdims=True) > 0.0, tip, base)
     there, _, _ = on_body(end + fall_way * bodies.radius[joints, None], base, tip, bodies.across[joints],
@@ -168,7 +179,7 @@ def lowest_points(bodies: Bodies, joints: np.ndarray, down: np.ndarray) -> np.nd
     return there
 
 
-def _gather(drops: Drops, bodies: Bodies, dripped: np.ndarray, down: np.ndarray, rules: DropRules,
+def _gather(drops: Drops, bodies: Bodies, dripped: np.ndarray, fall: np.ndarray, rules: DropRules,
             births: int) -> int:
     """The water that drips off a joint (``dripped``, m² of full film) gathers in a drop at the lowest point of its
     body (the one on the joint nearest to it, if within twice its radius or ``pin``; else a new one), which falls once
@@ -176,7 +187,7 @@ def _gather(drops: Drops, bodies: Bodies, dripped: np.ndarray, down: np.ndarray,
     joints = np.flatnonzero(dripped > 0.0)
     if not len(joints):
         return births
-    lowest = lowest_points(bodies, joints, down)
+    lowest = lowest_points(bodies, joints, fall)
     water = dripped[joints] * FILM_DEPTH
     size = drops.size.astype(np.float64)
     gap = np.linalg.norm(drops.at[None, :, :].astype(np.float64) - lowest[:, None, :], axis=2)  # joints × places
@@ -207,15 +218,15 @@ def _model_points(drops: Drops, bodies: Bodies, rows: np.ndarray) -> np.ndarray:
     return bodies.a[j] + quat_rotate(bodies.rot[j], drops.at[rows].astype(np.float64))
 
 
-def _slide(drops: Drops, bodies: Bodies, film: np.ndarray, held: np.ndarray, down: np.ndarray, rules: DropRules,
-           dt: float) -> None:
+def _slide(drops: Drops, bodies: Bodies, film: np.ndarray, held: np.ndarray, fall: np.ndarray, down: np.ndarray,
+           rules: DropRules, dt: float) -> None:
     rows = np.flatnonzero(drops.joint >= 0)
     if not len(rows):
         return
     j = drops.joint[rows].astype(np.int64)
     body = (bodies.base[j], bodies.tip[j], bodies.across[j], bodies.thin[j], bodies.radius[j])
     here, way, _ = on_body(drops.at[rows].astype(np.float64), *body)
-    fall_way = quat_rotate(bodies.rot[j] * CONJUGATE, np.broadcast_to(down, (len(j), 3)))
+    fall_way = fall[j]
     pull = fall_way - (fall_way * way).sum(axis=1, keepdims=True) * way  # down along the surface (length: the slope)
     size = drops.size[rows].astype(np.float64)
     speed = rules.speed * np.clip((size - rules.pin) / rules.pin, 0.0, 1.0)
@@ -256,8 +267,9 @@ def _cross(drops: Drops, bodies: Bodies, rows: np.ndarray, end: np.ndarray, down
         return went
     point = _model_points(drops, bodies, rows)
     k = np.where(has, near, 0)
-    a = bodies.a[k] + quat_rotate(bodies.rot[k], bodies.base[k])
-    line = quat_rotate(bodies.rot[k], bodies.tip[k] - bodies.base[k])
+    base = bodies.base[k]
+    turned = quat_rotate(bodies.rot[k][:, :, None, :], np.stack([base, bodies.tip[k] - base], axis=2))  # one turn
+    a, line = bodies.a[k] + turned[:, :, 0], turned[:, :, 1]
     along = np.clip(((point[:, None, :] - a) * line).sum(axis=2) / np.maximum((line * line).sum(axis=2), 1e-12),
                     0.0, 1.0)
     gap = np.linalg.norm(point[:, None, :] - (a + along[..., None] * line), axis=2) - bodies.radius[k]
@@ -323,7 +335,7 @@ def _fall(drops: Drops, down: np.ndarray, dt: float, height_of) -> None:
     drops.joint[rows[gone]] = NO_DROP
 
 
-def _merge(drops: Drops, bodies: Bodies, down: np.ndarray) -> None:
+def _merge(drops: Drops, fall: np.ndarray) -> None:
     """Two drops on the same joint whose half spheres meet become one, where the lower one was (its water both)."""
     rows = np.flatnonzero(drops.joint >= 0)
     if len(rows) < 2:
@@ -336,7 +348,7 @@ def _merge(drops: Drops, bodies: Bodies, down: np.ndarray) -> None:
     if not len(first):
         return
     j = drops.joint[rows].astype(np.int64)
-    depth = (points * quat_rotate(bodies.rot[j] * CONJUGATE, np.broadcast_to(down, (len(j), 3)))).sum(axis=1)
+    depth = (points * fall[j]).sum(axis=1)
     for i, k in zip(first.tolist(), second.tolist()):
         a, b = int(rows[i]), int(rows[k])
         if drops.joint[a] < 0 or drops.joint[b] < 0:

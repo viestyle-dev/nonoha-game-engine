@@ -17,6 +17,7 @@ from nonoha_game_engine.drops import (
     DropRules,
     Drops,
     ends_of,
+    falls,
     lowest_points,
     move,
     on_body,
@@ -126,7 +127,7 @@ def test_water_is_kept_as_a_sliding_drop_takes_up_the_film_it_passes():
 def test_water_dripping_off_gathers_at_the_lowest_point_falls_and_is_gone_at_the_floor():
     bodies = column(1)
     drops = empty()
-    lowest = lowest_points(bodies, np.array([0]), DOWN)[0]
+    lowest = lowest_points(bodies, np.array([0]), falls(bodies.rot, DOWN))[0]
     assert lowest == pytest.approx([0.0, -0.35, 0.0])  # under the lower end's cap
     drip = np.array([1e-5])  # m² of full film a tick
     run(drops, bodies, np.zeros(1), 1, dripped=drip)
