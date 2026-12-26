@@ -158,7 +158,7 @@ no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](
 | Bytes | Type | Content |
 | --- | --- | --- |
 | 0 | `u32` | tick |
-| 4 | `u16` | format (4) |
+| 4 | `u16` | format (5) |
 | 6 | `u16` | rows N |
 | 8 | `f64` | time: `now` of the step, the time of `signals` |
 | 16 | rows | N rows, each 24 + 8 J bytes and the surface |
@@ -170,17 +170,18 @@ no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](
 | 6 | `u16` | joints J (`JointPose.count`) |
 | 8 | `f32[3]`, `u32` | how far the root joints stand off their rest places (`JointPose.root`), x y z in metres of the model's frame; 0 |
 | 24 | `i16[J, 4]` | each joint's rotation relative to its rest rotation, x y z w in steps of 1/32767, w 0 or more |
-| 24 + 8 J | `u8`, `u8`, `u16` | the surface: expressions E, dents D, wetness (steps of 1/65535) |
+| 24 + 8 J | `u8`, `u8`, `u16` | the surface: expressions E, dents D, wet joints W (J while any joint has water, else 0) |
 | 28 + 8 J | `u8[E]` | each expression's weight (steps of 1/255), in the order of the model entry's `expressions` |
-| 28 + 8 J + E | D × 12 bytes | each dent: joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm), depth `i16` (0.1 mm; below 0 it bulges) |
+| 28 + 8 J + E | `u8[W]`, `u8[W]` | each joint's `JointWater.film`, then each joint's `soak` (steps of 1/255) |
+| 28 + 8 J + E + 2 W | D × 12 bytes | each dent: joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm), depth `i16` (0.1 mm; below 0 it bulges) |
 | | | zeros to a multiple of 8 bytes |
 
 - Little endian. A row starts on a multiple of 8. It goes out at every publish step (the bundled sample model, 154
   joints, no surface: 1,272 bytes).
-- The surface comes from the entity's `Expressions` (`weight` f32[16]), `Wetness` (`value` f32) and `Dents`
-  ([world.md](world.md#articulation)) when the world has them; a world declares the first two (a scene's types:
-  `{"persist": true, "fields": {"weight": {"dtype": "f32", "shape": [16]}}}` and `{"persist": true, "fields":
-  {"value": {"dtype": "f32"}}}`). Only the dents that hold a joint are sent.
+- The surface comes from the entity's `Expressions` (`weight` f32[16]), `JointWater` ([world.md](world.md#water))
+  and `Dents` ([world.md](world.md#articulation)) when the world has them; a world declares the first (a scene's type:
+  `{"persist": true, "fields": {"weight": {"dtype": "f32", "shape": [16]}}}`). Only the dents that hold a joint are
+  sent. A dry entity sends no water (W 0): the bundled sample model wet on every joint adds 308 bytes.
 
 ## stats
 

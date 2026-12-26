@@ -1,0 +1,317 @@
+"""Water on the Articulated entities, joint by joint: ``Water`` (update).
+
+Water is poured along lines: each row of the input ``pour`` (f32[8]) is a line's origin x y z and direction x y z (the
+world's frame, as a viewer's line), the seconds it pours, and the stream's radius in metres (0: the property
+``radius``). While a line pours, each tick it puts ``rate`` square metres a second of water on the joints its stream
+meets first: each joint's touch body (``JointCapsules``, the capsule from ``base`` to ``tip`` as wide as ``radius``)
+that the stream enters within its own width of the first one it enters, the nearer the more. Water does not go through
+a body: what is behind the first bodies stays dry.
+
+Each joint holds two amounts of water (``JointWater``, 0..1 of what the joint's surface holds, the surface being the
+capsule's area):
+
+- ``film``: water lying on the surface. Above ``hold`` it runs: in ``run_s`` seconds the water above ``hold`` goes to
+  the joints next to it (its parent and its children) that are lower in the world, shared by how much lower they are;
+  where none is lower (a hand hanging down, the tip of a strand, a hem), it drips off: ``drip`` is the square metres a
+  second that leave the joint so. Amounts move as areas: a thin joint below a broad one fills fast. Film above 1 runs
+  on (or drips off) at once (a joint may be above 1 for the tick water comes to it). It dries to 1/e of itself in
+  ``film_dry_s``.
+- ``soak``: water taken in by what covers the joint (cloth, hair): only on the joints the model's entry names in
+  ``water.soak`` (parts of joint names or humanoid bone names), the film soaks in at 1/``soak_s`` of itself a second,
+  up to 1. It dries to 1/e of itself in ``soak_dry_s``.
+
+"Lower" is along the world's -Y, taken into each model's frame (``LocalToWorld``), of the capsules' middles. Water below 1e-4 is taken as none,
+so a dry joint is 0. The entity gets ``JointWater`` the first tick it has ``JointCapsules``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import ClassVar
+
+import numpy as np
+from nonoha_core.data_type import PropertyDataType, name_to_port_value_type
+from nonoha_core.node import NodeDoc
+from nonoha_core.port import PortValue, StaticTypeInputPort
+
+from .articulation import (
+    ARTICULATED,
+    CONJUGATE,
+    JOINT_CAPSULES,
+    MAX_JOINTS,
+    model_file,
+    quat_rotate,
+)
+from .ecs import World
+from .skeleton import read_joint_table
+from .step import PHASE_UPDATE
+from .system_node import SystemNode
+from .systems import Context
+from .touch import line_capsules
+
+POUR = {"origin": slice(0, 3), "dir": slice(3, 6), "seconds": 6, "radius": 7}  # where each value of a pour row is
+POUR_VALUES = 8
+MAX_POURS = 8  # lines pouring at once, at most (a new one takes the place of the one with the least left)
+NONE = 1e-4  # less water than this is none
+JOINT_WATER = {"persist": True, "fields": {"film": {"dtype": "f32", "shape": [MAX_JOINTS]},
+                                           "soak": {"dtype": "f32", "shape": [MAX_JOINTS]},
+                                           "drip": {"dtype": "f32", "shape": [MAX_JOINTS]}}}
+
+
+@dataclass
+class Pour:
+    """A line pouring water (the model's frames are taken each tick: the line is in the world's)."""
+
+    origin: np.ndarray
+    way: np.ndarray  # unit
+    left: float  # seconds
+    radius: float  # metres
+
+
+@dataclass(frozen=True)
+class Surfaces:
+    """An entity's joints as water sees them on one tick: each one's radius (n), area (n, m²; 0: it has no body, and
+    holds no water) and height (n, m along the world's up, of its capsule's middle; the model's frame)."""
+
+    radius: np.ndarray
+    area: np.ndarray
+    height: np.ndarray
+
+
+def surfaces(a: np.ndarray, rot: np.ndarray, base: np.ndarray, tip: np.ndarray, radius: np.ndarray,
+             up: np.ndarray) -> Surfaces:
+    """The joints' capsules of ``JointCapsules`` (a, rot: the joints' frames; base, tip: the line in each joint's frame;
+    radius), and ``up`` (the world's up in the model's frame). A joint is as high as its capsule's middle: water on a
+    head runs to the strands that hang from it, though they start above the head's joint."""
+    length = np.linalg.norm(tip - base, axis=1)
+    area = np.where(radius > 0.0, 2.0 * np.pi * radius * length + 4.0 * np.pi * radius**2, 0.0)
+    return Surfaces(radius, area, (a + quat_rotate(rot, (base + tip) * 0.5)) @ up)
+
+
+def up_in(turn: np.ndarray) -> np.ndarray:
+    """The world's up (+Y) in the frame turned by the unit rotation ``turn`` (x, y, z, w): the second row of its
+    matrix."""
+    x, y, z, w = (float(v) for v in turn)
+    return np.array([2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)])
+
+
+def capsule_ends(a: np.ndarray, rot: np.ndarray, base: np.ndarray, tip: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each capsule's line in the model's frame: from ``base`` to ``tip`` (the joint's frame) of each joint at ``a``,
+    turned by ``rot``."""
+    n = len(a)
+    ends = np.concatenate([a, a]) + quat_rotate(np.concatenate([rot, rot]), np.concatenate([base, tip]))
+    return ends[:n], ends[n:]
+
+
+def pour_shares(origin: np.ndarray, way: np.ndarray, ends: tuple[np.ndarray, np.ndarray], radius: np.ndarray,
+                width: float) -> np.ndarray:
+    """How the water of a stream (the line ``origin``, unit ``way``, ``width`` metres in radius; the model's frame)
+    is shared between the joints' capsules (``ends``: each one's line, n × 3 twice; ``radius``: n), summing to 1 (all
+    0 where it meets none): those it enters within ``width`` past the first it enters, the nearer the more."""
+    shares = np.zeros(len(radius))
+    has_body = radius > 0.0
+    if not has_body.any() or width <= 0.0:
+        return shares
+    enter = np.full(len(radius), np.inf)
+    enter[has_body] = line_capsules(origin, way, ends[0][has_body], ends[1][has_body], radius[has_body] + width)
+    first = float(enter.min())
+    if not np.isfinite(first):
+        return shares
+    near = np.clip(1.0 - (enter - first) / width, 0.0, 1.0)
+    near[~np.isfinite(enter)] = 0.0
+    return near / near.sum()
+
+
+def neighbours(parents: np.ndarray, has_body: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each pair of joints next to each other (a joint and its parent) that both have a body, both ways: (from, to).
+    Water does not run to a joint with no body (the end of a strand): it drips off the one above it."""
+    child = np.flatnonzero((parents >= 0) & has_body)
+    parent = parents[child]
+    child, parent = child[has_body[parent]], parent[has_body[parent]]
+    return np.concatenate([child, parent]), np.concatenate([parent, child])
+
+
+def run_down(film: np.ndarray, body: Surfaces, edges: tuple[np.ndarray, np.ndarray], hold: float,
+             part: float) -> tuple[np.ndarray, np.ndarray]:
+    """The film after ``part`` (0..1) of the water above ``hold``, and all above 1, has run to the lower joints next to
+    each joint, and the area of water (m²) each joint dripped off (where none next to it is lower)."""
+    n = len(film)
+    over = np.maximum(film - 1.0, 0.0)  # more than the surface holds: on at once
+    out = (over + np.maximum(np.minimum(film, 1.0) - hold, 0.0) * part) * body.area  # m²
+    start, end = edges
+    drop = body.height[start] - body.height[end]
+    lower = drop > 0.0
+    start, end, drop = start[lower], end[lower], drop[lower]
+    total = np.bincount(start, drop, n)
+    moved = np.bincount(end, out[start] * drop / np.maximum(total[start], 1e-12), n)
+    dripped = np.where(total > 0.0, 0.0, out)
+    held = body.area > 0.0
+    return np.where(held, film - (out - moved) / np.where(held, body.area, 1.0), 0.0), dripped
+
+
+def soak_in(film: np.ndarray, soak: np.ndarray, soaks: np.ndarray, part: float) -> tuple[np.ndarray, np.ndarray]:
+    """``part`` (0..1) of the film goes into the joints that soak (``soaks``, bools), as far as they take it (to 1)."""
+    taken = np.where(soaks, np.minimum(film * part, 1.0 - soak), 0.0)
+    return film - taken, soak + taken
+
+
+def dried(amount: np.ndarray, dt: float, dry_s: float) -> np.ndarray:
+    """``amount`` after ``dt`` seconds of drying to 1/e of itself in ``dry_s``, less than ``NONE`` taken as 0."""
+    amount = amount * np.exp(-dt / dry_s)
+    return np.where(amount < NONE, 0.0, amount)
+
+
+class WaterSystem(SystemNode):
+    """Pour water on the Articulated entities along lines; on each joint it lies, runs down, drips off, soaks into
+    what covers the joint and dries (JointWater)"""
+
+    NODE_TYPE = "Water"
+    PHASES = (PHASE_UPDATE,)
+    COMPONENTS: ClassVar[dict] = {"Articulated": ARTICULATED, "JointCapsules": JOINT_CAPSULES,
+                                  "JointWater": JOINT_WATER, "LocalToWorld": {}}
+    PROPERTIES: ClassVar[dict] = {
+        "rate": {"description": "Square metres a second of surface a pouring stream wets through",
+                 "data_type": "f64", "default_value": 0.3},
+        "radius": {"description": "Metres a stream is in radius, where its row gives 0", "data_type": "f64",
+                   "default_value": 0.05},
+        "hold": {"description": "The film (0..1 of what a surface holds) above which water runs down",
+                 "data_type": "f64", "default_value": 0.35},
+        "run_s": {"description": "Seconds the water above hold takes to run to the joints below (1/e of it left)",
+                  "data_type": "f64", "default_value": 0.4},
+        "soak_s": {"description": "Seconds the film takes to soak into what covers a joint that soaks (1/e left)",
+                   "data_type": "f64", "default_value": 3.0},
+        "film_dry_s": {"description": "Seconds the film takes to dry to 1/e of itself", "data_type": "f64",
+                       "default_value": 20.0},
+        "soak_dry_s": {"description": "Seconds the water soaked in takes to dry to 1/e of itself", "data_type": "f64",
+                       "default_value": 90.0},
+    }
+
+    @classmethod
+    def describe(cls, properties=None):
+        doc = super().describe(properties)
+        inputs = {**doc.inputs, "pour": f"f32[{POUR_VALUES}]: line origin x y z, line direction x y z (the world's "
+                                        "frame), seconds it pours, the stream's radius in metres (0: the property)"}
+        return NodeDoc(description=doc.description, category=doc.category, inputs=inputs, outputs=doc.outputs)
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.rate, self.radius, self.hold, self.run_s = 0.3, 0.05, 0.35, 0.4
+        self.soak_s, self.film_dry_s, self.soak_dry_s = 3.0, 20.0, 90.0
+        self._fresh: list[Pour] = []  # arrived since the last tick
+        self._pours: list[Pour] = []
+        self._joints: dict[int, tuple[np.ndarray, np.ndarray] | None] = {}  # model -> its parents and the joints that
+        # soak; None: not read
+        self._edges: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # model -> its joints next to each other (neighbours)
+        self._read_at: tuple = ()  # (world, epoch, resources_rev) the models were read for
+        port = StaticTypeInputPort("pour", [name_to_port_value_type(f"f32[{POUR_VALUES}]")])
+        port.subscribe(id(self), self._on_pour)
+        self.inputs["pour"] = port
+
+    def set_properties(self, properties: dict[str, PropertyDataType]):
+        now = {"rate": self.rate, "radius": self.radius, "hold": self.hold, "run_s": self.run_s, "soak_s": self.soak_s,
+               "film_dry_s": self.film_dry_s, "soak_dry_s": self.soak_dry_s}
+        values = {k: float(properties.get(k, v)) for k, v in now.items()}  # type: ignore[arg-type]  # data_type f64
+        if not (values["rate"] >= 0 and values["radius"] > 0 and 0 <= values["hold"] <= 1
+                and min(values[k] for k in ("run_s", "soak_s", "film_dry_s", "soak_dry_s")) > 0):
+            raise ValueError("rate must be 0 or more, hold 0 to 1, and radius and the seconds above 0")
+        self.rate, self.radius, self.hold, self.run_s = values["rate"], values["radius"], values["hold"], values["run_s"]
+        self.soak_s, self.film_dry_s, self.soak_dry_s = values["soak_s"], values["film_dry_s"], values["soak_dry_s"]
+        self.properties.update(properties)
+
+    def _on_pour(self, values: list[PortValue]):
+        if not values:
+            return
+        for row in np.asarray(values[0], dtype=np.float64).reshape(-1, POUR_VALUES):
+            way = row[POUR["dir"]]
+            size = float(np.linalg.norm(way))
+            seconds, radius = float(row[POUR["seconds"]]), float(row[POUR["radius"]])
+            if size > 1e-9 and seconds > 0.0 and np.isfinite(row).all():
+                self._fresh.append(Pour(row[POUR["origin"]].copy(), way / size, seconds,
+                                        radius if radius > 0.0 else self.radius))
+
+    def run(self, world: World, ctx: Context) -> None:
+        pours = sorted(self._pours + self._fresh, key=lambda p: p.left, reverse=True)[:MAX_POURS]
+        self._fresh = []
+        bodies = world.view("Articulated", "JointCapsules", "LocalToWorld")
+        bodies = bodies[world.col("JointCapsules", "count")[bodies] > 0]
+        lacking = world.ids(bodies)[~world.has("JointWater")[bodies]]
+        if len(lacking):
+            world.add(lacking, "JointWater")
+        self._read_models(world, ctx, bodies)
+        dt = max(float(ctx.dt), 0.0)
+        for row in bodies.tolist():
+            self._step(world, row, pours, dt)
+        for p in pours:
+            p.left -= dt
+        self._pours = [p for p in pours if p.left > 1e-9]
+
+    def _step(self, world: World, row: int, pours: list[Pour], dt: float) -> None:
+        model = int(world.col("Articulated", "model")[row])
+        joints = self._joints.get(model)
+        n = int(world.col("JointCapsules", "count")[row])
+        if joints is None or len(joints[0]) != n:
+            return
+        film_of, soak_of, drip_of = (world.col("JointWater", field)[row, :n] for field in ("film", "soak", "drip"))
+        if not pours and not film_of.any() and not soak_of.any():  # dry: nothing to do
+            if drip_of.any():
+                drip_of[:] = 0.0
+            return
+        parents, soaks = joints
+        turn = world.col("LocalToWorld", "rot")[row].astype(np.float64)
+        pos = world.col("LocalToWorld", "pos")[row].astype(np.float64)
+        scale = max(float(world.col("LocalToWorld", "scale")[row, 0]), 1e-9)
+        back = turn * CONJUGATE
+        a, rot, base, tip, radius = (world.col("JointCapsules", field)[row, :n].astype(np.float64)
+                                     for field in ("a", "rot", "base", "tip", "radius"))
+        body = surfaces(a, rot, base, tip, radius, up_in(turn))
+        edges = self._edges.get(model)
+        if edges is None:
+            edges = self._edges[model] = neighbours(parents, body.area > 0.0)
+        film, soak = film_of.astype(np.float64), soak_of.astype(np.float64)
+        if pours:
+            ends = capsule_ends(a, rot, base, tip)
+            held = np.where(body.area > 0.0, body.area, 1.0)
+            for p in pours:
+                shares = pour_shares(quat_rotate(back, p.origin - pos) / scale, quat_rotate(back, p.way), ends, radius,
+                                     p.radius / scale)
+                film += shares * self.rate * min(p.left, dt) / scale**2 / held
+        film, dripped = run_down(film, body, edges, self.hold, 1.0 - float(np.exp(-dt / self.run_s)))
+        if soaks.any():
+            film, soak = soak_in(film, soak, soaks, 1.0 - float(np.exp(-dt / self.soak_s)))
+        film_of[:] = dried(film, dt, self.film_dry_s)
+        soak_of[:] = dried(soak, dt, self.soak_dry_s)
+        drip_of[:] = dripped * scale**2 / dt if dt > 0.0 else 0.0
+
+    def _read_models(self, world: World, ctx: Context, bodies: np.ndarray) -> None:
+        """Read the joints of each model of ``bodies`` not read yet (once per reading of the resource table): the
+        parents, in the joints' order of ``JointCapsules`` (``read_joint_table``), and the joints its entry's
+        ``water.soak`` names."""
+        at = (ctx.world_id, ctx.epoch, ctx.resources_rev)
+        if at != self._read_at:
+            self._read_at = at
+            self._joints.clear()
+            self._edges.clear()
+        for model in set(world.col("Articulated", "model")[bodies].tolist()) - self._joints.keys():
+            joints = None
+            try:
+                entry = ctx.resources["model_defs"][int(model)]
+                parts = soak_parts(entry.get("water", {}))
+                table = read_joint_table(model_file(ctx, int(model)))
+                bone_of = {j: bone for bone, j in table.humanoid.items()}
+                soaks = np.array([any(part in name or part in bone_of.get(i, "") for part in parts)
+                                  for i, name in enumerate(table.names)], dtype=bool)
+                joints = (np.array(table.parents, dtype=np.int64), soaks)
+            except (OSError, ValueError, KeyError) as e:
+                self._warn_once(f"model {model}", "model %d's joints are not read (it stays dry): %s", model, e)
+            self._joints[int(model)] = joints
+
+
+def soak_parts(water) -> tuple[str, ...]:
+    """The parts of joint names of a model entry's ``water`` (a dict with ``soak``, a list of names) whose joints
+    soak; ValueError for another form."""
+    if not isinstance(water, dict) or set(water) - {"soak"}:
+        raise ValueError("'water' is a dict of 'soak'")
+    parts = water.get("soak", [])
+    if not (isinstance(parts, list) and all(isinstance(s, str) and s for s in parts)):
+        raise ValueError("'water.soak' must be a list of names")
+    return tuple(parts)

@@ -50,6 +50,7 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `Viewers` | update | Keeps an entity per viewer of the pages (the input `viewer`) ([below](#viewers-and-touches)) |
 | `RayHit` | update | Touches the `Articulated` entities with the pressing viewers' lines ([below](#viewers-and-touches)) |
 | `Gaze` | update | Turns the neck, head and eyes of the `Articulated` entities with `Gaze` toward a viewer ([below](#gaze)) |
+| `Water` | update | Pours water on the `Articulated` entities along lines; it lies on each joint, runs down, drips off, soaks in and dries ([below](#water)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -451,6 +452,30 @@ An entity looks at a viewer by turns on top of its targets, solved with the rest
 - The turns are in the model's frame ([Articulation](#articulation)). A model without a humanoid `head` does not look
   (said once).
 - Choose whom to look at between a `Query` and a `Write` (for example the viewer of a contact), before `Gaze`.
+
+### Water
+
+Water lies on an entity joint by joint, and runs, drips, soaks in and dries there ([`water.py`](../nonoha_game_engine/water.py)).
+
+- `Water` (update, after `Articulation`: it reads the `JointCapsules` of the tick) takes lines that pour on its input
+  `pour` (f32[8] a row: origin x y z and direction x y z in the world's frame, as a viewer's line; the seconds it pours;
+  the stream's radius in metres, 0: the property `radius`, 0.05). Up to 8 lines pour at once.
+- While a line pours, it puts `rate` (0.3) square metres a second of water on the joints whose capsules it enters
+  first: those it enters within its radius past the first, the nearer the more. What is behind them stays dry.
+- Each joint holds `JointWater`: `film` (water on the surface) and `soak` (water taken in), both 0..1 of what the
+  joint's surface (its capsule's area) holds, and `drip` (square metres a second that left the joint this tick).
+  - Film above `hold` (0.35) runs, 1/e of it left after `run_s` (0.4) seconds, to the joints next to it (parent and
+    children) whose places are lower along the world's -Y, shared by how much lower; above 1 it runs at once. Where
+    none is lower, it drips off. Water moves as areas, so a thin joint fills fast. A joint with no body (radius 0, the
+    end of a strand) holds none: the one above it drips. A joint is as high as its capsule's middle, so water on a
+    head runs to the strands that hang from it.
+  - On the joints the model's entry names in `water.soak` (parts of joint or humanoid bone names: what cloth or hair
+    covers), the film soaks in, 1/e left after `soak_s` (3) seconds, up to 1.
+  - Film dries to 1/e of itself in `film_dry_s` (20) seconds, soak in `soak_dry_s` (90); below 0.0001 it is 0.
+- `JointWater` is kept with the world (`persist`). `PoseBundle` sends `film` and `soak` of each joint while any joint
+  of the entity is wet ([delivery.md](delivery.md#pose)).
+- A model entry's `water` is `{"soak": [names]}`; another form, or a model whose joints are not read, stays dry (said
+  once).
 
 ## Files: scenes, prefabs, clips and the resource table
 

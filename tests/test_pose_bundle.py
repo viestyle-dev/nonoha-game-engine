@@ -32,7 +32,6 @@ from nonoha_game_engine.pose_bundle import (
     ROOT,
     ROW,
     SURFACE,
-    WETNESS,
     PoseBundleNode,
     Surface,
     pose_bundle,
@@ -42,6 +41,7 @@ from nonoha_game_engine.schema import SCHEMA
 from nonoha_game_engine.skeleton import joint_table
 from nonoha_game_engine.step import PHASE_PUBLISH, PHASE_UPDATE, make_step
 from nonoha_game_engine.systems import Context
+from nonoha_game_engine.water import JOINT_WATER
 
 FIXTURES = Path(__file__).parent / "js" / "fixtures" / "pose"
 HALF = math.sqrt(0.5)
@@ -49,12 +49,13 @@ HALF = math.sqrt(0.5)
 
 def fixture_bundle() -> bytes:
     """Two rows: a turn of 90° about z beside the identity, its root 12, -34 and 5.6 mm off its rest place, with two
-    expressions, a quarter wet and a dent (one that bulges, one that sinks); then a -q and a row of zeros (both read as
-    w >= 0), its root in place, with no surface."""
+    expressions, water on its joints (film 0.5 and 1, soak 0 and 0.25) and a dent (one that bulges, one that sinks);
+    then a -q and a row of zeros (both read as w >= 0), its root in place, with no surface (dry)."""
     return pose_bundle(7, 1.25, [3, (1 << 20) | 5], [0, 1],
                        [np.array([[0, 0, HALF, HALF], [0, 0, 0, 1]]),
                         np.array([[0, -HALF, 0, -HALF], [0, 0, 0, 0], [0.5, 0.5, 0.5, 0.5]])],
-                       [Surface([1.0, 0.5], 0.25, [(1, [0.01, -0.02, 0.003], 0.04, 0.0015), (0, [0, 0, 0], 0.03, -0.0002)]),
+                       [Surface([1.0, 0.5], [0.5, 1.0], [0.0, 0.25],
+                                [(1, [0.01, -0.02, 0.003], 0.04, 0.0015), (0, [0, 0, 0], 0.03, -0.0002)]),
                         Surface()],
                        [[0.012, -0.034, 0.0056], [0.0, 0.0, 0.0]])
 
@@ -76,12 +77,14 @@ def test_the_bundle_has_a_head_and_a_row_per_entity_with_its_surface():
     assert ROW.unpack_from(bundle, HEAD.size) == (3, 0, 2)
     assert ROOT.unpack_from(bundle, HEAD.size + ROW.size) == pytest.approx((0.012, -0.034, 0.0056, 0), abs=1e-7)  # less than a mm is kept
     surface = HEAD.size + ROW.size + ROOT.size + 2 * 8
-    assert SURFACE.unpack_from(bundle, surface) == (2, 2, 16384)
+    assert SURFACE.unpack_from(bundle, surface) == (2, 2, 2)  # 2 expressions, 2 dents, water on its 2 joints
     assert bundle[surface + SURFACE.size:surface + SURFACE.size + 2] == bytes([255, 128])
-    dents = surface + SURFACE.size + 2
+    water = surface + SURFACE.size + 2
+    assert bundle[water:water + 4] == bytes([128, 255, 0, 64])  # each joint's film, then each joint's soak
+    dents = water + 4
     assert DENT_ROW.unpack_from(bundle, dents) == (1, 10, -20, 3, 40, 15)
     assert DENT_ROW.unpack_from(bundle, dents + DENT_ROW.size) == (0, 0, 0, 0, 30, -2)
-    second = surface + 32  # 4 + 2 + 2 × 12 = 30, padded to 32
+    second = surface + 40  # 4 + 2 + 4 + 2 × 12 = 34, padded to 40
     assert ROW.unpack_from(bundle, second) == ((1 << 20) | 5, 1, 3)
     assert ROOT.unpack_from(bundle, second + ROW.size) == (0, 0, 0, 0)
     assert SURFACE.unpack_from(bundle, second + ROW.size + ROOT.size + 3 * 8) == (0, 0, 0)
@@ -142,7 +145,7 @@ def test_node_sends_the_poses_then_the_step(world_entry):
         at += ROW.size + ROOT.size
         by_id[entity] = (model, root, np.frombuffer(bundle, "<i2", count * 4, at).reshape(count, 4).tolist())
         at += count * 8
-        assert SURFACE.unpack_from(bundle, at) == (0, 0, 0)  # the world has no Expressions, Wetness or Dents
+        assert SURFACE.unpack_from(bundle, at) == (0, 0, 0)  # the world has no Expressions, JointWater or Dents
         at += 8
     assert at == len(bundle)
     model, root, rot = by_id[int(a)]
@@ -175,16 +178,19 @@ def test_node_does_not_run_on_a_world_without_the_types():
         worlds.drop(world_id, entry)
 
 
-def test_node_sends_the_expressions_wetness_and_dents_the_world_has(world_entry, caplog):
+def test_node_sends_the_expressions_water_and_dents_the_world_has(world_entry, caplog):
     world_id, entry = world_entry
     world = entry.world
     world.register("Expressions", EXPRESSIONS)
-    world.register("Wetness", WETNESS)
+    world.register("JointWater", JOINT_WATER)
     world.register("Dents", DENTS)
     a = world.create()
     world.add(a, "Articulated", model=0)
     world.add(a, "Expressions", weight=[0.0, 1.0] + [0.0] * (MAX_EXPRESSIONS - 2))
-    world.add(a, "Wetness", value=0.5)
+    world.col("JointPose", "count")[world.indices(a)] = 2
+    film, soak = [0.0] * MAX_JOINTS, [0.0] * MAX_JOINTS
+    film[0], film[1], soak[1], film[2] = 0.5, 1.0, 0.25, 1.0  # the third joint is not the row's: not sent
+    world.add(a, "JointWater", film=film, soak=soak)
     joint: list[int] = [-1] * MAX_DENTS
     point: list[list[float]] = [[0.0, 0.0, 0.0]] * MAX_DENTS
     radius: list[float] = [0.0] * MAX_DENTS
@@ -193,10 +199,12 @@ def test_node_sends_the_expressions_wetness_and_dents_the_world_has(world_entry,
     joint[MAX_FORCES], point[MAX_FORCES], radius[MAX_FORCES], depth[MAX_FORCES] = 5, [0.0, 0.01, 0.0], 0.04, 0.007  # a grab's
     world.add(a, "Dents", joint=joint, point=point, radius=radius, depth=depth)
     bundle = np.asarray(publish(PoseBundleNode("pose"), world_id, entry, 1, 0.0)[0][1][0]).tobytes()
-    at = HEAD.size + ROW.size + ROOT.size  # no joints yet
-    assert SURFACE.unpack_from(bundle, at) == (MAX_EXPRESSIONS, 2, 32768)
+    at = HEAD.size + ROW.size + ROOT.size + 2 * 8  # two joints
+    assert SURFACE.unpack_from(bundle, at) == (MAX_EXPRESSIONS, 2, 2)
     assert bundle[at + SURFACE.size:at + SURFACE.size + 2] == bytes([0, 255])
-    first = at + SURFACE.size + MAX_EXPRESSIONS
+    water = at + SURFACE.size + MAX_EXPRESSIONS
+    assert bundle[water:water + 4] == bytes([128, 255, 0, 64])  # film of each joint, then soak of each
+    first = water + 4
     assert DENT_ROW.unpack_from(bundle, first) == (2, 1, 2, 3, 40, 50)
     assert DENT_ROW.unpack_from(bundle, first + DENT_ROW.size) == (5, 0, 10, 0, 40, 70)
 
@@ -204,10 +212,10 @@ def test_node_sends_the_expressions_wetness_and_dents_the_world_has(world_entry,
 def test_node_does_not_read_a_type_of_another_form_and_warns_once(world_entry, caplog):
     world_id, entry = world_entry
     world = entry.world
-    world.register("Wetness", {"fields": {"value": {"dtype": "u8"}}})
+    world.register("JointWater", {"fields": {"film": {"dtype": "u8", "shape": [MAX_JOINTS]}}})
     a = world.create()
     world.add(a, "Articulated", model=0)
-    world.add(a, "Wetness", value=3)
+    world.add(a, "JointWater", film=[3] * MAX_JOINTS)
     node = PoseBundleNode("pose")
     for tick in (1, 2):
         bundle = np.asarray(publish(node, world_id, entry, tick, 0.0)[0][1][0]).tobytes()
