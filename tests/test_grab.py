@@ -16,6 +16,7 @@ from test_articulation import (  # noqa: F401  # world_of: a fixture
 )
 
 from nonoha_game_engine.articulation import (
+    GRAB_LIGHT,
     GRAB_REACH,
     GRAB_TURNERS,
     ArticulationSystem,
@@ -131,6 +132,86 @@ def test_a_grab_turns_only_the_joints_above_it_within_their_limits_and_its_turns
         assert solver.reach.turning
         solver.reach.aim(targets, solver.pose(), root, [])
         assert not solver.reach.turning
+
+
+def two_finger_doc() -> dict:
+    """``arm_doc`` with a second finger on the left hand (``leftMiddleProximal``, 2 cm before the index finger)."""
+    doc = arm_doc()
+    nodes = doc["nodes"]
+    nodes[6]["children"].append(len(nodes))
+    nodes.append({"name": "Middle.L", "translation": [0.06, 0.0, 0.02]})
+    doc["skins"][0]["joints"] = list(range(len(nodes)))
+    doc["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"]["leftMiddleProximal"] = {"node": len(nodes) - 1}
+    return doc
+
+
+FINGER_POINT = np.array([0.02, 0.0, 0.0])  # 2 cm out along the left index finger
+
+
+def changed_by(solver: Solver, targets: np.ndarray, joint: int, point: np.ndarray, move: np.ndarray) -> set[int]:
+    """The joints whose targets one pass of a grab of ``point`` of ``joint`` by a finger ``move`` off it changes."""
+    root = solver.root()
+    finger = solver.reach.reached(targets, root, joint, point) + move
+    out = solver.reach.aim(targets, solver.pose(), root, [(0, joint, point, finger)])
+    return set(np.flatnonzero(np.any(np.abs(out - targets) > 1e-9, axis=1)).tolist())
+
+
+def test_a_grab_of_a_finger_turns_what_a_grab_of_its_hand_turns_and_the_fingers_keep_their_targets():
+    """A finger's joint carries too little to move the arm (``GRAB_LIGHT``): a grab of the index finger turns the hand
+    and the joints above it as high as a grab of the hand does (up to the chest), and the finger and the hand's other
+    finger keep their targets (turned, the finger only bent into its limits; kept in the model's frame, the other
+    finger swung against the hand)."""
+    body = Body(joint_table(two_finger_doc()), BodyValues.read({"limits": True}))
+    hand, index, middle, chest = (body.joint_of[b] for b in ("leftHand", "leftIndexProximal", "leftMiddleProximal",
+                                                             "chest"))
+    assert body.carried[index] < GRAB_LIGHT * body.carried.max() <= body.carried[hand]
+    targets = np.zeros((body.size, 4))
+    targets[:, 3] = 1.0
+    for move in (np.array([-0.1, 0.0, 0.15]), np.array([0.0, 0.2, 0.05])):  # before, up
+        by_hand = changed_by(Solver(body, HZ), targets, hand, HAND_POINT, move)
+        by_finger = changed_by(Solver(body, HZ), targets, index, FINGER_POINT, move)
+        assert chest in by_finger
+        assert not {index, middle} & by_finger
+        assert by_finger == by_hand
+
+
+def test_a_light_joint_with_no_limits_is_turned_by_its_grab():
+    """A light joint with no limits (a lock of hair on springs) bends toward the finger as before: only a light joint
+    with limits keeps its target; the other finger, hung on the grab's way below the deepest joint turned, goes with
+    the hand."""
+    body = Body(joint_table(two_finger_doc()), BodyValues.read({}))
+    index, middle = body.joint_of["leftIndexProximal"], body.joint_of["leftMiddleProximal"]
+    targets = np.zeros((body.size, 4))
+    targets[:, 3] = 1.0
+    by_finger = changed_by(Solver(body, HZ), targets, index, FINGER_POINT, np.array([-0.1, 0.0, 0.15]))
+    assert index in by_finger
+    assert middle not in by_finger
+
+
+def finger_at(solver: Solver, joint: int, point: np.ndarray) -> np.ndarray:
+    positions, rotations = solver.frames()
+    return positions[joint] + quat_rotate(rotations[joint], point)
+
+
+def test_a_pulled_finger_brings_the_hand_the_arm_and_the_chest_as_a_pulled_hand_does():
+    """Over ticks, a finger pulled 15 cm forward and 10 cm out comes within 2 cm of where it is drawn, the chest turns
+    toward it as for a grab of the hand, the finger keeps the bend its target gives it, and all go back when let go."""
+    body = Body(joint_table(two_finger_doc()), BodyValues.read({"limits": True}))
+    hand, index, chest = body.joint_of["leftHand"], body.joint_of["leftIndexProximal"], body.joint_of["chest"]
+    move = np.array([-0.1, 0.0, 0.15])
+    turned = {}
+    for joint, point in ((hand, HAND_POINT), (index, FINGER_POINT)):
+        solver = Solver(body, HZ)
+        rest = finger_at(grab_run(0.5, None, solver, joint, point), joint, point)
+        grab_run(1.5, rest + move, solver, joint, point)
+        assert np.linalg.norm(finger_at(solver, joint, point) - (rest + move)) < 0.02
+        turned[joint] = angle(solver.pose()[chest])
+        if joint == index:
+            assert angle(solver.pose()[index]) < 2.0  # degrees: as its target (straight) has it
+        grab_run(3.0, None, solver, joint, point)
+        assert np.linalg.norm(finger_at(solver, joint, point) - rest) < 0.01
+        assert solver.resets == 0
+    assert turned[index] > 0.5 * turned[hand] > 0.0
 
 
 def test_the_node_takes_the_grabs_of_the_entity(world_of):  # noqa: F811  # the fixture of test_articulation

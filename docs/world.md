@@ -246,7 +246,9 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   read ([`joint_constraints.py`](../nonoha_game_engine/joint_constraints.py)).
 - Grabs: a finger holds a point of a joint's body (`JointGrabs`, written at every tick it holds; taken off, it lets go).
   The targets of the grabbed joint and of up to 4 joints above it (not a root nor a constrained joint) are turned to
-  bring the point toward the finger. A point of a joint a node constraint swings is held on the joint it follows
+  bring the point toward the finger. A joint with limits that carries less than 0.1% of what the root carries (a
+  finger's, `GRAB_LIGHT`) is not turned: it keeps its target, so a grab of a finger turns what a grab of its hand
+  turns. The limbs hung on the deepest joint turned (the hand's other fingers) go with it. A point of a joint a node constraint swings is held on the joint it follows
   (`Body.follows`: an aim's source's parent, a rotation's source; through the rolls above it), fixed in that joint's
   frame where it was when the grab took it: a twist bone or a sleeve hung under the shoulder and swung by the upper arm
   turns the upper arm. Only an aim or a rotation within 1% of the model's size of the joint it follows (a VRM's sleeve

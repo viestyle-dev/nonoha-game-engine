@@ -203,6 +203,8 @@ MAX_GRABS = 2
 GRAB_REACH = 0.3  # metres a grab's point is drawn toward at most: a finger farther off draws it as from this far
 FOLLOW_NEAR = 0.01  # a constrained joint within this part of the model's size of the joint it follows is held on it
 GRAB_TURNERS = 5  # joints at most a grab turns toward its finger: the grabbed one and those above it, not a root
+GRAB_LIGHT = 0.001  # the share of what the root carries under which a joint with limits (a finger's) is not turned by a
+# grab: it keeps its target and the joints above it turn, so a grab of a finger turns what a grab of its hand turns
 GRAB_PASSES = 1  # passes of those turns in a tick: each tick goes on from the turns of the tick before
 GRAB_GIVE = 0.6  # the part of the way to the finger a pass goes: the ticks' passes reach it
 GRAB_EVEN = 0.01  # the damping of a pass's least squares, a share of its matrix's mean diagonal: no turn grows large
@@ -1483,7 +1485,9 @@ class GrabReach:
     passes a tick reach the finger over the ticks. A humanoid limb hung on a turned joint off the grab's way (the other
     arm, the neck on a chest the grab leans) keeps the turn in the model's frame the targets written give it, against
     the joint it hangs on as solved: it hangs as it did, not swung with the chest the grab and the body's weight lean.
-    In floats: a few joints a tick cost less than in numpy."""
+    A grab of a finger turns what a grab of its hand turns (``GRAB_LIGHT``): a finger's joints, too light to move what
+    is above them, keep their targets (turned, they only jerked into their limits) and the hand's other fingers go
+    with it. In floats: a few joints a tick cost less than in numpy."""
 
     def __init__(self, body: Body, limits: JointLimits | None):
         self.body = body
@@ -1494,6 +1498,7 @@ class GrabReach:
         self._rest = [_quat(row) for row in body.rest]
         self._offsets = [_vec(row) for row in body.offsets.tolist()]
         self._weights = np.maximum(body.carried, 1e-6).tolist()
+        self._light = GRAB_LIGHT * float(body.carried.max())  # what the root carries: the whole body
         self._chains: dict[int, GrabChain] = {}
         self._turns: dict[tuple[int, int], list[Quat]] = {}  # (slot, joint) -> its turners' turns on the written targets
 
@@ -1505,10 +1510,13 @@ class GrabReach:
             while body.parents[path[-1]] >= 0:
                 path.append(int(body.parents[path[-1]]))
             path.reverse()
-            turners = [n for n in range(len(path) - 1, 0, -1) if path[n] in self._turned][:GRAB_TURNERS]
+            turners = [n for n in range(len(path) - 1, 0, -1) if path[n] in self._turned
+                       and not (self._weights[path[n]] < self._light and path[n] in self._rows)][:GRAB_TURNERS]
             on_path = set(path)
             top = min(turners) if turners else len(path)
-            branches = [(n, c) for n in range(top, len(path) - 1)
+            low = max(turners) if turners else len(path)  # what hangs on the deepest joint turned (a hand's other
+            # fingers by the one grabbed) goes with it
+            branches = [(n, c) for n in range(top, low)
                         for c in np.flatnonzero(body.parents == path[n]).tolist()
                         if c not in on_path and c in self._turned and body.kind[c] == KINDS.index("humanoid")]
             self._chains[joint] = GrabChain(path, turners, branches)
