@@ -18,7 +18,11 @@ capsule's area):
   ``film_dry_s``.
 - ``soak``: water taken in by what covers the joint (cloth, hair): only on the joints the model's entry names in
   ``water.soak`` (parts of joint names or humanoid bone names), the film soaks in at 1/``soak_s`` of itself a second,
-  up to 1. It dries to 1/e of itself in ``soak_dry_s``.
+  up to 1. What soaks also wicks: a joint that soaks draws water from each joint next to it that is wetter (that
+  one's soak where it soaks too, its film where it does not: the scalp under the hair, the skin at a hem), whatever
+  their heights, 1/e of the difference left in ``wick_s``. So water spreads along a strand and through cloth, and the
+  hair over a wet head takes it in though it lies above the head's middle. It dries to 1/e of itself in
+  ``soak_dry_s``.
 
 "Lower" is along the world's -Y, taken into each model's frame (``LocalToWorld``), of the capsules' middles. Water below 1e-4 is taken as none,
 so a dry joint is 0. The entity gets ``JointWater`` the first tick it has ``JointCapsules``.
@@ -155,6 +159,31 @@ def soak_in(film: np.ndarray, soak: np.ndarray, soaks: np.ndarray, part: float) 
     return film - taken, soak + taken
 
 
+def wick(film: np.ndarray, soak: np.ndarray, soaks: np.ndarray, area: np.ndarray,
+         edges: tuple[np.ndarray, np.ndarray], part: float) -> tuple[np.ndarray, np.ndarray]:
+    """The film and soak after each joint that soaks (``soaks``, bools) has drawn ``part`` (0..1) of the difference
+    from each joint next to it (``edges``) that is wetter: that one's soak where it soaks too, its film where it does
+    not. Amounts move as areas (``area``, m²; each pair toward the same amount); where a giver's pairs together would
+    take more than ``part`` of what it has, each takes less by the same factor, so none gives more than it has. None
+    soaks above 1."""
+    n = len(film)
+    start, end = edges
+    into = soaks[end]
+    start, end = start[into], end[into]
+    if not len(start):
+        return film, soak
+    giver = np.where(soaks[start], soak[start], film[start])
+    a, b = area[start], area[end]
+    moved = part * np.maximum(giver - soak[end], 0.0) * a * b / (a + b)  # m², toward the same amount
+    asked = np.bincount(start, moved, n)
+    has = part * np.where(soaks, soak, film) * area
+    moved *= np.minimum(1.0, has / np.maximum(asked, 1e-30))[start]
+    held = np.where(area > 0.0, area, 1.0)
+    out = np.bincount(start, moved, n) / held
+    got = np.bincount(end, moved, n) / held
+    return film - np.where(soaks, 0.0, out), np.minimum(soak - np.where(soaks, out, 0.0) + got, 1.0)
+
+
 def dried(amount: np.ndarray, dt: float, dry_s: float) -> np.ndarray:
     """``amount`` after ``dt`` seconds of drying to 1/e of itself in ``dry_s``, less than ``NONE`` taken as 0."""
     amount = amount * np.exp(-dt / dry_s)
@@ -184,6 +213,8 @@ class WaterSystem(SystemNode):
                        "default_value": 20.0},
         "soak_dry_s": {"description": "Seconds the water soaked in takes to dry to 1/e of itself", "data_type": "f64",
                        "default_value": 90.0},
+        "wick_s": {"description": "Seconds a joint that soaks takes to draw the water of a wetter joint next to it "
+                             "(1/e of the difference left)", "data_type": "f64", "default_value": 2.0},
     }
 
     @classmethod
@@ -196,7 +227,7 @@ class WaterSystem(SystemNode):
     def __init__(self, name: str):
         super().__init__(name)
         self.rate, self.radius, self.hold, self.run_s = 0.3, 0.05, 0.35, 0.4
-        self.soak_s, self.film_dry_s, self.soak_dry_s = 3.0, 20.0, 90.0
+        self.soak_s, self.film_dry_s, self.soak_dry_s, self.wick_s = 3.0, 20.0, 90.0, 2.0
         self._fresh: list[Pour] = []  # arrived since the last tick
         self._pours: list[Pour] = []
         self._joints: dict[int, tuple[np.ndarray, np.ndarray] | None] = {}  # model -> its parents and the joints that
@@ -209,13 +240,14 @@ class WaterSystem(SystemNode):
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         now = {"rate": self.rate, "radius": self.radius, "hold": self.hold, "run_s": self.run_s, "soak_s": self.soak_s,
-               "film_dry_s": self.film_dry_s, "soak_dry_s": self.soak_dry_s}
+               "film_dry_s": self.film_dry_s, "soak_dry_s": self.soak_dry_s, "wick_s": self.wick_s}
         values = {k: float(properties.get(k, v)) for k, v in now.items()}  # type: ignore[arg-type]  # data_type f64
         if not (values["rate"] >= 0 and values["radius"] > 0 and 0 <= values["hold"] <= 1
-                and min(values[k] for k in ("run_s", "soak_s", "film_dry_s", "soak_dry_s")) > 0):
+                and min(values[k] for k in ("run_s", "soak_s", "film_dry_s", "soak_dry_s", "wick_s")) > 0):
             raise ValueError("rate must be 0 or more, hold 0 to 1, and radius and the seconds above 0")
         self.rate, self.radius, self.hold, self.run_s = values["rate"], values["radius"], values["hold"], values["run_s"]
         self.soak_s, self.film_dry_s, self.soak_dry_s = values["soak_s"], values["film_dry_s"], values["soak_dry_s"]
+        self.wick_s = values["wick_s"]
         self.properties.update(properties)
 
     def _on_pour(self, values: list[PortValue]):
@@ -278,6 +310,7 @@ class WaterSystem(SystemNode):
         film, dripped = run_down(film, body, edges, self.hold, 1.0 - float(np.exp(-dt / self.run_s)))
         if soaks.any():
             film, soak = soak_in(film, soak, soaks, 1.0 - float(np.exp(-dt / self.soak_s)))
+            film, soak = wick(film, soak, soaks, body.area, edges, 1.0 - float(np.exp(-dt / self.wick_s)))
         film_of[:] = dried(film, dt, self.film_dry_s)
         soak_of[:] = dried(soak, dt, self.soak_dry_s)
         drip_of[:] = dripped * scale**2 / dt if dt > 0.0 else 0.0

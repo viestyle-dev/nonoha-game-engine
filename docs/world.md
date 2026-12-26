@@ -471,6 +471,10 @@ Water lies on an entity joint by joint, and runs, drips, soaks in and dries ther
     head runs to the strands that hang from it.
   - On the joints the model's entry names in `water.soak` (parts of joint or humanoid bone names: what cloth or hair
     covers), the film soaks in, 1/e left after `soak_s` (3) seconds, up to 1.
+  - A joint that soaks wicks: it draws water from each joint next to it that is wetter (that one's `soak` where it
+    soaks too, its `film` where it does not), whatever their heights, 1/e of the difference left after `wick_s` (2)
+    seconds. Water spreads along a strand and through cloth, and the hair over a wet head takes it in. A joint
+    gives no more than that part of what it has, however many joints draw from it.
   - Film dries to 1/e of itself in `film_dry_s` (20) seconds, soak in `soak_dry_s` (90); below 0.0001 it is 0.
 - `JointWater` is kept with the world (`persist`). `PoseBundle` sends `film` and `soak` of each joint while any joint
   of the entity is wet ([delivery.md](delivery.md#pose)).

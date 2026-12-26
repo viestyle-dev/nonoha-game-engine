@@ -1,5 +1,5 @@
 """Water: water poured along a line lies on the joints it meets first, runs down to the lower joints, drips off the
-lowest, soaks into the joints the model's entry names, and dries (water.py)."""
+lowest, soaks into the joints the model's entry names, wicks between them, and dries (water.py)."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from nonoha_game_engine.water import (
     soak_in,
     soak_parts,
     up_in,
+    wick,
 )
 
 DT = 1 / 60
@@ -101,6 +102,48 @@ def test_film_soaks_only_into_the_joints_that_soak_and_to_one_at_most():
     film, soak = soak_in(np.array([0.8, 0.8, 0.8]), np.array([0.0, 0.0, 0.9]), np.array([False, True, True]), 0.5)
     assert film.tolist() == pytest.approx([0.8, 0.4, 0.7])
     assert soak.tolist() == pytest.approx([0.0, 0.4, 1.0])
+
+
+def held_water(film, soak, area) -> float:
+    """The square metres of water on and in the joints."""
+    return float(((np.asarray(film) + np.asarray(soak)) * area).sum())
+
+
+def test_hair_draws_the_water_of_the_wetter_skin_next_to_it_though_it_lies_above_and_none_is_lost():
+    body = column([0.0, 0.08], radius=[0.1, 0.03])  # a head, and a strand's root above its middle
+    film, soak = np.array([0.4, 0.0]), np.array([0.0, 0.0])
+    soaks = np.array([False, True])
+    edges = neighbours(np.array([-1, 0]), everyone(2))
+    after_film, after_soak = wick(film, soak, soaks, body.area, edges, 0.5)
+    assert after_soak[1] > 0.0  # the hair took in water from the scalp, upward
+    assert after_film[0] < 0.4 and after_soak[0] == 0.0  # the skin gave of its film and soaks nothing
+    assert after_film[1] == 0.0  # what the hair draws is taken in, not lying on it
+    assert held_water(after_film, after_soak, body.area) == pytest.approx(held_water(film, soak, body.area))
+    full_film, full_soak = wick(film, soak, soaks, body.area, edges, 1.0)
+    assert full_soak[1] == pytest.approx(full_film[0])  # all of the difference: the two the same
+
+
+def test_soak_spreads_along_a_strand_from_the_wetter_and_not_between_two_skins():
+    body = column([0.0, -0.1, -0.2])
+    edges = neighbours(np.array([-1, 0, 1]), everyone(3))
+    film, soak = wick(np.zeros(3), np.array([1.0, 0.0, 0.0]), everyone(3), body.area, edges, 0.5)
+    assert 0.0 < soak[1] < soak[0] < 1.0 and soak[2] == 0.0  # one joint a call
+    film, soak = wick(film, soak, everyone(3), body.area, edges, 0.5)
+    assert soak[2] > 0.0  # the next call, the next joint
+    assert soak.sum() == pytest.approx(1.0) and not film.any()
+    skins = np.array([0.6, 0.0, 0.0])
+    film, soak = wick(skins, np.zeros(3), np.zeros(3, dtype=bool), body.area, edges, 1.0)
+    assert film.tolist() == skins.tolist() and not soak.any()  # what does not soak draws nothing
+
+
+def test_a_joint_with_many_wet_neighbours_to_give_to_gives_no_more_than_part_of_what_it_has():
+    body = column([0.0, -0.1, -0.1, -0.1, -0.1], radius=[0.03, 0.1, 0.1, 0.1, 0.1])  # a thin joint between broad ones
+    edges = neighbours(np.array([-1, 0, 0, 0, 0]), everyone(5))
+    soak = np.array([1.0, 0.0, 0.0, 0.0, 0.0])
+    _, after = wick(np.zeros(5), soak, everyone(5), body.area, edges, 0.5)
+    assert after[0] == pytest.approx(0.5)  # it would give each more than it has: each takes less, the same
+    assert after[1:].tolist() == pytest.approx([after[1]] * 4)
+    assert held_water(np.zeros(5), after, body.area) == pytest.approx(held_water(np.zeros(5), soak, body.area))
 
 
 def test_water_dries_to_one_over_e_in_its_seconds_and_a_trace_is_none():
@@ -213,7 +256,8 @@ def test_a_pour_that_misses_the_body_leaves_it_dry(world_of):
 
 
 def test_water_properties_are_refused_out_of_their_ranges():
-    bad_ones: list[dict[str, PropertyDataType]] = [{"hold": 1.5}, {"radius": 0.0}, {"run_s": 0.0}, {"rate": -1.0}]
+    bad_ones: list[dict[str, PropertyDataType]] = [{"hold": 1.5}, {"radius": 0.0}, {"run_s": 0.0}, {"rate": -1.0},
+                                                   {"wick_s": 0.0}]
     for bad in bad_ones:
         with pytest.raises(ValueError):
             WaterSystem("water").set_properties(bad)
