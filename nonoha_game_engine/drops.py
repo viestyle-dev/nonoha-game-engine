@@ -11,6 +11,12 @@ fell first). Drops dry as the film does, and two that meet on a joint become one
 
 Water is kept: a drop is a part of the film taken up (a full film is ``FILM_DEPTH`` metres deep), and what it takes up
 leaves the film. A drop lies on the body as a half sphere.
+
+The drops on the bodies move in steps of the world's time (``Water``'s ``drop_hz``): ``move`` is a step, over the
+seconds since the step before. Between steps, ``carry`` moves each drop on a body along the way it slid in the step
+before (``drift``), so its point goes on smoothly, and moves the falling drops by the tick (they fall every tick, so
+they reach the floor when they would); ``rewind`` takes the drops on the bodies back to where the step left them before
+the next step. What drips off the joints between steps is kept for the next step (``owed``).
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .articulation import CONJUGATE, quat_rotate
+from .articulation import CONJUGATE, MAX_JOINTS, quat_rotate
 
 MAX_DROPS = 32
 ENDS = 4  # joints next to one end of a body, at most (a chest's top: the neck and the shoulders)
@@ -41,7 +47,10 @@ WATER_DROPS = {"persist": True, "fields": {
     "size": {"dtype": "f32", "shape": [MAX_DROPS]},
     "age": {"dtype": "f32", "shape": [MAX_DROPS]},
     "id": {"dtype": "u8", "shape": [MAX_DROPS]},
+    "drift": {"dtype": "f32", "shape": [MAX_DROPS, 3]},
     "births": {"dtype": "u32"},
+    "since": {"dtype": "f32"},
+    "owed": {"dtype": "f32", "shape": [MAX_JOINTS]},
 }}
 
 
@@ -81,7 +90,9 @@ class Drops:
     """The drops of one entity (views of ``WaterDrops``, written in place): ``joint`` (NO_DROP, FALLING or the joint
     it lies on), ``came`` (the joint it came from), ``at`` (on a joint: a point of its frame; falling: of the model's
     frame), ``vel`` (m/s: sliding, in the joint's frame; falling, in the model's), ``size`` (radius, m), ``age`` (s
-    since it fell), ``ids`` (its number, the births so far when it was born, modulo 256)."""
+    since it fell), ``ids`` (its number, the births so far when it was born, modulo 256), ``drift`` (m/s, the joint's
+    frame: the way a drop on a body is carried between steps, its slide of the step before; 0 where it went on to
+    another body, was born or fell)."""
 
     joint: np.ndarray
     came: np.ndarray
@@ -90,6 +101,7 @@ class Drops:
     size: np.ndarray
     age: np.ndarray
     ids: np.ndarray
+    drift: np.ndarray
 
 
 def volume(size: np.ndarray) -> np.ndarray:
@@ -139,12 +151,13 @@ def noise(tick: int, keys: np.ndarray, salt: int) -> np.ndarray:
 
 
 def move(drops: Drops, bodies: Bodies, film: np.ndarray, dripped: np.ndarray, down: np.ndarray, rules: DropRules,
-         dt: float, tick: int, births: int,
-         height_of: Callable[[np.ndarray], np.ndarray]) -> tuple[np.ndarray, int]:
-    """The drops after ``dt`` seconds, in place; the film (n, 0..1 of each joint) after what they took up, and the
-    drops born so far (``births`` before). ``dripped`` is the water (m² of full film) that dripped off each joint this
-    tick, ``down`` the world's down in the model's frame (unit), ``height_of`` the world's height of model-frame points
-    (k × 3 -> k)."""
+         dt: float, tick: int, births: int, height_of: Callable[[np.ndarray], np.ndarray],
+         fall_dt: float | None = None) -> tuple[np.ndarray, int]:
+    """A step of the drops over ``dt`` seconds (since the step before), in place; the film (n, 0..1 of each joint)
+    after what they took up, and the drops born so far (``births`` before). ``dripped`` is the water (m² of full film)
+    that dripped off each joint since the step before, ``down`` the world's down in the model's frame (unit),
+    ``height_of`` the world's height of model-frame points (k × 3 -> k), ``fall_dt`` the seconds of this tick, which the
+    falling drops fall by (``dt`` when None: they have fallen by the ticks before, ``carry``)."""
     if dt <= 0.0:
         return film, births
     film = film.copy()
@@ -156,10 +169,30 @@ def move(drops: Drops, bodies: Bodies, film: np.ndarray, dripped: np.ndarray, do
         drops.joint[live & (drops.size < GONE)] = NO_DROP
     fall = falls(bodies.rot, down)
     _slide(drops, bodies, film, held, fall, down, rules, dt)
-    _fall(drops, down, dt, height_of)
+    _fall(drops, down, dt if fall_dt is None else fall_dt, height_of)
     _merge(drops, fall)
     births = _gather(drops, bodies, dripped, fall, rules, births)
     return film, _born(drops, bodies, film, held, rules, dt, tick, births)
+
+
+def carry(drops: Drops, down: np.ndarray, dt: float, height_of: Callable[[np.ndarray], np.ndarray]) -> None:
+    """A tick between steps, in place: the drops on the bodies go on along their ``drift`` for ``dt`` seconds (so
+    their points move on smoothly between steps; ``rewind`` takes them back before the next step), the falling ones
+    fall."""
+    if dt <= 0.0:
+        return
+    on = np.flatnonzero(drops.joint >= 0)
+    if len(on):
+        drops.at[on] += drops.drift[on] * np.float32(dt)
+    _fall(drops, down, dt, height_of)
+
+
+def rewind(drops: Drops, carried: float) -> None:
+    """The drops on the bodies taken back by ``carried`` seconds of their ``drift`` (to where the step before left them),
+    in place."""
+    on = np.flatnonzero(drops.joint >= 0)
+    if carried > 0.0 and len(on):
+        drops.at[on] -= drops.drift[on] * np.float32(carried)
 
 
 def falls(rot: np.ndarray, down: np.ndarray) -> np.ndarray:
@@ -207,7 +240,7 @@ def _gather(drops: Drops, bodies: Bodies, dripped: np.ndarray, fall: np.ndarray,
     k = len(new)
     drops.ids[free] = (births + np.arange(k)) % 256
     drops.joint[free], drops.came[free] = joints[new], NO_DROP
-    drops.at[free], drops.vel[free] = lowest[new], 0.0
+    drops.at[free], drops.vel[free], drops.drift[free] = lowest[new], 0.0, 0.0
     drops.size[free], drops.age[free] = radius_of(water[new]), 0.0
     return births + k
 
@@ -252,6 +285,8 @@ def _slide(drops: Drops, bodies: Bodies, film: np.ndarray, held: np.ndarray, fal
         drops.at[row] = _model_points(drops, bodies, np.array([row]))[0]
         drops.vel[row] = 0.0
         drops.joint[row], drops.came[row], drops.age[row] = FALLING, NO_DROP, 0.0
+    still = crossed | (drops.joint[rows] < 0)  # went on to another body (vel is of the one before's frame), or fell
+    drops.drift[rows] = np.where(still[:, None], np.float32(0.0), drops.vel[rows])
 
 
 def _cross(drops: Drops, bodies: Bodies, rows: np.ndarray, end: np.ndarray, down: np.ndarray) -> np.ndarray:
@@ -394,6 +429,7 @@ def _born(drops: Drops, bodies: Bodies, film: np.ndarray, held: np.ndarray, rule
     drops.came[places] = NO_DROP
     drops.at[places] = there
     drops.vel[places] = 0.0
+    drops.drift[places] = 0.0
     drops.size[places] = size
     drops.age[places] = 0.0
     return births + k

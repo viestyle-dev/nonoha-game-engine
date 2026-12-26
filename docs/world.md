@@ -490,6 +490,12 @@ Water lies on an entity joint by joint, and runs, drips, soaks in and dries ther
     more takes the place of the one that fell first).
   - Drops dry as the film does; below 0.3 mm they are gone. Two that meet on the body become one, where the lower one
     was. Where a drop is born and which way round its capsule is the same each run (a hash of the tick and the joint).
+  - The drops on the capsules move in steps, at most `drop_hz` (20) a second of the world's time: a tick that reaches
+    `1 / drop_hz` since the step before steps them over all that time (born, slid, gone on, merged, gathered). Between
+    steps each drop on a capsule goes on along the way it slid in the step before (`drift`; 0 where it went on to
+    another capsule), so its point moves every tick, and is taken back before the next step. Falling drops fall every
+    tick. What drips off between steps is kept (`owed`) and gathers at the next step; `since` is the time since the
+    step. With `drop_hz` at or above the tick rate, every tick is a step.
 - `JointWater` and `WaterDrops` are kept with the world (`persist`). `PoseBundle` sends `film` and `soak` of each joint
   while any joint of the entity is wet, and the drops while there are any ([delivery.md](delivery.md#pose)).
 - A model entry's `water` is `{"soak": [names]}`; another form, or a model whose joints are not read, stays dry (said

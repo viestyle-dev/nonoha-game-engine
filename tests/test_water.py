@@ -257,7 +257,7 @@ def test_a_pour_that_misses_the_body_leaves_it_dry(world_of):
 
 def test_water_properties_are_refused_out_of_their_ranges():
     bad_ones: list[dict[str, PropertyDataType]] = [{"hold": 1.5}, {"radius": 0.0}, {"run_s": 0.0}, {"rate": -1.0},
-                                                   {"wick_s": 0.0}]
+                                                   {"wick_s": 0.0}, {"drop_hz": 0.0}]
     for bad in bad_ones:
         with pytest.raises(ValueError):
             WaterSystem("water").set_properties(bad)

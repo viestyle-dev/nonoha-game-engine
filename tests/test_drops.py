@@ -16,11 +16,13 @@ from nonoha_game_engine.drops import (
     Bodies,
     DropRules,
     Drops,
+    carry,
     ends_of,
     falls,
     lowest_points,
     move,
     on_body,
+    rewind,
     volume,
 )
 
@@ -47,7 +49,7 @@ def empty() -> Drops:
     return Drops(np.full(MAX_DROPS, NO_DROP, dtype=np.int16), np.full(MAX_DROPS, NO_DROP, dtype=np.int16),
                  np.zeros((MAX_DROPS, 3), dtype=np.float32), np.zeros((MAX_DROPS, 3), dtype=np.float32),
                  np.zeros(MAX_DROPS, dtype=np.float32), np.zeros(MAX_DROPS, dtype=np.float32),
-                 np.zeros(MAX_DROPS, dtype=np.uint8))
+                 np.zeros(MAX_DROPS, dtype=np.uint8), np.zeros((MAX_DROPS, 3), dtype=np.float32))
 
 
 def put(drops: Drops, place: int, joint: int, at, size: float) -> None:
@@ -194,3 +196,90 @@ def test_water_poured_on_the_head_makes_drops_that_run_down_and_fall(world_of): 
     assert len(seen_on) >= 2  # drops on more than one joint
     assert seen_falling > 0  # and some fell
     assert int(world.col("WaterDrops", "births")[row]) > 0
+
+
+def copied(drops: Drops) -> Drops:
+    return Drops(*(np.copy(getattr(drops, f)) for f in ("joint", "came", "at", "vel", "size", "age", "ids", "drift")))
+
+
+def test_between_steps_a_drop_goes_on_along_its_slide_and_the_next_step_starts_where_the_last_left_it():
+    bodies = column(1)
+    stepped = empty()
+    put(stepped, 0, 0, [0.05, -0.05, 0.0], 2.0 * RULES.pin)  # large: slides down at speed
+    carried = copied(stepped)
+    film = np.zeros(1)
+    for k in (1, 2):  # two steps of 3 ticks each
+        move(stepped, bodies, film, np.zeros(1), DOWN, RULES, 3 * DT, 3 * k, 0, floor)
+    move(carried, bodies, film, np.zeros(1), DOWN, RULES, 3 * DT, 3, 0, floor)
+    left = carried.at[0].copy()
+    assert carried.drift[0][1] < 0.0  # it slid down: carried on down
+    seen = []
+    for _ in range(2):  # the ticks between the steps
+        carry(carried, DOWN, DT, floor)
+        seen.append(carried.at[0].copy())
+    assert left[1] > seen[0][1] > seen[1][1]  # on down, tick by tick
+    assert seen[0][1] - seen[1][1] == pytest.approx(left[1] - seen[0][1], rel=1e-4)  # smoothly: as far each tick
+    rewind(carried, 2 * DT)
+    assert carried.at[0] == pytest.approx(left, abs=1e-7)  # back where the step left it
+    move(carried, bodies, film, np.zeros(1), DOWN, RULES, 3 * DT, 6, 0, floor, DT)
+    assert carried.at[0] == pytest.approx(stepped.at[0], abs=1e-7)  # and the step moves it as stepping it on would
+    assert carried.size[0] == stepped.size[0]
+
+
+def test_a_drop_that_goes_on_to_another_body_is_not_carried_along_the_way_of_the_one_before():
+    bodies = column(2)
+    drops = empty()
+    put(drops, 0, 0, [0.05, -0.299, 0.0], 2.0 * RULES.pin)  # at the lower end of the upper body
+    for tick in range(1, 30):
+        move(drops, bodies, np.zeros(2), np.zeros(2), DOWN, RULES, 3 * DT, tick, 0, floor)
+        if drops.joint[0] == 1:
+            break
+    assert drops.joint[0] == 1
+    assert not drops.drift[0].any()  # its vel is of the body before's frame: it stays till the next step
+    at = drops.at[0].copy()
+    carry(drops, DOWN, DT, floor)
+    assert np.array_equal(drops.at[0], at)
+
+
+def test_a_falling_drop_falls_by_the_tick_between_steps_as_it_does_at_a_step_each_tick():
+    bodies = column(1)
+    ticked, carried = empty(), empty()
+    for drops in (ticked, carried):
+        drops.joint[0], drops.at[0], drops.size[0] = FALLING, [0.0, 1.0, 0.0], 2.0 * RULES.pin
+    run(ticked, bodies, np.zeros(1), 20)
+    for _ in range(20):
+        carry(carried, DOWN, DT, floor)
+    assert carried.at[0] == pytest.approx(ticked.at[0], abs=1e-6)
+    assert carried.vel[0] == pytest.approx(ticked.vel[0], abs=1e-6)
+    assert carried.age[0] == pytest.approx(ticked.age[0], abs=1e-6)
+
+
+def test_water_steps_its_drops_at_drop_hz_keeping_what_drips_off_between_steps(world_of):  # noqa: F811
+    world_id, entry = world_of(water={"soak": ["Hair"]})
+    chain = Chain(world_id, entry, {"drop_hz": 20.0})  # ticks of 1/60 s: a step each 3 ticks
+    chain.tick()
+    row = character(entry)
+    chain.tick(5)
+    world = entry.world
+    chain.tick(pour=pour_row((0.0, 2.0, -0.04), (0.0, -1.0, 0.0), 1.0))
+    since, owed, sizes, falling_moved = [], [], [], 0
+    for _ in range(240):
+        on = world.col("WaterDrops", "joint")[row] >= 0
+        size = world.col("WaterDrops", "size")[row].copy()
+        fell = world.col("WaterDrops", "joint")[row] == FALLING
+        at = world.col("WaterDrops", "at")[row].copy()
+        chain.tick()
+        since.append(float(world.col("WaterDrops", "since")[row]))
+        owed.append(float(world.col("WaterDrops", "owed")[row].sum()))
+        still = on & (world.col("WaterDrops", "joint")[row] >= 0)
+        sizes.append(bool((world.col("WaterDrops", "size")[row][still] != size[still]).any()))
+        falling = fell & (world.col("WaterDrops", "joint")[row] == FALLING)
+        falling_moved += int((world.col("WaterDrops", "at")[row][falling] != at[falling]).any(axis=1).sum())
+    stepped = [s == 0.0 for s in since]
+    assert sum(stepped) == pytest.approx(240 / 3, abs=1)  # a step each 3 ticks
+    assert all(0.0 < s < 3 * DT for s in since if s != 0.0)  # between steps: the time carried, under a step's
+    assert all(o == 0.0 for o, s in zip(owed, stepped) if s)  # what dripped went to the drops at the step
+    assert any(o > 0.0 for o, s in zip(owed, stepped) if not s)  # and was kept between steps
+    assert not any(c for c, s in zip(sizes, stepped) if not s)  # the drops on the bodies change only at the steps
+    assert any(sizes)
+    assert falling_moved > 0  # the falling ones fall every tick

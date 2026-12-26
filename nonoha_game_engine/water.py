@@ -29,6 +29,9 @@ so a dry joint is 0. The entity gets ``JointWater`` the first tick it has ``Join
 
 Drops (``WaterDrops``, drops.py) are born where the film runs and from what drips off, slide down the capsules, go on
 to the joints next to them and fall: the properties ``drop_pin``, ``drop_fall``, ``drop_speed`` and ``drop_births``.
+The drops on the bodies move in steps, at most ``drop_hz`` a second of the world's time (a tick that reaches
+``1 / drop_hz`` since the step before steps them over that time); between steps they go on along their slides and the
+falling ones fall every tick (drops.py ``carry``). The film runs, soaks, wicks and dries every tick.
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ from .articulation import (
     model_file,
     quat_rotate,
 )
-from .drops import WATER_DROPS, Bodies, DropRules, Drops, ends_of, move
+from .drops import WATER_DROPS, Bodies, DropRules, Drops, carry, ends_of, move, rewind
 from .ecs import World
 from .skeleton import read_joint_table
 from .step import PHASE_UPDATE
@@ -227,6 +230,9 @@ class WaterSystem(SystemNode):
                        "default_value": 0.08},
         "drop_births": {"description": "Drops born a second on each square metre of a film running at its fullest",
                         "data_type": "f64", "default_value": 150.0},
+        "drop_hz": {"description": "Steps a second of the world's time, at most, the drops on the bodies move in (each "
+                               "over the time since the one before; between steps they go on along their slides)",
+                    "data_type": "f64", "default_value": 20.0},
     }
 
     @classmethod
@@ -241,6 +247,7 @@ class WaterSystem(SystemNode):
         self.rate, self.radius, self.hold, self.run_s = 0.3, 0.05, 0.35, 0.4
         self.soak_s, self.film_dry_s, self.soak_dry_s, self.wick_s = 3.0, 20.0, 90.0, 2.0
         self.drop_pin, self.drop_fall, self.drop_speed, self.drop_births = 0.0015, 0.0025, 0.08, 150.0
+        self.drop_hz = 20.0
         self._fresh: list[Pour] = []  # arrived since the last tick
         self._pours: list[Pour] = []
         self._joints: dict[int, tuple[np.ndarray, np.ndarray] | None] = {}  # model -> its parents and the joints that
@@ -256,19 +263,20 @@ class WaterSystem(SystemNode):
         now = {"rate": self.rate, "radius": self.radius, "hold": self.hold, "run_s": self.run_s, "soak_s": self.soak_s,
                "film_dry_s": self.film_dry_s, "soak_dry_s": self.soak_dry_s, "wick_s": self.wick_s,
                "drop_pin": self.drop_pin, "drop_fall": self.drop_fall, "drop_speed": self.drop_speed,
-               "drop_births": self.drop_births}
+               "drop_births": self.drop_births, "drop_hz": self.drop_hz}
         values = {k: float(properties.get(k, v)) for k, v in now.items()}  # type: ignore[arg-type]  # data_type f64
         if not (values["rate"] >= 0 and values["radius"] > 0 and 0 <= values["hold"] <= 1
                 and min(values[k] for k in ("run_s", "soak_s", "film_dry_s", "soak_dry_s", "wick_s")) > 0
                 and values["drop_fall"] >= values["drop_pin"] > 0 and values["drop_speed"] >= 0
-                and values["drop_births"] >= 0):
-            raise ValueError("rate, drop_speed and drop_births must be 0 or more, hold 0 to 1, radius and the seconds "
-                             "above 0, and drop_fall drop_pin or more, above 0")
+                and values["drop_births"] >= 0 and values["drop_hz"] > 0):
+            raise ValueError("rate, drop_speed and drop_births must be 0 or more, hold 0 to 1, radius, drop_hz and the "
+                             "seconds above 0, and drop_fall drop_pin or more, above 0")
         self.rate, self.radius, self.hold, self.run_s = values["rate"], values["radius"], values["hold"], values["run_s"]
         self.soak_s, self.film_dry_s, self.soak_dry_s = values["soak_s"], values["film_dry_s"], values["soak_dry_s"]
         self.wick_s = values["wick_s"]
         self.drop_pin, self.drop_fall = values["drop_pin"], values["drop_fall"]
         self.drop_speed, self.drop_births = values["drop_speed"], values["drop_births"]
+        self.drop_hz = values["drop_hz"]
         self.properties.update(properties)
 
     def _on_pour(self, values: list[PortValue]):
@@ -306,7 +314,9 @@ class WaterSystem(SystemNode):
         if joints is None or len(joints[0]) != n:
             return
         film_of, soak_of, drip_of = (world.col("JointWater", field)[row, :n] for field in ("film", "soak", "drip"))
-        if not pours and not film_of.any() and not soak_of.any() and (world.col("WaterDrops", "joint")[row] == -1).all():
+        owed = world.col("WaterDrops", "owed")[row, :n]
+        if (not pours and not film_of.any() and not soak_of.any() and (world.col("WaterDrops", "joint")[row] == -1).all()
+                and not owed.any()):
             if drip_of.any():
                 drip_of[:] = 0.0
             return
@@ -343,11 +353,22 @@ class WaterSystem(SystemNode):
             return pos[1] + quat_rotate(np.broadcast_to(turn, (len(points), 4)), points * scale)[:, 1]
 
         drops = Drops(*(world.col("WaterDrops", field)[row]
-                        for field in ("joint", "came", "at", "vel", "size", "age", "id")))
-        rules = DropRules(self.drop_pin, self.drop_fall, self.drop_speed, self.drop_births, self.hold, self.film_dry_s)
-        births = world.col("WaterDrops", "births")
-        film, births[row] = move(drops, Bodies(a, rot, base, tip, across, thin, radius, body.area, ends), film,
-                                 dripped, down, rules, dt, tick, int(births[row]), height_of)
+                        for field in ("joint", "came", "at", "vel", "size", "age", "id", "drift")))
+        since = world.col("WaterDrops", "since")
+        carried = float(since[row])  # seconds since the drops' last step (they were carried along their drift)
+        if dt > 0.0 and carried + dt >= (1.0 - 1e-6) / self.drop_hz:
+            rules = DropRules(self.drop_pin, self.drop_fall, self.drop_speed, self.drop_births, self.hold,
+                              self.film_dry_s)
+            births = world.col("WaterDrops", "births")
+            rewind(drops, carried)
+            gathered = dripped + owed if carried > 0.0 else dripped
+            film, births[row] = move(drops, Bodies(a, rot, base, tip, across, thin, radius, body.area, ends), film,
+                                     gathered, down, rules, carried + dt, tick, int(births[row]), height_of, dt)
+            since[row], owed[:] = 0.0, 0.0
+        elif dt > 0.0:
+            carry(drops, down, dt, height_of)
+            since[row] = carried + dt
+            owed += dripped
         film_of[:] = dried(film, dt, self.film_dry_s)
         soak_of[:] = dried(soak, dt, self.soak_dry_s)
         drip_of[:] = dripped * scale**2 / dt if dt > 0.0 else 0.0
