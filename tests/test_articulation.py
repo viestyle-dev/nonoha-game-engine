@@ -624,6 +624,38 @@ def test_node_applies_the_forces_of_the_tick(world_of):
     assert angle(world.col("JointPose", "rot")[row, HEAD]) > before + 1.0
 
 
+def test_a_press_dents_the_point_it_touched_of_a_joint_that_moves_in_the_tick(world_of):
+    """A force's point is where the pose the tick starts from has it (the pose a line is tested on: ``JointCapsules``
+    before the tick). Its dent is that point of its joint, though the joint moves in the tick (not the point of the
+    joint that is at the same place of the model after it: on a quick hand, a tick's move off it, 2 cm)."""
+    world_id, entry = world_of()
+    node = ArticulationSystem("articulation")
+    tick(node, world_id, entry)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    tick(node, world_id, entry, 30)
+    row = int(world.indices(e)[0])
+    touched = np.array([0.0, 0.1, 0.08])  # a point of the head's frame, before its face
+    world.col("JointTargets", "rot")[row, SPINE] = about_z(60)  # the spine swings over: the head moves fast
+    tick(node, world_id, entry, 2)
+    moved = []
+    for _ in range(3):
+        a = world.col("JointCapsules", "a")[row, HEAD].astype(np.float64)
+        turn = world.col("JointCapsules", "rot")[row, HEAD].astype(np.float64)
+        at = a + quat_rotate(turn, touched)
+        world.add(e, "JointForces", joint=[HEAD, -1, -1, -1], force=[[0, 0, -12], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                  at=[1, 0, 0, 0], point=[at.tolist(), [0, 0, 0], [0, 0, 0], [0, 0, 0]])
+        tick(node, world_id, entry)
+        world.clear_commands()
+        after = world.col("JointCapsules", "a")[row, HEAD] + quat_rotate(
+            world.col("JointCapsules", "rot")[row, HEAD].astype(np.float64), touched)
+        moved.append(float(np.linalg.norm(after - at)))
+        k = world.col("Dents", "joint")[row].tolist().index(HEAD)
+        assert world.col("Dents", "point")[row, k] == pytest.approx(touched, abs=1e-5)
+    assert min(moved) > 0.005  # the point moved in each tick
+
+
 def test_node_warns_once_for_a_model_the_table_does_not_have(world_of, caplog):
     world_id, entry = world_of()
     node = ArticulationSystem("articulation")

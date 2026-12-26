@@ -31,7 +31,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | --- | --- | --- |
 | ``Articulated`` | persist; requires the two below | ``model``: a number of the resource table's list ``models`` |
 | ``JointTargets`` | persist | ``rot`` f32[MAX_JOINTS, 4]: the target rotation of each joint |
-| ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
+| ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame, on the pose the tick starts from (``JointCapsules``) |
 | ``JointGrabs`` | (none: written at every tick; ``touch.RayHitSystem`` gives it to every Articulated entity and writes the viewers' grabs) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame |
 | ``JointGravity`` | (none: the system that gives it writes it at every tick) | ``part`` f32[MAX_JOINTS]: the part of its weight each joint's body feels on top of its kind's ``gravity`` (0..1; the sum is held to 1) |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
@@ -99,7 +99,8 @@ metres (default ``DEFAULT_CLEARANCE``); null: the targets are not held, and the 
 arm whose own target is in the chest is held back only by the core.
 
 Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
-``JointForces`` presses dent ``k``: while the force acts, the dent's depth is driven toward ``|force| × per_newton``
+``JointForces`` presses dent ``k`` at its point's place on the joint (where the pose the tick starts from has the
+point, though the joint moves in the tick): while the force acts, the dent's depth is driven toward ``|force| × per_newton``
 (at most ``most`` metres, and at most ``share`` of the flesh under the point), and after it, back to 0, as a spring of ``hz`` and ``damping`` ratio solved in the same steps
 as the joints, so a dent sinks, comes back and wobbles a little. Slot ``g`` of ``JointGrabs`` presses dent
 ``MAX_FORCES + g`` at the point it holds, toward ``grip`` metres while it holds (fingers that hold skin press into it;
@@ -2150,7 +2151,7 @@ class ArticulationSystem(SystemNode):
             if animated is not None and animated[row]:
                 self._clip_targets(world, ctx, key, row, solver.body, targets)
             forces, torques = np.zeros((n, 3)), None
-            presses: list[tuple[int, int, np.ndarray, float]] = []  # (slot, joint, point in the model's frame, newtons)
+            presses: list[tuple[int, int, np.ndarray, float]] = []  # (slot, joint, point in the joint's frame, newtons)
             if forced[row]:
                 force_at, force_point = world.col("JointForces", "at"), world.col("JointForces", "point")
                 for slot, joint in enumerate(force_joint[row].tolist()):
@@ -2164,6 +2165,10 @@ class ArticulationSystem(SystemNode):
                         torques = np.zeros((n, 3)) if torques is None else torques
                         torques[joint] += solver.torque_at(joint, point, value)
                         presses.append((slot, joint, point, float(np.linalg.norm(value))))
+            if presses:  # a point of the pose the tick starts from (a line's): that point of its joint, though it moves
+                start_at, start_turn = solver.pose_frames()
+                presses = [(slot, j, quat_rotate(start_turn[j] * CONJUGATE, point - start_at[j]), newtons)
+                           for slot, j, point, newtons in presses]
             goal = targets[row, :n]
             if turned is not None and turned[row]:  # a turn on top of the target (gaze.GazeSystem)
                 goal = quat_mul(unit_rotations(goal), unit_rotations(world.col("JointTurns", "rot")[row, :n]))
@@ -2183,7 +2188,7 @@ class ArticulationSystem(SystemNode):
             count[row] = n
             positions, rotations = solver.pose_frames()  # what the pages draw: a line is tested on it
             self._capsules(world, row, solver.body, positions, rotations, ctx.now)
-            self._dents(world, row, solver.body, positions, rotations, presses, grabs, steps * solver.h)
+            self._dents(world, row, solver.body, presses, grabs, steps * solver.h)
             alive.add(key)
         for key in [k for k in self._solvers if k not in alive]:
             del self._solvers[key]
@@ -2213,9 +2218,10 @@ class ArticulationSystem(SystemNode):
         world.col("JointCapsules", "time")[row] = seconds
 
     @staticmethod
-    def _dents(world, row: int, body: Body, positions: np.ndarray, rotations: np.ndarray,
-               presses: list[tuple[int, int, np.ndarray, float]], grabs: Grabs | None, seconds: float) -> None:
-        """Drive each dent toward the depth of its press or grab (or back to 0) for the seconds solved."""
+    def _dents(world, row: int, body: Body, presses: list[tuple[int, int, np.ndarray, float]], grabs: Grabs | None,
+               seconds: float) -> None:
+        """Drive each dent toward the depth of its press or grab (or back to 0) for the seconds solved; the point of a
+        press (slot, joint, point, newtons) and of a grab is in its joint's frame."""
         joint = world.col("Dents", "joint")[row]
         held = [] if grabs is None else [(MAX_FORCES + g, j, grabs.points[g])
                                          for g, j in enumerate(grabs.joints[:MAX_GRABS].tolist()) if 0 <= j < body.size]
@@ -2228,9 +2234,8 @@ class ArticulationSystem(SystemNode):
         bone = np.full(MAX_DENTS, np.inf)  # how deep the flesh lets each pressed dent go (inf: no bone under it)
         radius = world.col("Dents", "radius")[row]
         for slot, j, at, newtons in presses:
-            inverse = rotations[j] * CONJUGATE
-            joint[slot], point[slot] = j, quat_rotate(inverse, at - positions[j])
-            flesh = body.flesh_at(j, point[slot])
+            joint[slot], point[slot] = j, at
+            flesh = body.flesh_at(j, at)
             radius[slot] = min(values["radius"], values["tip"] + flesh)
             bone[slot] = values["share"] * flesh
             target[slot] = min(newtons * values["per_newton"], values["most"], bone[slot])

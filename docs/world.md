@@ -179,7 +179,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | --- | --- | --- |
 | `Articulated` | persist | `model`: a number of `models`. Gives `JointTargets` and `JointPose` too |
 | `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
-| `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
+| `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame, on the pose the tick starts from: `JointCapsules`) |
 | `JointGrabs` | (none: written at every tick; `RayHit` gives it to every `Articulated` entity and writes the viewers' grabs) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
 | `JointGravity` | (none: the system that gives it writes it every tick; `Water` gives it where the model's entry has `water.weight`) | `part` f32[256]: the part of its weight each joint's body feels on top of its kind's `gravity` (0 to 1; the sum is held to 1), from the tick after it is written. The springs and masses stay as they are |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
@@ -277,8 +277,8 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   while a grab holds, a second clearance steps the targets as written each tick, its turns going on as with no grab,
   and the grab let go, the solver's clearance takes them, so the limb is held out where it would be had it not been
   grabbed. The second clearance is stepped only while a grab holds.
-- A force with `at` acts at its point, so it turns the body too. Slot k of `JointForces` with `at` presses dent k: its
-  depth goes toward `|force| × per_newton` (at most `most`) while the force acts and back to 0 after it, a spring of
+- A force with `at` acts at its point, so it turns the body too. Slot k of `JointForces` with `at` presses dent k at that
+  point of its joint (though the joint moves in the tick): its depth goes toward `|force| × per_newton` (at most `most`) while the force acts and back to 0 after it, a spring of
   `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. Slot g of
   `JointGrabs` presses dent 4 + g at the point it holds, toward `grip` metres while it holds (fingers that hold skin
   press into it; the grab pushes nothing). A model's entry gives `"dent": {"radius": 0.04, "per_newton": 0.0006,
