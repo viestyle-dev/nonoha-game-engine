@@ -322,3 +322,15 @@ def test_a_grab_of_a_joint_a_constraint_swings_turns_the_arm_it_follows(joint, p
     assert turn > 5.0 and abs(turn - arm_turn) < 0.5
     assert off < 0.03 and abs(off - arm_off) < 0.01
     assert back < 0.005 and resets == 0
+
+
+@pytest.mark.parametrize(("touch", "touched"), [
+    (["UpperArm", "LowerArm"], {UPPER, LOWER, TWIST}),  # the twist hangs on the upper arm and follows it: the arm's
+    (["Shoulder", "UpperArm", "LowerArm"], {SHOULDER, UPPER, LOWER, TWIST, AIM, COPY}),  # the aim and copy too
+    (["LowerArm"], {LOWER}),  # the twist hangs on an upper arm no one may touch: not the twist either
+])
+def test_a_joint_a_constraint_turns_may_be_touched_where_the_joint_it_hangs_on_and_its_source_may(touch, touched):
+    # a VRM's twist bone at the back of an elbow is named for neither arm (J_Roll_L_Elbow): its skin is the arm's
+    # where the arm may be touched; a joint under it that no constraint turns (Sleeve) goes by its name
+    body = Body(joint_table(arm_doc()), BodyValues.read({"touch": touch}))
+    assert set(np.flatnonzero(body.touch).tolist()) == touched

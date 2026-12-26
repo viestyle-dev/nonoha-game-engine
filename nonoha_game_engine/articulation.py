@@ -44,7 +44,8 @@ metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
 "dent": {"radius", "per_newton", "most", "grip", "share", "tip", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
 null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1, "clearance": metres or null, "ground": [parts of joint
 names] or null, "balance": a part of a joint name or null}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
-may be touched (a part of the joint's node name or of its VRM humanoid bone name); without it every joint may be.
+may be touched (a part of the joint's node name or of its VRM humanoid bone name), and a joint a node constraint turns
+where the joint it hangs on and its source may be (a twist bone of an arm is the arm's); without it every joint may be.
 ``dent`` gives the dents (``DEFAULT_DENT``). ``limits`` gives the humanoid joints a person's range (below).
 ``bone_gains`` gives a humanoid joint whose VRM humanoid bone name has a part of it (the first part written that it has)
 that spring instead of its kind's: a finger carries little, so at the body's frequency its hand's swing flings it about
@@ -640,6 +641,14 @@ class Body:
         bone_of = {joint: bone for bone, joint in table.humanoid.items()}
         self.touch = np.array([values.touch is None or any(part in table.names[i] or part in bone_of.get(i, "")
                                                            for part in values.touch) for i in range(n)])
+        # a joint a node constraint turns is a part of the limb it sits in: it may be touched where the joint it hangs
+        # on and the one it follows (its source) may (a VRM's twist bone at the back of an elbow, J_Roll_L_Elbow, is
+        # named for neither arm; hung on the upper arm and following the forearm, its skin is the arm's, and it stopped
+        # a line there). An aim on the hips toward a shin stays as its name gives. Parents first, as the table is
+        for c in sorted(table.constraints, key=lambda c: c.joint):
+            up = table.parents[c.joint]
+            if up >= 0 and self.touch[up] and self.touch[c.source]:
+                self.touch[c.joint] = True
         self.dent = dict(values.dent)
         self.roots = np.flatnonzero(self.parents < 0)
         named = [any(part in table.names[i] or part in bone_of.get(i, "") for part in values.ground) for i in range(n)]

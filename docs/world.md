@@ -284,7 +284,8 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   press into it; the grab pushes nothing). A model's entry gives `"dent": {"radius": 0.04, "per_newton": 0.0006,
   "most": 0.012, "grip": 0.007, "share": 0.5, "tip": 0.008, "hz": 4, "damping": 0.3}` (these are the defaults) and
   `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM humanoid bone
-  name; without it, every joint).
+  name; without it, every joint), and a joint a node constraint turns where the joint it hangs on and its source may
+  be (a VRM's twist bone at the back of an elbow, named for neither arm, is the arm's; an aim on the hips is not).
 - Flesh: a dent goes at most `share` of the flesh under its point deep, and its radius is `tip` (what presses) and
   that flesh's depth, at most `radius`; the flesh stops a press, so while pressed it is never deeper than that (the
   spring's overshoot, and a press that slides from deep flesh onto thin, stop there): over a bone near the skin (the skull, a knuckle, an elbow, a collar bone, the
