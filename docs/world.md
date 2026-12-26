@@ -50,7 +50,7 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `Viewers` | update | Keeps an entity per viewer of the pages (the input `viewer`) ([below](#viewers-and-touches)) |
 | `RayHit` | update | Touches the `Articulated` entities with the pressing viewers' lines ([below](#viewers-and-touches)) |
 | `Gaze` | update | Turns the neck, head and eyes of the `Articulated` entities with `Gaze` toward a viewer ([below](#gaze)) |
-| `Water` | update | Pours water on the `Articulated` entities along lines; it lies on each joint, runs down, drips off, soaks in and dries ([below](#water)) |
+| `Water` | update | Pours water on the `Articulated` entities along lines; it lies on each joint, runs down, drips off, soaks in and dries, and drops slide down the bodies and fall ([below](#water)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -476,8 +476,22 @@ Water lies on an entity joint by joint, and runs, drips, soaks in and dries ther
     seconds. Water spreads along a strand and through cloth, and the hair over a wet head takes it in. A joint
     gives no more than that part of what it has, however many joints draw from it.
   - Film dries to 1/e of itself in `film_dry_s` (20) seconds, soak in `soak_dry_s` (90); below 0.0001 it is 0.
-- `JointWater` is kept with the world (`persist`). `PoseBundle` sends `film` and `soak` of each joint while any joint
-  of the entity is wet ([delivery.md](delivery.md#pose)).
+- Drops (`WaterDrops`, up to 32 an entity): each lies at a point of a joint's frame on its capsule, as a half sphere
+  of a radius. A full film is 0.2 mm of water: a drop is film taken up, and what it takes up leaves the film.
+  - Where the film runs (above `hold`), drops are born on the joint's capsule, `drop_births` (150) a second for each
+    square metre of a film at its fullest, 1 to 1.8 times `drop_pin` (1.5 mm) in radius, from its film.
+  - The water that drips off a joint gathers in a drop at the lowest point of its capsule.
+  - A drop larger than `drop_pin` slides down the capsule along the world's down, the larger the faster up to
+    `drop_speed` (0.08 m/s) down a wall (at twice `drop_pin`), and takes up the film it passes. At an end of its
+    capsule it goes on to the capsule next to it (parent or child) it is within a quarter of the radius of, if it is no
+    higher there and that is not the joint it came from; else it stays on the end's cap.
+  - Where it hangs (its surface faces down, by a cosine of 0.7) and is `drop_fall` (2.5 mm) or larger, it falls: the
+    model's frame, from rest under gravity, gone at the world's height 0 or after 2 s. At most 12 fall at once (one
+    more takes the place of the one that fell first).
+  - Drops dry as the film does; below 0.3 mm they are gone. Two that meet on the body become one, where the lower one
+    was. Where a drop is born and which way round its capsule is the same each run (a hash of the tick and the joint).
+- `JointWater` and `WaterDrops` are kept with the world (`persist`). `PoseBundle` sends `film` and `soak` of each joint
+  while any joint of the entity is wet, and the drops while there are any ([delivery.md](delivery.md#pose)).
 - A model entry's `water` is `{"soak": [names]}`; another form, or a model whose joints are not read, stays dry (said
   once).
 

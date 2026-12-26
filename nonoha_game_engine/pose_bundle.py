@@ -4,7 +4,7 @@ In the publish phase it reads ``JointPose`` (``articulation.py``) of every entit
 bundle on the output ``bundle`` (u8, its length the bundle's), then the step. A page reads it with
 ``static/nge-pose.js`` and draws the pose on the bones of the same model (the catalog's ``model_defs``).
 
-The bundle (little endian; ``FORMAT`` 5):
+The bundle (little endian; ``FORMAT`` 6):
 
 - the head, 16 bytes: tick u32, format u16, rows u16, time f64 (seconds since the world's first tick, the time of the
   signals, so a page places it on the clock it learns from them);
@@ -12,14 +12,19 @@ The bundle (little endian; ``FORMAT`` 5):
   their rest places (``JointPose.root``): f32 x, y, z (metres in the model's frame) and u32 0, then for each joint
   its rotation relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more);
 - then the row's surface: expressions u8, dents u8, wet joints u16 (W: the row's joints where any joint has water,
-  else 0), each expression's weight u8 (steps of 1/255), each joint's film then each joint's soak u8 (W of each, steps
-  of 1/255), and each dent (12 bytes): joint u16, point i16 x, y, z (millimetres in the joint's frame), radius u16
-  (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges); then zeros to a multiple of 8 bytes.
+  else 0), drops u8 and 3 zeros, each expression's weight u8 (steps of 1/255), each joint's film then each joint's soak
+  u8 (W of each, steps of 1/255), each dent (12 bytes): joint u16, point i16 x, y, z (millimetres in the joint's
+  frame), radius u16 (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges), and each drop (18 bytes):
+  id u8 (the same drop has the same id from bundle to bundle), falling u8 (1: it fell off, 0: it lies on a joint),
+  joint u16, point i16 x, y, z (tenths of a millimetre: in the joint's frame, or the model's while falling), radius u16
+  (hundredths of a millimetre), velocity i16 x, y, z (millimetres a second, in the same frame); then zeros to a
+  multiple of 8 bytes.
 
 So every row starts on a multiple of 8. A world with no Articulated entity sends nothing.
 
 The surface comes from the entity's types, when the world has them: ``Expressions`` (``weight`` f32[MAX_EXPRESSIONS],
-0..1, in the order of the model entry's ``expressions``), ``JointWater`` (``water.py``) and ``Dents``
+0..1, in the order of the model entry's ``expressions``), ``JointWater`` and ``WaterDrops`` (``water.py``,
+``drops.py``) and ``Dents``
 (``articulation.py``; only the dents that hold a joint). The form of ``Expressions`` is below; a world declares it (a
 scene's type), and one in another form is not read (a warning, once).
 """
@@ -37,19 +42,21 @@ from nonoha_core.port import StaticTypeOutputPort
 
 from . import schema as _schema
 from .articulation import ARTICULATED, DENTS, JOINT_POSE
+from .drops import FALLING, WATER_DROPS
 from .ecs import World
 from .step import PHASE_PUBLISH
 from .system_node import SystemNode
 from .systems import Context
 from .water import JOINT_WATER
 
-FORMAT = 5
+FORMAT = 6
 HEAD = struct.Struct("<IHHd")
 ROW = struct.Struct("<IHH")
 ROOT = struct.Struct("<fffI")  # the root joints' offset x y z (m), 0: in steps of 1 mm, a root that moves slowly
 # jumped a millimetre at a time on a page, and so did the feet its legs hold on the floor
-SURFACE = struct.Struct("<BBH")
+SURFACE = struct.Struct("<BBHB3x")
 DENT_ROW = struct.Struct("<HhhhHh")  # joint, point x y z (mm), radius (mm), depth (0.1 mm)
+DROP_ROW = struct.Struct("<BBHhhhHhhh")  # id, falling, joint, point x y z (0.1 mm), radius (0.01 mm), velocity (mm/s)
 ROT_STEPS = 32767
 MAX_EXPRESSIONS = 16
 EXPRESSIONS = {"persist": True, "fields": {"weight": {"dtype": "f32", "shape": [MAX_EXPRESSIONS]}}}
@@ -64,14 +71,27 @@ def quantize(rotations: np.ndarray) -> np.ndarray:
     return np.round(np.clip(q, -1.0, 1.0) * ROT_STEPS).astype("<i2")
 
 
+class Drop(NamedTuple):
+    """A drop of water as a row carries it: its id, whether it falls, the joint it lies on (0 while falling), its point
+    and velocity (m, m/s: the joint's frame, or the model's while falling) and radius (m)."""
+
+    id: int
+    falling: bool
+    joint: int
+    point: Sequence[float]
+    radius: float
+    velocity: Sequence[float]
+
+
 class Surface(NamedTuple):
     """What a row carries beside its pose: expression weights (0..1), each joint's water (film and soak, 0..1; none:
-    dry) and dents."""
+    dry), dents and drops."""
 
     expressions: Sequence[float] = ()
     film: Sequence[float] = ()
     soak: Sequence[float] = ()
     dents: Sequence[tuple[int, Sequence[float], float, float]] = ()  # joint, point (m, joint frame), radius, depth (m)
+    drops: Sequence[Drop] = ()
 
 
 def _steps(value: float, per: float, low: int, high: int) -> int:
@@ -82,12 +102,17 @@ def surface_bytes(surface: Surface) -> bytes:
     """A row's surface (after its joints), padded to a multiple of 8 bytes."""
     if len(surface.film) != len(surface.soak):
         raise ValueError("a surface has as many joints' soak as film")
-    parts = [SURFACE.pack(len(surface.expressions), len(surface.dents), len(surface.film)),
+    parts = [SURFACE.pack(len(surface.expressions), len(surface.dents), len(surface.film), len(surface.drops)),
              bytes(_steps(w, 255, 0, 255) for w in surface.expressions),
              bytes(_steps(w, 255, 0, 255) for w in surface.film), bytes(_steps(w, 255, 0, 255) for w in surface.soak)]
     for joint, point, radius, depth in surface.dents:
         x, y, z = (_steps(v, 1000, -32768, 32767) for v in point)
         parts.append(DENT_ROW.pack(joint, x, y, z, _steps(radius, 1000, 0, 65535), _steps(depth, 10000, -32768, 32767)))
+    for drop in surface.drops:
+        x, y, z = (_steps(v, 10000, -32768, 32767) for v in drop.point)
+        vx, vy, vz = (_steps(v, 1000, -32768, 32767) for v in drop.velocity)
+        parts.append(DROP_ROW.pack(drop.id & 0xFF, int(drop.falling), drop.joint, x, y, z,
+                                   _steps(drop.radius, 100000, 0, 65535), vx, vy, vz))
     out = b"".join(parts)
     return out + bytes(-len(out) % 8)
 
@@ -122,6 +147,7 @@ class PoseBundleNode(SystemNode):
 
     def __init__(self, name: str):
         super().__init__(name)
+        self._forms: dict[str, tuple[object, bool]] = {}  # type -> (the world's form it was read for, in the form)
         self._bundle = StaticTypeOutputPort("bundle", [name_to_port_value_type("u8")])
         add_node_output_port(self, self._bundle)
         self.outputs["step"] = self.outputs.pop("step")  # the bundle first, then the step
@@ -144,7 +170,12 @@ class PoseBundleNode(SystemNode):
         t = world.types.get(name)
         if t is None:
             return False
-        if not _schema.same(t.form, _schema.normalize(spec)):
+        seen = self._forms.get(name)
+        if seen is not None and seen[0] is t.form:
+            return seen[1]
+        same = _schema.same(t.form, _schema.normalize(spec))
+        self._forms[name] = (t.form, same)
+        if not same:
             self._warn_once(f"form {name}", "the world's %s is in another form: it is not sent", name)
             return False
         return True
@@ -166,4 +197,13 @@ class PoseBundleNode(SystemNode):
             radius, depth = world.col("Dents", "radius")[row], world.col("Dents", "depth")[row]
             dents = [(int(joint[k]), point[k].tolist(), float(radius[k]), float(depth[k]))
                      for k in range(len(joint)) if joint[k] >= 0]
-        return Surface(expressions, film, soak, dents)
+        drops: list[Drop] = []
+        if self._readable(world, "WaterDrops", WATER_DROPS) and world.has("WaterDrops")[row]:
+            joint = world.col("WaterDrops", "joint")[row]
+            live = np.flatnonzero(joint != -1)
+            if len(live):
+                at, vel = world.col("WaterDrops", "at")[row], world.col("WaterDrops", "vel")[row]
+                size, ids = world.col("WaterDrops", "size")[row], world.col("WaterDrops", "id")[row]
+                drops = [Drop(int(ids[k]), bool(joint[k] == FALLING), max(int(joint[k]), 0), at[k].tolist(),
+                              float(size[k]), vel[k].tolist()) for k in live.tolist()]
+        return Surface(expressions, film, soak, dents, drops)

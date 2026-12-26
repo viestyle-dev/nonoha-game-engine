@@ -11,7 +11,7 @@ const H = Math.SQRT1_2;
 const near = (actual, expected, eps = 1e-4) =>
   assert.ok(actual.length === expected.length && expected.every((v, i) => Math.abs(actual[i] - v) < eps),
     `${[...actual]} is not near ${expected}`);
-const dry = { expressions: new Float32Array(0), film: new Float32Array(0), soak: new Float32Array(0), dents: [] };
+const dry = { expressions: new Float32Array(0), film: new Float32Array(0), soak: new Float32Array(0), dents: [], drops: [] };
 const bundleOf = (time, id, rot, surface = dry) =>
   ({ tick: 0, time, rows: new Map([[id, { model: 0, count: rot.length / 4, rot: Float32Array.from(rot), ...surface }]]) });
 
@@ -31,6 +31,10 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   assert.equal(a.dents.length, 2);
   assert.deepEqual(a.dents[0], { joint: 1, point: [0.01, -0.02, 0.003], radius: 0.04, depth: 0.0015 });
   assert.deepEqual(a.dents[1], { joint: 0, point: [0, 0, 0], radius: 0.03, depth: -0.0002 }); // below 0: it bulges
+  assert.deepEqual(a.drops, [ // 0.1 mm, 0.01 mm, mm/s
+    { id: 9, falling: false, joint: 1, point: [0.0123, -0.05, 0], radius: 0.0021, velocity: [0, -0.04, 0.001] },
+    { id: 200, falling: true, joint: 0, point: [0.1, 0.8, -0.02], radius: 0.0026, velocity: [0, -1.5, 0] },
+  ]);
   const b = rows.get((1 << 20) | 5);
   assert.equal(b.model, 1);
   near(b.rot, [0, H, 0, H, 0, 0, 0, 1, 0.5, 0.5, 0.5, 0.5]); // -q is sent as q; zeros as the identity
@@ -38,6 +42,7 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   assert.equal(b.film.length, 0); // dry: no joints' water
   assert.equal(b.soak.length, 0);
   assert.deepEqual(b.dents, []);
+  assert.deepEqual(b.drops, []);
   near(a.root, [0.012, -0.034, 0.0056], 1e-7); // metres, less than a millimetre kept
   near(b.root, [0, 0, 0]);
 });
@@ -91,6 +96,20 @@ test('PoseTrack takes the surface between the two bundles around a time', () => 
   track.push(bundleOf(4.0, 9, [0, 0, 0, 1], { expressions: Float32Array.from([1, 0]), ...water([1], [1]), dents: [dent(0.002)] }));
   assert.equal(track.surface(9, 3.5).dents[0].depth, 0.003);
   assert.equal(track.surface(5, 1.5), null); // an id no bundle has
+});
+
+test('PoseTrack moves a drop toward the later bundle\'s drop of the same id on the same joint', () => {
+  const track = new PoseTrack();
+  const drop = (id, joint, y, falling = false) =>
+    ({ id, falling, joint, point: [0.05, y, 0], radius: 0.002 + y / 100, velocity: [0, -0.1, 0] });
+  track.push(bundleOf(1.0, 9, [0, 0, 0, 1], { ...dry, drops: [drop(1, 3, -0.1), drop(2, 3, -0.2), drop(3, 5, 0)] }));
+  track.push(bundleOf(2.0, 9, [0, 0, 0, 1], { ...dry, drops: [drop(1, 3, -0.2), drop(2, 4, 0), drop(3, 5, 0.5, true)] }));
+  const { drops } = track.surface(9, 1.5);
+  near(drops[0].point, [0.05, -0.15, 0]); // the same joint: halfway
+  near([drops[0].radius], [0.002 - 0.0015]);
+  near(drops[1].point, [0.05, -0.2, 0]); // on another joint in the later one: where it was
+  assert.equal(drops[2].falling, false); // fell in the later one: where it was
+  near(drops[2].point, [0.05, 0, 0]);
 });
 
 test('PoseTrack keeps the last bundles and starts again when the time goes back', () => {
