@@ -42,6 +42,7 @@ from nonoha_game_engine.pose_bundle import (
     Surface,
     pose_bundle,
     quantize,
+    surface_bytes,
 )
 from nonoha_game_engine.schema import SCHEMA
 from nonoha_game_engine.skeleton import joint_table
@@ -111,6 +112,18 @@ def test_the_bundle_has_a_head_and_a_row_per_entity_with_its_surface():
     assert SURFACE.unpack_from(bundle, second + ROW.size + ROOT.size + 3 * 8) == (0, 0, 0, 0, 0, 0)
     assert len(bundle) == second + ROW.size + ROOT.size + 3 * 8 + 8
     assert second % 8 == 0 and len(bundle) % 8 == 0
+
+
+def test_each_joints_value_is_sent_as_it_rounds_on_its_own():
+    # every value a step and a half step apart, from under 0 to over 1, as f32 rows hold them and as a list
+    values = np.arange(-6, 518, dtype=np.float32) / np.float32(510)
+    one_by_one = bytes(int(min(max(round(float(v) * 255), 0), 255)) for v in values.tolist())
+    surface = surface_bytes(Surface(film=values.tolist(), soak=values.tolist(), flush=values.tolist()))
+    start = SURFACE.size
+    assert surface[start:start + len(values)] == one_by_one  # film
+    assert surface[start + len(values):start + 2 * len(values)] == one_by_one  # soak
+    assert surface[start + 2 * len(values):start + 3 * len(values)] == one_by_one  # flush
+    assert one_by_one[:7] == bytes(7) and one_by_one[-6:] == bytes([255] * 6)  # out of range: the nearer end
 
 
 def test_quantize_keeps_w_not_below_zero_and_reads_zeros_as_the_identity():

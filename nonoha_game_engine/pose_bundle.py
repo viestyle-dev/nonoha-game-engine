@@ -128,15 +128,22 @@ def _steps(value: float, per: float, low: int, high: int) -> int:
     return int(min(max(round(float(value) * per), low), high))
 
 
+def _units(values: Sequence[float]) -> bytes:
+    """Values of 0..1 as u8 in steps of 1/255, all at once: the bytes ``_steps(w, 255, 0, 255)`` gives each (rounded
+    half to even, out of range to the nearer end). A row sends one for each joint (water, flush), so not one call a
+    value."""
+    if len(values) == 0:
+        return b""
+    return np.clip(np.rint(np.asarray(values, dtype=np.float64) * 255), 0, 255).astype(np.uint8).tobytes()
+
+
 def surface_bytes(surface: Surface) -> bytes:
     """A row's surface (after its joints), padded to a multiple of 8 bytes."""
     if len(surface.film) != len(surface.soak):
         raise ValueError("a surface has as many joints' soak as film")
     parts = [SURFACE.pack(len(surface.expressions), len(surface.dents), len(surface.film), len(surface.drops),
                           len(surface.pale), len(surface.flush)),
-             bytes(_steps(w, 255, 0, 255) for w in surface.expressions),
-             bytes(_steps(w, 255, 0, 255) for w in surface.film), bytes(_steps(w, 255, 0, 255) for w in surface.soak),
-             bytes(_steps(w, 255, 0, 255) for w in surface.flush)]
+             _units(surface.expressions), _units(surface.film), _units(surface.soak), _units(surface.flush)]
     for dent in surface.dents:
         x, y, z = (_steps(v, 1000, -32768, 32767) for v in dent.point)
         parts.append(DENT_ROW.pack(dent.joint, x, y, z, _steps(dent.radius, 1000, 0, 65535),
