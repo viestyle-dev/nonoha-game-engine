@@ -181,6 +181,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
 | `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame) |
 | `JointGrabs` | (none: written at every tick; `RayHit` gives it to every `Articulated` entity and writes the viewers' grabs) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
+| `JointGravity` | (none: the system that gives it writes it every tick; `Water` gives it where the model's entry has `water.weight`) | `part` f32[256]: the part of its weight each joint's body feels on top of its kind's `gravity` (0 to 1; the sum is held to 1), from the tick after it is written. The springs and masses stay as they are |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame, in the pose `JointPose` gives, as the pages draw it: not MuJoCo's bodies, a step behind after a step and only driven toward a constrained joint's rotation), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
 | `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6]: slots 0 to 3 are the forces', 4 and 5 the grabs' |
@@ -471,6 +472,10 @@ Water lies on an entity joint by joint, and runs, drips, soaks in and dries ther
     head runs to the strands that hang from it.
   - On the joints the model's entry names in `water.soak` (parts of joint or humanoid bone names: what cloth or hair
     covers), the film soaks in, 1/e left after `soak_s` (3) seconds, up to 1.
+  - What soaks in weighs where the entry's `water.weight` names it (`{"Hair": 1}`: parts of joint or humanoid bone
+    names to 0..1): the entity gets `JointGravity`, and a joint a part names (the first) feels its `soak` times that
+    weight more of its weight, so a strand or a hem hangs lower while it is wet and rises as it dries. A joint no part
+    names (the trunk under wet cloth) feels none more. Not written: nothing weighs.
   - A joint that soaks wicks: it draws water from each joint next to it that is wetter (that one's `soak` where it
     soaks too, its `film` where it does not), whatever their heights, 1/e of the difference left after `wick_s` (2)
     seconds. Water spreads along a strand and through cloth, and the hair over a wet head takes it in. A joint

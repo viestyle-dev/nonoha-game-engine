@@ -24,6 +24,12 @@ capsule's area):
   hair over a wet head takes it in though it lies above the head's middle. It dries to 1/e of itself in
   ``soak_dry_s``.
 
+What has soaked in weighs: ``water.weight`` of the model's entry gives parts of joint names (or humanoid bone names)
+a weight each (0..1). An entity whose entry gives one gets ``JointGravity`` (articulation.py), and the ``part`` of each
+joint whose name holds a part written (the first one) is its soak times that weight, so a joint soaked through feels
+that part of its weight more: a strand of hair or a hem hangs lower while it is wet and rises as it dries. A joint no
+part names feels none more (the trunk under wet cloth keeps its pose).
+
 "Lower" is along the world's -Y, taken into each model's frame (``LocalToWorld``), of the capsules' middles. Water below 1e-4 is taken as none,
 so a dry joint is 0. The entity gets ``JointWater`` the first tick it has ``JointCapsules``.
 
@@ -37,7 +43,7 @@ falling ones fall every tick (drops.py ``carry``). The film runs, soaks, wicks a
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import numpy as np
 from nonoha_core.data_type import PropertyDataType, name_to_port_value_type
@@ -48,6 +54,7 @@ from .articulation import (
     ARTICULATED,
     CONJUGATE,
     JOINT_CAPSULES,
+    JOINT_GRAVITY,
     MAX_JOINTS,
     model_file,
     quat_rotate,
@@ -67,6 +74,14 @@ NONE = 1e-4  # less water than this is none
 JOINT_WATER = {"persist": True, "fields": {"film": {"dtype": "f32", "shape": [MAX_JOINTS]},
                                            "soak": {"dtype": "f32", "shape": [MAX_JOINTS]},
                                            "drip": {"dtype": "f32", "shape": [MAX_JOINTS]}}}
+
+
+class ModelWater(NamedTuple):
+    """What Water reads of a model: its joints' parents, the joints that soak, and the weight of what soaks."""
+
+    parents: np.ndarray  # i64, one per joint (-1: a root)
+    soaks: np.ndarray  # bools, one per joint
+    weight: np.ndarray  # f32, one per joint: the part of its weight it feels more soaked through (JointGravity), 0..1
 
 
 @dataclass
@@ -204,7 +219,8 @@ class WaterSystem(SystemNode):
     NODE_TYPE = "Water"
     PHASES = (PHASE_UPDATE,)
     COMPONENTS: ClassVar[dict] = {"Articulated": ARTICULATED, "JointCapsules": JOINT_CAPSULES,
-                                  "JointWater": JOINT_WATER, "WaterDrops": WATER_DROPS, "LocalToWorld": {}}
+                                  "JointWater": JOINT_WATER, "WaterDrops": WATER_DROPS, "LocalToWorld": {},
+                                  "JointGravity": JOINT_GRAVITY}
     PROPERTIES: ClassVar[dict] = {
         "rate": {"description": "Square metres a second of surface a pouring stream wets through",
                  "data_type": "f64", "default_value": 0.3},
@@ -250,8 +266,7 @@ class WaterSystem(SystemNode):
         self.drop_hz = 20.0
         self._fresh: list[Pour] = []  # arrived since the last tick
         self._pours: list[Pour] = []
-        self._joints: dict[int, tuple[np.ndarray, np.ndarray] | None] = {}  # model -> its parents and the joints that
-        # soak; None: not read
+        self._joints: dict[int, ModelWater | None] = {}  # model -> what is read of it; None: not read
         self._edges: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # model -> its joints next to each other (neighbours)
         self._ends: dict[int, np.ndarray] = {}  # model -> the joints at each end of each joint's body (drops.ends_of)
         self._read_at: tuple = ()  # (world, epoch, resources_rev) the models were read for
@@ -295,11 +310,13 @@ class WaterSystem(SystemNode):
         self._fresh = []
         bodies = world.view("Articulated", "JointCapsules", "LocalToWorld")
         bodies = bodies[world.col("JointCapsules", "count")[bodies] > 0]
-        for name in ("JointWater", "WaterDrops"):
-            lacking = world.ids(bodies)[~world.has(name)[bodies]]
+        self._read_models(world, ctx, bodies)
+        weighs = np.array([(m := self._joints.get(model)) is not None and bool(m.weight.any())
+                           for model in world.col("Articulated", "model")[bodies].tolist()], dtype=bool)
+        for name, given in (("JointWater", bodies), ("WaterDrops", bodies), ("JointGravity", bodies[weighs])):
+            lacking = world.ids(given)[~world.has(name)[given]]
             if len(lacking):
                 world.add(lacking, name)
-        self._read_models(world, ctx, bodies)
         dt = max(float(ctx.dt), 0.0)
         for row in bodies.tolist():
             self._step(world, row, pours, dt, int(ctx.tick))
@@ -311,7 +328,7 @@ class WaterSystem(SystemNode):
         model = int(world.col("Articulated", "model")[row])
         joints = self._joints.get(model)
         n = int(world.col("JointCapsules", "count")[row])
-        if joints is None or len(joints[0]) != n:
+        if joints is None or len(joints.parents) != n:
             return
         film_of, soak_of, drip_of = (world.col("JointWater", field)[row, :n] for field in ("film", "soak", "drip"))
         owed = world.col("WaterDrops", "owed")[row, :n]
@@ -320,7 +337,7 @@ class WaterSystem(SystemNode):
             if drip_of.any():
                 drip_of[:] = 0.0
             return
-        parents, soaks = joints
+        parents, soaks = joints.parents, joints.soaks
         turn = world.col("LocalToWorld", "rot")[row].astype(np.float64)
         pos = world.col("LocalToWorld", "pos")[row].astype(np.float64)
         scale = max(float(world.col("LocalToWorld", "scale")[row, 0]), 1e-9)
@@ -372,11 +389,13 @@ class WaterSystem(SystemNode):
         film_of[:] = dried(film, dt, self.film_dry_s)
         soak_of[:] = dried(soak, dt, self.soak_dry_s)
         drip_of[:] = dripped * scale**2 / dt if dt > 0.0 else 0.0
+        if joints.weight.any():
+            world.col("JointGravity", "part")[row, :n] = soak_of * joints.weight
 
     def _read_models(self, world: World, ctx: Context, bodies: np.ndarray) -> None:
         """Read the joints of each model of ``bodies`` not read yet (once per reading of the resource table): the
-        parents, in the joints' order of ``JointCapsules`` (``read_joint_table``), and the joints its entry's
-        ``water.soak`` names."""
+        parents, in the joints' order of ``JointCapsules`` (``read_joint_table``), the joints its entry's
+        ``water.soak`` names and its ``water.weight``."""
         at = (ctx.world_id, ctx.epoch, ctx.resources_rev)
         if at != self._read_at:
             self._read_at = at
@@ -387,23 +406,31 @@ class WaterSystem(SystemNode):
             joints = None
             try:
                 entry = ctx.resources["model_defs"][int(model)]
-                parts = soak_parts(entry.get("water", {}))
+                parts, weights = water_entry(entry.get("water", {}))
                 table = read_joint_table(model_file(ctx, int(model)))
                 bone_of = {j: bone for bone, j in table.humanoid.items()}
-                soaks = np.array([any(part in name or part in bone_of.get(i, "") for part in parts)
-                                  for i, name in enumerate(table.names)], dtype=bool)
-                joints = (np.array(table.parents, dtype=np.int64), soaks)
+                names = [(name, bone_of.get(i, "")) for i, name in enumerate(table.names)]  # each joint's two names
+                soaks = np.array([any(part in name or part in bone for part in parts) for name, bone in names],
+                                 dtype=bool)
+                weight = np.array([next((w for part, w in weights.items() if part in name or part in bone), 0.0)
+                                   for name, bone in names], dtype=np.float32)
+                joints = ModelWater(np.array(table.parents, dtype=np.int64), soaks, weight)
             except (OSError, ValueError, KeyError) as e:
                 self._warn_once(f"model {model}", "model %d's joints are not read (it stays dry): %s", model, e)
             self._joints[int(model)] = joints
 
 
-def soak_parts(water) -> tuple[str, ...]:
-    """The parts of joint names of a model entry's ``water`` (a dict with ``soak``, a list of names) whose joints
-    soak; ValueError for another form."""
-    if not isinstance(water, dict) or set(water) - {"soak"}:
-        raise ValueError("'water' is a dict of 'soak'")
-    parts = water.get("soak", [])
+def water_entry(water) -> tuple[tuple[str, ...], dict[str, float]]:
+    """What a model entry's ``water`` gives (a dict with ``soak``, a list of names, and ``weight``, a dict of names to
+    0..1): the parts of joint names whose joints soak, and the parts whose soak weighs with their weight (none when not
+    written); ValueError for another form."""
+    if not isinstance(water, dict) or set(water) - {"soak", "weight"}:
+        raise ValueError("'water' is a dict of 'soak' and 'weight'")
+    parts, weights = water.get("soak", []), water.get("weight", {})
     if not (isinstance(parts, list) and all(isinstance(s, str) and s for s in parts)):
         raise ValueError("'water.soak' must be a list of names")
-    return tuple(parts)
+    if not (isinstance(weights, dict) and all(isinstance(k, str) and k and not isinstance(w, bool)
+                                              and isinstance(w, int | float) and 0.0 <= w <= 1.0
+                                              for k, w in weights.items())):
+        raise ValueError("'water.weight' must be a dict of names to numbers from 0 to 1")
+    return tuple(parts), {k: float(w) for k, w in weights.items()}

@@ -17,7 +17,10 @@ tenfold a step and MuJoCo puts the body back at rest); the armature holds the ch
 then swings half as far for the motion of what carries it. Gravity pulls along the model's -Y (glTF is Y up); a
 body feels the part ``gravity`` of it by its kind (MuJoCo's ``gravcomp`` takes the rest away). The default is 0 for
 every kind: a spring frequency fit for a joint's inertia lets a small body sag far under its weight, so a body holds
-its target pose unless the model's entry asks for its weight.
+its target pose unless the model's entry asks for its weight. An entity with ``JointGravity`` (another system writes
+it: ``water.WaterSystem`` from the water a joint has soaked up) has each joint's body feel the part ``part`` of its
+weight more, the sum held to 1, from the tick after it is written: a strand that soaks hangs lower. Its springs and
+masses stay as they are.
 
 Rotations are relative to the joint's rest rotation (x, y, z, w): the identity is the rest pose. A row of zeros is
 read as the identity, so a target that was never written holds the rest pose.
@@ -30,6 +33,7 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``JointTargets`` | persist | ``rot`` f32[MAX_JOINTS, 4]: the target rotation of each joint |
 | ``JointForces`` | command | ``joint`` i16[MAX_FORCES] (-1: none), ``force`` f32[MAX_FORCES, 3]: newtons in the model's frame, on the joint's body, this tick; ``at`` u8[MAX_FORCES] (1: the force acts at ``point``, 0: at the body's center), ``point`` f32[MAX_FORCES, 3]: metres in the model's frame |
 | ``JointGrabs`` | (none: written at every tick; ``touch.RayHitSystem`` gives it to every Articulated entity and writes the viewers' grabs) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame |
+| ``JointGravity`` | (none: the system that gives it writes it at every tick) | ``part`` f32[MAX_JOINTS]: the part of its weight each joint's body feels on top of its kind's ``gravity`` (0..1; the sum is held to 1) |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
 | ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``touch_base``, ``touch_across``, ``touch_thin``, ``touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` and ``base`` f32[MAX_JOINTS, 3] (the end and the start of its capsule's line, in the joint's frame; ``base`` 0: the joint), ``across`` f32[MAX_JOINTS, 3] and ``thin`` f32[MAX_JOINTS] (its section is ``thin`` times as thick along the unit ``across`` as it is wide; 1: round), ``radius`` f32[MAX_JOINTS] (its section's half width), ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count``, ``time`` f64 (the world's seconds of the tick the frames are of) |
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_DENTS] (-1: none), ``point`` f32[MAX_DENTS, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_DENTS]: slots 0 to MAX_FORCES - 1 are the forces', the next MAX_GRABS the grabs' |
@@ -265,6 +269,7 @@ JOINT_FORCES = {"command": True,
                            "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]}}}
 JOINT_GRABS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_GRABS], "default": [-1] * MAX_GRABS},
                           "point": {"dtype": "f32", "shape": [MAX_GRABS, 3]}, "to": {"dtype": "f32", "shape": [MAX_GRABS, 3]}}}
+JOINT_GRAVITY = {"fields": {"part": {"dtype": "f32", "shape": [MAX_JOINTS]}}}
 JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
                              "tip": {"dtype": "f32", "shape": [MAX_JOINTS, 3]},
                              "base": {"dtype": "f32", "shape": [MAX_JOINTS, 3]},
@@ -1733,7 +1738,17 @@ class Solver:
         self._root_places = body.offsets[body.roots]  # the roots' rest places (the mocap bodies' with no offset)
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
+        self._felt = body.gravity.astype(np.float64)  # the part of its weight each body feels now (weigh)
         self._pose = self._solved()
+
+    def weigh(self, part: np.ndarray) -> None:
+        """Let each joint's body feel ``part`` (0..1, one per joint) more of its weight than its kind gives it, the sum
+        held to 1, from the next step on (MuJoCo's gravcomp takes the rest away); 0 everywhere is the kind's own."""
+        felt = np.clip(self.body.gravity + np.asarray(part, dtype=np.float64), 0.0, 1.0)
+        if np.array_equal(felt, self._felt):
+            return
+        self._felt = felt
+        self.model.body_gravcomp[self.bodies] = 1.0 - felt
 
     def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int,
                 torques: np.ndarray | None = None, max_turn: float = 0.0, grabs: Grabs | None = None) -> int:
@@ -2003,7 +2018,8 @@ class ArticulationSystem(SystemNode):
     PHASES = (PHASE_UPDATE,)
     COMPONENTS: ClassVar[dict] = {"Articulated": ARTICULATED, "JointTargets": JOINT_TARGETS,
                                   "JointForces": JOINT_FORCES, "JointPose": JOINT_POSE,
-                                  "JointCapsules": JOINT_CAPSULES, "Dents": DENTS, "JointGrabs": JOINT_GRABS}
+                                  "JointCapsules": JOINT_CAPSULES, "Dents": DENTS, "JointGrabs": JOINT_GRABS,
+                                  "JointGravity": JOINT_GRAVITY}
     PROPERTIES: ClassVar[dict] = {
         "hz": {"description": "Steps of the solver per second of the world", "data_type": "f64",
                "default_value": 60.0},
@@ -2087,6 +2103,7 @@ class ArticulationSystem(SystemNode):
         targets, pose, count = world.col("JointTargets", "rot"), world.col("JointPose", "rot"), world.col("JointPose", "count")
         forced = world.has("JointForces")
         grabbed = world.has("JointGrabs")
+        weighed = world.has("JointGravity")
         animated = world.has("Animator") if "Animator" in world.types else None
         turned = world.has("JointTurns") if "JointTurns" in world.types else None
         force_joint, force_value = world.col("JointForces", "joint"), world.col("JointForces", "force")
@@ -2129,6 +2146,8 @@ class ArticulationSystem(SystemNode):
             grabs = Grabs(world.col("JointGrabs", "joint")[row].astype(np.int64),
                           world.col("JointGrabs", "point")[row].astype(np.float64),
                           world.col("JointGrabs", "to")[row].astype(np.float64)) if grabbed[row] else None
+            if weighed[row]:
+                solver.weigh(world.col("JointGravity", "part")[row, :n])
             steps = solver.advance(ctx.dt, goal, forces, self.max_steps, torques, self.max_turn, grabs)
             if solver.resets != resets and solver.resets & (solver.resets - 1) == 0:  # 1, 2, 4, 8, ...
                 self._warn_once(f"resets {key} {solver.resets}", "the body of entity %d went unstable and was put "

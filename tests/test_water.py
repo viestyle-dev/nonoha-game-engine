@@ -26,8 +26,8 @@ from nonoha_game_engine.water import (
     pour_shares,
     run_down,
     soak_in,
-    soak_parts,
     up_in,
+    water_entry,
     wick,
 )
 
@@ -152,10 +152,19 @@ def test_water_dries_to_one_over_e_in_its_seconds_and_a_trace_is_none():
 
 
 @pytest.mark.parametrize("water, message", [([], "a dict"), ({"soak": "Hair"}, "list of names"),
-                                            ({"soak": [""]}, "list of names"), ({"dry": 1}, "a dict")])
+                                            ({"soak": [""]}, "list of names"), ({"dry": 1}, "a dict"),
+                                            ({"weight": 0.5}, "dict of names"), ({"weight": {"Hair": 1.5}}, "0 to 1"),
+                                            ({"weight": {"Hair": -0.1}}, "0 to 1"), ({"weight": {"": 0.5}}, "0 to 1"),
+                                            ({"weight": {"Hair": "a"}}, "0 to 1"), ({"weight": {"Hair": True}}, "0 to 1")])
 def test_a_model_entry_s_water_of_another_form_is_refused(water, message):
     with pytest.raises(ValueError, match=message):
-        soak_parts(water)
+        water_entry(water)
+
+
+def test_a_model_entry_s_water_gives_the_parts_that_soak_and_the_weight_of_what_soaks():
+    assert water_entry({}) == ((), {})
+    assert water_entry({"soak": ["Hair", "Spine"], "weight": {"Hair": 0.25}}) == (("Hair", "Spine"), {"Hair": 0.25})
+    assert water_entry({"weight": {"Tops": 1}}) == ((), {"Tops": 1.0})
 
 
 @pytest.fixture
@@ -165,7 +174,9 @@ def world_of(tmp_path):
     (tmp_path / "models").mkdir()
     (tmp_path / "models" / "m.vrm").write_bytes(glb(model_doc()))
 
-    def make(water=None):
+    def make(water=None, doc=None):
+        if doc is not None:
+            (tmp_path / "models" / "m.vrm").write_bytes(glb(doc))
         entry_def: dict = {"name": "m", "file": "models/m.vrm"}
         if water is not None:
             entry_def["water"] = water
@@ -242,6 +253,60 @@ def test_water_poured_on_the_head_runs_down_the_body_soaks_the_hair_named_and_dr
     assert after[HIPS] > poured[HIPS]  # what ran down came to the lowest joint
     assert after.sum() < poured.sum()  # dripped off and dried
     assert not world.col("JointWater", "drip")[row].any()  # nothing above hold is left to drip
+
+
+def hair_back() -> dict:
+    """model_doc with its hair drawn back level from the head (a hanging strand feels no turn from its weight)."""
+    doc = model_doc()
+    doc["nodes"][6]["translation"] = [0, 0, -0.1]
+    return doc
+
+
+def hair_tip_height(world, row: int) -> float:
+    """The height of the far end of the hair's body, in the model's frame."""
+    a, rot, tip = (world.col("JointCapsules", f)[row, HAIR].astype(np.float64) for f in ("a", "rot", "tip"))
+    return float((a + quat_rotate(rot, tip))[1])
+
+
+def test_hair_that_has_soaked_up_water_hangs_lower_by_the_entry_s_weight_and_rises_as_it_dries(world_of):
+    world_id, entry = world_of(water={"soak": ["Hair", "spine"], "weight": {"Hair": 0.5}}, doc=hair_back())
+    chain = Chain(world_id, entry)
+    chain.tick()
+    wet, dry = character(entry), character(entry)
+    chain.tick(30)
+    world = entry.world
+    assert world.has("JointGravity")[wet] and world.has("JointGravity")[dry]
+    at_rest = hair_tip_height(world, dry)
+    assert hair_tip_height(world, wet) == at_rest  # both dry: the same
+    world.col("JointWater", "soak")[wet, HAIR] = 1.0  # soaked through, as a pour and soak_s would leave it
+    chain.tick()
+    part = world.col("JointGravity", "part")
+    assert part[wet, HAIR] == pytest.approx(0.5 * float(world.col("JointWater", "soak")[wet, HAIR]))
+    assert not part[dry].any() and not part[wet, :HAIR].any()  # only what has soaked weighs
+    world.col("JointWater", "soak")[wet, SPINE] = 1.0  # the spine soaks too, but no weight names it
+    chain.tick(60)
+    assert world.col("JointWater", "soak")[wet, SPINE] > 0.9 and part[wet, SPINE] == 0.0
+    low = hair_tip_height(world, wet)
+    assert low < at_rest - 0.01  # the soaked strand hangs lower
+    assert hair_tip_height(world, dry) == pytest.approx(at_rest, abs=1e-6)  # the dry one holds its pose
+    chain.water.set_properties({"soak_dry_s": 0.5})
+    chain.tick(300)  # 5 s: soak_dry_s 0.5 dries it out
+    assert not world.col("JointWater", "soak")[wet].any()
+    assert not part[wet].any()
+    assert hair_tip_height(world, wet) == pytest.approx(at_rest, abs=1e-3)  # it rose back
+
+
+def test_a_model_entry_with_no_water_weight_gets_no_joint_gravity_and_soaking_does_not_move_it(world_of):
+    world_id, entry = world_of(water={"soak": ["Hair"]}, doc=hair_back())
+    chain = Chain(world_id, entry)
+    chain.tick()
+    wet, dry = character(entry), character(entry)
+    chain.tick(30)
+    world = entry.world
+    assert not world.has("JointGravity")[wet]
+    world.col("JointWater", "soak")[wet, HAIR] = 1.0
+    chain.tick(60)
+    assert hair_tip_height(world, wet) == hair_tip_height(world, dry)
 
 
 def test_a_pour_that_misses_the_body_leaves_it_dry(world_of):
