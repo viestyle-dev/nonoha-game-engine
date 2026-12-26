@@ -1484,7 +1484,8 @@ class GrabReach:
     The turns are kept from tick to tick on top of the targets written (a motion plays on under the grab), so a few
     passes a tick reach the finger over the ticks. A humanoid limb hung on a turned joint off the grab's way (the other
     arm, the neck on a chest the grab leans) keeps the turn in the model's frame the targets written give it, against
-    the joint it hangs on as solved: it hangs as it did, not swung with the chest the grab and the body's weight lean.
+    the joint it hangs on as solved: it hangs as it did, not swung with the chest the grab and the body's weight lean;
+    what a hung joint's limits stop of that turn (a collarbone's narrow box) the joints hung on it take.
     A grab of a finger turns what a grab of its hand turns (``GRAB_LIGHT``): a finger's joints, too light to move what
     is above them, keep their targets (turned, they only jerked into their limits) and the hand's other fingers go
     with it. In floats: a few joints a tick cost less than in numpy."""
@@ -1500,6 +1501,7 @@ class GrabReach:
         self._weights = np.maximum(body.carried, 1e-6).tolist()
         self._light = GRAB_LIGHT * float(body.carried.max())  # what the root carries: the whole body
         self._chains: dict[int, GrabChain] = {}
+        self._below: dict[int, list[int]] = {}  # joint -> the humanoid joints turned hung on it (``_hung_on``)
         self._turns: dict[tuple[int, int], list[Quat]] = {}  # (slot, joint) -> its turners' turns on the written targets
 
     def _chain(self, joint: int) -> GrabChain:
@@ -1602,11 +1604,36 @@ class GrabReach:
             for n, c in todo:  # rest⁻¹ solved⁻¹ was rest × target: its turn in the model's frame as it was
                 rest = self._rest[c]
                 keep = _times(_inverse(rest), _times(_times(_inverse(solved[n]), was[n]), rest))
-                hangs = _times(keep, _quat(out[c]))
-                row = rows_of.get(c)  # into its box here: Clearance holds the limb out of the body from where it is
-                out[c] = hangs if row is None or limits is None else limits.clamp_turn(hangs, row)
-                hung.add(c)
+                self._hang(out, c, _times(keep, _quat(out[c])), hung)
         return out
+
+    def _hang(self, out: np.ndarray, joint: int, turn: Quat, hung: set[int]) -> None:
+        """Gives ``joint`` of a limb hung off a grab's way the ``turn`` that keeps it as it hung, into its box here
+        (Clearance holds the limb out of the body from where it is); what its box stops (a collarbone's narrow box
+        against the chest's lean) the joints hung on it take, into theirs, so the limb below hangs as it did."""
+        limits, rows_of = self.limits, self._rows
+        todo = [(joint, turn)]
+        while todo:
+            j, want = todo.pop()
+            row = rows_of.get(j)
+            got = want if row is None or limits is None else limits.clamp_turn(want, row)
+            out[j] = got
+            hung.add(j)
+            if got == want:
+                continue
+            left = _times(_inverse(got), want)  # the rest of the turn, in the joint's frame as it is turned
+            for c in self._hung_on(j):
+                if c not in hung:  # rest⁻¹ left rest × target: the child's frame where the joint's turned would be
+                    rest = self._rest[c]
+                    todo.append((c, _times(_inverse(rest), _times(_times(left, rest), _quat(out[c])))))
+
+    def _hung_on(self, joint: int) -> list[int]:
+        """The humanoid joints the targets turn hung on ``joint``."""
+        if joint not in self._below:
+            body, humanoid = self.body, KINDS.index("humanoid")
+            self._below[joint] = [c for c in np.flatnonzero(body.parents == joint).tolist()
+                                  if c in self._turned and body.kind[c] == humanoid]
+        return self._below[joint]
 
     @property
     def turning(self) -> bool:

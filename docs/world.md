@@ -262,7 +262,10 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   (the chest leans further than its target; against its target, the other arm still swung out 20° in the model's
   frame), as far as its limits let it: the turn kept is put into its box in the grab, so the clearance holds the limb
   out of the body from where it will be (from a turn out of its box, it held the arm out 35° and kept it so after the
-  grab). The joints' springs drive the body
+  grab). What a joint's box stops of the turn kept, the humanoid joints hung on it take, into their boxes, and so on
+  down the limb: a collarbone's narrow box (VRM's shoulder) stopped the turn on a chest the grab leans, and the other
+  hand swung up to 19 cm off where it hung; with the upper arm taking the rest, it is within 5 cm, the most of it the
+  clearance holding the arm out of the leaning chest. The joints' springs drive the body
   to those targets with its weight in the same steps as the rest, so a grab is a part of the targets and never drags
   a joint out of its limits (a pull on the point, MuJoCo's connect, did against the limits and made the body
   unstable). A finger more than 0.3 m off draws the point as from 0.3 m. Let go, the targets turn back to the written

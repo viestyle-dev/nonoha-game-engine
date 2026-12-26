@@ -272,6 +272,42 @@ def test_a_hung_limb_kept_as_far_as_its_limits_let_it():
     assert float(limits.beyond(out[limits.joints]).max()) < 1e-3  # degrees
 
 
+def two_arms_doc() -> dict:
+    """``arm_doc`` with a right upper arm under the right shoulder: a limb of two joints off a left hand's grab."""
+    doc = arm_doc()
+    doc["nodes"][9]["children"] = [11]
+    doc["nodes"].append({"name": "UpperArm.R", "translation": [-0.1, 0, 0]})
+    doc["skins"][0]["joints"] = list(range(12))
+    doc["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"]["rightUpperArm"] = {"node": 11}
+    return doc
+
+
+def test_what_a_hung_joints_box_stops_the_joints_hung_on_it_take():
+    """A chest leant further (40°) than the other shoulder (a collarbone's narrow box) can turn back: what its box
+    stops, the upper arm hung on it takes, so the upper arm hangs in the model's frame as its written target gives it,
+    within its own box."""
+    body = Body(joint_table(two_arms_doc()), BodyValues.read({"limits": True}))
+    hand, chest = body.joint_of["leftHand"], body.joint_of["chest"]
+    other, upper = body.joint_of["rightShoulder"], body.joint_of["rightUpperArm"]
+    limits = body.limits_of(dict(HUMAN))
+    assert {other, upper} <= set(limits.joints.tolist())
+    targets = np.zeros((body.size, 4))
+    targets[:, 3] = 1.0
+    _, was = body.frames(targets)
+    solver = Solver(body, HZ)
+    root = solver.root()
+    pose = solver.pose().copy()
+    pose[chest] = about_z(40.0)
+    finger = solver.reach.reached(targets, root, hand, HAND_POINT)
+    out = solver.reach.aim(targets, pose, root, [(0, hand, HAND_POINT, finger)])
+    hung = pose.copy()
+    hung[[other, upper]] = out[[other, upper]]
+    _, now = body.frames(hung)
+    assert 1.0 - abs(float(now[other] @ was[other])) > 1e-3  # the shoulder, stopped by its box, does not hang as it did
+    assert abs(float(now[upper] @ was[upper])) > 1.0 - 1e-9  # the upper arm does
+    assert float(limits.beyond(out[limits.joints]).max()) < 1e-3  # degrees
+
+
 def let_go_run(grab: bool) -> tuple[Solver, list[np.ndarray], list[np.ndarray]]:
     """3 s of the left arm's targets bent into the chest (``FOREARM_IN``, the clearance holding the hand out of it), the
     hand grabbed from 0.5 s to 1.5 s by a finger 25 cm above and 20 cm behind it (``grab``): the solver, and each
