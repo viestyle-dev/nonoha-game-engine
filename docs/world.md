@@ -486,7 +486,8 @@ Water lies on an entity joint by joint, and runs, drips, soaks in and dries ther
     capsule it goes on to the capsule next to it (parent or child) it is within a quarter of the radius of, if it is no
     higher there and that is not the joint it came from; else it stays on the end's cap.
   - Where it hangs (its surface faces down, by a cosine of 0.7) and is `drop_fall` (2.5 mm) or larger, it falls: the
-    model's frame, from rest under gravity, gone at the world's height 0 or after 2 s. At most 12 fall at once (one
+    model's frame, from rest under gravity (½ g t² after t, the same whatever the ticks), gone at the world's height 0
+    or after 2 s. At most 12 fall at once (one
     more takes the place of the one that fell first).
   - Drops dry as the film does; below 0.3 mm they are gone. Two that meet on the body become one, where the lower one
     was. Where a drop is born and which way round its capsule is the same each run (a hash of the tick and the joint).

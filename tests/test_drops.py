@@ -254,6 +254,17 @@ def test_a_falling_drop_falls_by_the_tick_between_steps_as_it_does_at_a_step_eac
     assert carried.age[0] == pytest.approx(ticked.age[0], abs=1e-6)
 
 
+def test_a_drop_falls_from_rest_half_g_t_squared_whatever_the_ticks():
+    for ticks, dt in ((20, DT), (40, DT / 2), (7, 1 / 21)):
+        drops = empty()
+        drops.joint[0], drops.at[0], drops.size[0] = FALLING, [0.0, 1.0, 0.0], 2.0 * RULES.pin
+        for _ in range(ticks):
+            carry(drops, DOWN, dt, floor)
+        t = ticks * dt
+        assert drops.at[0] == pytest.approx([0.0, 1.0 - 0.5 * 9.81 * t * t, 0.0], abs=1e-6)
+        assert drops.vel[0] == pytest.approx([0.0, -9.81 * t, 0.0], abs=1e-5)
+
+
 def test_water_steps_its_drops_at_drop_hz_keeping_what_drips_off_between_steps(world_of):  # noqa: F811
     world_id, entry = world_of(water={"soak": ["Hair"]})
     chain = Chain(world_id, entry, {"drop_hz": 20.0})  # ticks of 1/60 s: a step each 3 ticks

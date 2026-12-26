@@ -362,9 +362,10 @@ def _fall(drops: Drops, down: np.ndarray, dt: float, height_of) -> None:
     rows = np.flatnonzero(drops.joint == FALLING)
     if not len(rows):
         return
-    vel = drops.vel[rows].astype(np.float64) + down * (GRAVITY * dt)
-    at = drops.at[rows].astype(np.float64) + vel * dt
-    drops.vel[rows], drops.at[rows] = vel, at
+    gain = down * (GRAVITY * dt)  # the fall under a gravity that does not change, taken whole for the tick: a drop
+    vel = drops.vel[rows].astype(np.float64)  # from rest is ½ g t² down after t, whatever the ticks were
+    at = drops.at[rows].astype(np.float64) + (vel + 0.5 * gain) * dt
+    drops.vel[rows], drops.at[rows] = vel + gain, at
     drops.age[rows] += dt
     gone = (height_of(at) < 0.0) | (drops.age[rows] > FALL_S)
     drops.joint[rows[gone]] = NO_DROP

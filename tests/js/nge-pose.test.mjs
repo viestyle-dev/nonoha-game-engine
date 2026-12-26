@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { PoseRig, PoseTrack, facesBack, jointOrder, readPoseBundle } from '../../nonoha_game_engine/static/nge-pose.js';
+import { DROP_GRAVITY, PoseRig, PoseTrack, facesBack, fallenBack, jointOrder, readPoseBundle } from '../../nonoha_game_engine/static/nge-pose.js';
 import * as THREE from '../../nonoha_game_engine/static/vendor/three-0.187.0/three.module.js';
 
 const fixture = (name) => new URL(`./fixtures/pose/${name}`, import.meta.url);
@@ -108,8 +108,34 @@ test('PoseTrack moves a drop toward the later bundle\'s drop of the same id on t
   near(drops[0].point, [0.05, -0.15, 0]); // the same joint: halfway
   near([drops[0].radius], [0.002 - 0.0015]);
   near(drops[1].point, [0.05, -0.2, 0]); // on another joint in the later one: where it was
-  assert.equal(drops[2].falling, false); // fell in the later one: where it was
+  assert.equal(drops[2].falling, false); // fell in the later one, hung still at 1.5 (0.1 m/s is 0.01 s of fall)
   near(drops[2].point, [0.05, 0, 0]);
+});
+
+test('PoseTrack draws a drop that falls in the later bundle where its fall had put it, back along its path', () => {
+  const track = new PoseTrack();
+  const hung = { id: 4, falling: false, joint: 5, point: [0.01, -0.02, 0], radius: 0.003, velocity: [0, 0, 0] };
+  const fell = { id: 4, falling: true, joint: 0, point: [0.1, 0.5, 0], radius: 0.003, velocity: [0, -0.3, 0] };
+  track.push(bundleOf(1.0, 9, [0, 0, 0, 1], { ...dry, drops: [hung] }));
+  track.push(bundleOf(1.05, 9, [0, 0, 0, 1], { ...dry, drops: [fell] }));
+  const [falling] = track.surface(9, 1.03).drops; // 0.02 s before the later one, its fall began 0.0306 s before it
+  assert.equal(falling.falling, true);
+  near(falling.point, [0.1, 0.5 + 0.3 * 0.02 - 0.5 * DROP_GRAVITY * 0.02 * 0.02, 0]);
+  near(falling.velocity, [0, -0.3 + DROP_GRAVITY * 0.02, 0]);
+  const [still] = track.surface(9, 1.01).drops; // before its fall began: where it hung
+  assert.equal(still.falling, false);
+  near(still.point, hung.point);
+  const [later] = track.surface(9, 1.05).drops; // at the later one: its point
+  near(later.point, fell.point);
+});
+
+test('fallenBack goes back to where the drop began to fall, half its speed squared over the gravity above', () => {
+  const fell = { id: 1, falling: true, joint: 0, point: [0, 0, 0], radius: 0.003, velocity: [0.6, -0.8, 0] };
+  const hung = { id: 1, falling: false, joint: 3, point: [0, 0, 0], radius: 0.003, velocity: [0, 0, 0] };
+  const start = fallenBack(hung, fell, 1 / DROP_GRAVITY - 1e-9); // its speed is 1: it began to fall 1/g before
+  near(start.point, [-0.6 / (2 * DROP_GRAVITY), 0.8 / (2 * DROP_GRAVITY), 0]);
+  near(start.velocity, [0, 0, 0], 1e-6);
+  assert.equal(fallenBack(hung, fell, 1 / DROP_GRAVITY), hung);
 });
 
 test('PoseTrack keeps the last bundles and starts again when the time goes back', () => {

@@ -173,8 +173,8 @@ export class PoseTrack {
   /** The surface of entity `id` at engine time `time`, between the two bundles around it as sample() takes them:
    * { expressions: Float32Array, film, soak: Float32Array (each joint's water; empty: dry), dents, drops } (a dent of
    * the earlier bundle, its depth toward the later one's on the same joint; a drop of the earlier bundle, its point and
-   * radius toward the later one's of the same id where it is on the same joint, or falls in both), or null when no
-   * bundle has the id. */
+   * radius toward the later one's of the same id where it is on the same joint, or falls in both; one that falls in the
+   * later one only, where its fall had put it at `time` (fallenBack)), or null when no bundle has the id. */
   surface(id, time) {
     let before = null;
     let after = null;
@@ -200,11 +200,33 @@ export class PoseTrack {
     };
     const drops = (a.row.drops ?? []).map((drop) => {
       const next = (b.row.drops ?? []).find((d) => d.id === drop.id);
+      if (next && next.falling && !drop.falling) return fallenBack(drop, next, b.time - time);
       if (!next || next.falling !== drop.falling || next.joint !== drop.joint) return drop;
       return { ...drop, point: drop.point.map((v, k) => mix(v, next.point[k])), radius: mix(drop.radius, next.radius) };
     });
     return { expressions, film: water(a.row.film, b.row.film), soak: water(a.row.soak, b.row.soak), dents, drops };
   }
+}
+
+/** The world's gravity a falling drop of Water gains speed by (drops.py GRAVITY), metres a second a second. */
+export const DROP_GRAVITY = 9.81;
+
+/**
+ * A drop on a body in the earlier bundle (`drop`) that falls in the later one (`next`, `ahead` seconds after the time
+ * asked): where its fall had put it at that time, back along its path from `next` (a drop falls from rest, so its
+ * velocity is along the world's down and grows by DROP_GRAVITY), with its velocity then; `drop`, where it was, if it
+ * still hung then. The later bundle can be a tick or more into the fall (bundles go out less often than the ticks), so
+ * taking its point as it is would draw the drop that far down at once.
+ */
+export function fallenBack(drop, next, ahead) {
+  const speed = Math.hypot(...next.velocity);
+  if (ahead >= speed / DROP_GRAVITY) return drop;
+  const down = next.velocity.map((v) => v / speed);
+  return {
+    ...next,
+    point: next.point.map((p, k) => p - next.velocity[k] * ahead + 0.5 * DROP_GRAVITY * down[k] * ahead * ahead),
+    velocity: next.velocity.map((v, k) => v - DROP_GRAVITY * down[k] * ahead),
+  };
 }
 
 /** v turned by the inverse of the unit rotation q (x, y, z, w). */
