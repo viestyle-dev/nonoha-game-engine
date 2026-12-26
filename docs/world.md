@@ -182,7 +182,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointGrabs` | (none: written at every tick; `RayHit` gives it to every `Articulated` entity and writes the viewers' grabs) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame, in the pose `JointPose` gives, as the pages draw it: not MuJoCo's bodies, a step behind after a step and only driven toward a constrained joint's rotation), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
-| `Dents` | (none: written every tick) | `joint` i16[4] (-1: none), `point` f32[4, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[4] |
+| `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6]: slots 0 to 3 are the forces', 4 and 5 the grabs' |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
   read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
@@ -277,9 +277,10 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   grabbed. The second clearance is stepped only while a grab holds.
 - A force with `at` acts at its point, so it turns the body too. Slot k of `JointForces` with `at` presses dent k: its
   depth goes toward `|force| × per_newton` (at most `most`) while the force acts and back to 0 after it, a spring of
-  `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. A model's entry
-  gives `"dent": {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "hz": 4, "damping": 0.3}` (these are the
-  defaults) and `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM
+  `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. Slot g of
+  `JointGrabs` presses dent 4 + g at the point it holds, toward `grip` metres while it holds (fingers that hold skin
+  press into it; the grab pushes nothing). A model's entry gives `"dent": {"radius": 0.04, "per_newton": 0.0006,
+  "most": 0.012, "grip": 0.007, "hz": 4, "damping": 0.3}` (these are the defaults) and `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM
   humanoid bone name; without it, every joint).
 - Time: the tick's `dt` is solved whole in each tick, in equal steps of at most `1 / hz` seconds (property `hz`, 60),
   so the solved body is the one of the tick's time at any rate of the world (a world of 44 ticks a second: two steps
@@ -429,7 +430,8 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   (`entity` u32, `joint` i16, `point` f32[3] in the joint's frame, `distance` f32: metres along the line). At each
   tick after, the finger is that far along the line, wherever the line has gone (a drag on a screen moves it on a
   sphere about the eye; a phone moved carries it), and `RayHit` writes it to the entity's `JointGrabs` (by the
-  viewers' numbers, 2 at most) and to its `Contacts` (the point where it is now), with no push and no dent. A grab
+  viewers' numbers, 2 at most) and to its `Contacts` (the point where it is now), with no push; its dent is a grab's
+  (slot 4 + g, `grip`). A grab
   that begins off the bodies holds nothing until the finger is lifted; touch 0 or 1 lets go. A press that goes on as
   a grab keeps its `since` (one touch). How a page tells a grab from a press (a long press, a button) is the page's.
 - A system reacts to a new touch by its `since` (read `Contacts` with a `Query`).

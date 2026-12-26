@@ -18,6 +18,8 @@ from nonoha_game_engine.articulation import (
     DENTS,
     JOINT_POSE,
     JOINT_TARGETS,
+    MAX_DENTS,
+    MAX_FORCES,
     MAX_JOINTS,
 )
 from nonoha_game_engine.ecs import World
@@ -183,13 +185,17 @@ def test_node_sends_the_expressions_wetness_and_dents_the_world_has(world_entry,
     world.add(a, "Articulated", model=0)
     world.add(a, "Expressions", weight=[0.0, 1.0] + [0.0] * (MAX_EXPRESSIONS - 2))
     world.add(a, "Wetness", value=0.5)
-    world.add(a, "Dents", joint=[-1, 2, -1, -1], point=[[0, 0, 0], [0.001, 0.002, 0.003], [0, 0, 0], [0, 0, 0]],
-              radius=[0, 0.04, 0, 0], depth=[0, 0.005, 0, 0])
+    joint, point, radius, depth = [-1] * MAX_DENTS, [[0, 0, 0]] * MAX_DENTS, [0.0] * MAX_DENTS, [0.0] * MAX_DENTS
+    joint[1], point[1], radius[1], depth[1] = 2, [0.001, 0.002, 0.003], 0.04, 0.005  # a force's
+    joint[MAX_FORCES], point[MAX_FORCES], radius[MAX_FORCES], depth[MAX_FORCES] = 5, [0, 0.01, 0], 0.04, 0.007  # a grab's
+    world.add(a, "Dents", joint=joint, point=point, radius=radius, depth=depth)
     bundle = np.asarray(publish(PoseBundleNode("pose"), world_id, entry, 1, 0.0)[0][1][0]).tobytes()
     at = HEAD.size + ROW.size + ROOT.size  # no joints yet
-    assert SURFACE.unpack_from(bundle, at) == (MAX_EXPRESSIONS, 1, 32768)
+    assert SURFACE.unpack_from(bundle, at) == (MAX_EXPRESSIONS, 2, 32768)
     assert bundle[at + SURFACE.size:at + SURFACE.size + 2] == bytes([0, 255])
-    assert DENT_ROW.unpack_from(bundle, at + SURFACE.size + MAX_EXPRESSIONS) == (2, 1, 2, 3, 40, 50)
+    first = at + SURFACE.size + MAX_EXPRESSIONS
+    assert DENT_ROW.unpack_from(bundle, first) == (2, 1, 2, 3, 40, 50)
+    assert DENT_ROW.unpack_from(bundle, first + DENT_ROW.size) == (5, 0, 10, 0, 40, 70)
 
 
 def test_node_does_not_read_a_type_of_another_form_and_warns_once(world_entry, caplog):

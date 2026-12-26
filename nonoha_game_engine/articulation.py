@@ -32,12 +32,12 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``JointGrabs`` | (none: written at every tick; ``touch.RayHitSystem`` gives it to every Articulated entity and writes the viewers' grabs) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
 | ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``touch_base``, ``touch_across``, ``touch_thin``, ``touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` and ``base`` f32[MAX_JOINTS, 3] (the end and the start of its capsule's line, in the joint's frame; ``base`` 0: the joint), ``across`` f32[MAX_JOINTS, 3] and ``thin`` f32[MAX_JOINTS] (its section is ``thin`` times as thick along the unit ``across`` as it is wide; 1: round), ``radius`` f32[MAX_JOINTS] (its section's half width), ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count``, ``time`` f64 (the world's seconds of the tick the frames are of) |
-| ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_FORCES] |
+| ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_DENTS] (-1: none), ``point`` f32[MAX_DENTS, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_DENTS]: slots 0 to MAX_FORCES - 1 are the forces', the next MAX_GRABS the grabs' |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
 {kind: [hz, damping ratio]}, "bone_gains": {part of a VRM humanoid bone name: [hz, damping ratio]}, "radii": {kind:
 metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
-"dent": {"radius", "per_newton", "most", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
+"dent": {"radius", "per_newton", "most", "grip", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
 null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1, "clearance": metres or null, "ground": [parts of joint
 names] or null, "balance": a part of a joint name or null}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
 may be touched (a part of the joint's node name or of its VRM humanoid bone name); without it every joint may be.
@@ -97,7 +97,9 @@ arm whose own target is in the chest is held back only by the core.
 Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
 ``JointForces`` presses dent ``k``: while the force acts, the dent's depth is driven toward ``|force| × per_newton``
 (at most ``most`` metres), and after it, back to 0, as a spring of ``hz`` and ``damping`` ratio solved in the same steps
-as the joints, so a dent sinks, comes back and wobbles a little. A dent at rest with no force is let go (joint -1).
+as the joints, so a dent sinks, comes back and wobbles a little. Slot ``g`` of ``JointGrabs`` presses dent
+``MAX_FORCES + g`` at the point it holds, toward ``grip`` metres while it holds (fingers that hold skin press into it;
+the grab itself pushes nothing). A dent at rest with nothing pressing it is let go (joint -1).
 
 Constraints: the joint table's constraints (a VRM's ``VRMC_node_constraint``: roll, aim, rotation; ``joint_constraints``)
 give their joints' rotations from the solved pose, in the pose the node writes. A constrained joint's body is driven
@@ -200,6 +202,7 @@ from .system_node import SystemNode
 MAX_JOINTS = 256
 MAX_FORCES = 4
 MAX_GRABS = 2
+MAX_DENTS = MAX_FORCES + MAX_GRABS  # a dent for each force and each grab
 GRAB_REACH = 0.3  # metres a grab's point is drawn toward at most: a finger farther off draws it as from this far
 FOLLOW_NEAR = 0.01  # a constrained joint within this part of the model's size of the joint it follows is held on it
 GRAB_TURNERS = 5  # joints at most a grab turns toward its finger: the grabbed one and those above it, not a root
@@ -209,7 +212,8 @@ GRAB_PASSES = 1  # passes of those turns in a tick: each tick goes on from the t
 GRAB_GIVE = 0.6  # the part of the way to the finger a pass goes: the ticks' passes reach it
 GRAB_EVEN = 0.01  # the damping of a pass's least squares, a share of its matrix's mean diagonal: no turn grows large
 # where the joints can hardly move the point
-DEFAULT_DENT = {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "hz": 4.0, "damping": 0.3}  # m, m/N, m, hz, ratio
+DEFAULT_DENT = {"radius": 0.04, "per_newton": 0.0006, "most": 0.012, "grip": 0.007, "hz": 4.0,
+                "damping": 0.3}  # m, m/N, m, m, hz, ratio
 KINDS = ("humanoid", "spring", "other")
 DEFAULT_GAINS = {"humanoid": (4.0, 1.0), "spring": (1.5, 0.3), "other": (3.0, 0.7)}  # hz, damping ratio
 DEFAULT_RADII = {"humanoid": 0.035, "spring": 0.008, "other": 0.01}  # metres
@@ -268,9 +272,9 @@ JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "r
                              "thin": {"dtype": "f32", "shape": [MAX_JOINTS], "default": [1.0] * MAX_JOINTS},
                              "radius": {"dtype": "f32", "shape": [MAX_JOINTS]}, "touch": {"dtype": "u8", "shape": [MAX_JOINTS]},
                              "count": {"dtype": "u16"}, "time": {"dtype": "f64"}}}
-DENTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
-                    "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]}, "radius": {"dtype": "f32", "shape": [MAX_FORCES]},
-                    "depth": {"dtype": "f32", "shape": [MAX_FORCES]}, "speed": {"dtype": "f32", "shape": [MAX_FORCES]}}}
+DENTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_DENTS], "default": [-1] * MAX_DENTS},
+                    "point": {"dtype": "f32", "shape": [MAX_DENTS, 3]}, "radius": {"dtype": "f32", "shape": [MAX_DENTS]},
+                    "depth": {"dtype": "f32", "shape": [MAX_DENTS]}, "speed": {"dtype": "f32", "shape": [MAX_DENTS]}}}
 JOINT_POSE = {"public": True, "persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
                                                           "root": {"dtype": "f32", "shape": [3]}, "count": {"dtype": "u16"}}}
 
@@ -2135,7 +2139,7 @@ class ArticulationSystem(SystemNode):
             count[row] = n
             positions, rotations = solver.pose_frames()  # what the pages draw: a line is tested on it
             self._capsules(world, row, solver.body, positions, rotations, ctx.now)
-            self._dents(world, row, solver.body, positions, rotations, presses, steps * solver.h)
+            self._dents(world, row, solver.body, positions, rotations, presses, grabs, steps * solver.h)
             alive.add(key)
         for key in [k for k in self._solvers if k not in alive]:
             del self._solvers[key]
@@ -2166,28 +2170,34 @@ class ArticulationSystem(SystemNode):
 
     @staticmethod
     def _dents(world, row: int, body: Body, positions: np.ndarray, rotations: np.ndarray,
-               presses: list[tuple[int, int, np.ndarray, float]], seconds: float) -> None:
-        """Drive each dent toward the depth of its press (or back to 0) for the seconds solved."""
+               presses: list[tuple[int, int, np.ndarray, float]], grabs: Grabs | None, seconds: float) -> None:
+        """Drive each dent toward the depth of its press or grab (or back to 0) for the seconds solved."""
         joint = world.col("Dents", "joint")[row]
-        if not presses and not (joint >= 0).any():
+        held = [] if grabs is None else [(MAX_FORCES + g, j, grabs.points[g])
+                                         for g, j in enumerate(grabs.joints[:MAX_GRABS].tolist()) if 0 <= j < body.size]
+        if not presses and not held and not (joint >= 0).any():
             return  # no dent: nothing moves
         point = world.col("Dents", "point")[row]
         depth, speed = world.col("Dents", "depth")[row], world.col("Dents", "speed")[row]
         values = body.dent
-        target = np.zeros(MAX_FORCES)
+        target = np.zeros(MAX_DENTS)
         for slot, j, at, newtons in presses:
             inverse = rotations[j] * CONJUGATE
             joint[slot], point[slot] = j, quat_rotate(inverse, at - positions[j])
             world.col("Dents", "radius")[row, slot] = values["radius"]
             target[slot] = min(newtons * values["per_newton"], values["most"])
+        for slot, j, at in held:  # the point a grab holds is in its joint's frame already
+            joint[slot], point[slot] = j, at
+            world.col("Dents", "radius")[row, slot] = values["radius"]
+            target[slot] = values["grip"]
         omega = 2.0 * np.pi * values["hz"]
         steps = max(1, int(np.ceil(seconds * values["hz"] * 20.0))) if seconds > 0 else 0
         for _ in range(steps):  # semi-implicit Euler in steps of 1/20 of the spring's period
             h = seconds / steps
             speed += h * (omega**2 * (target - depth) - 2.0 * values["damping"] * omega * speed)
             depth += h * speed
-        pressed = np.zeros(MAX_FORCES, dtype=bool)
-        pressed[[slot for slot, *_ in presses]] = True
+        pressed = np.zeros(MAX_DENTS, dtype=bool)
+        pressed[[slot for slot, *_ in presses] + [slot for slot, *_ in held]] = True
         rest = ~pressed & (np.abs(depth) < 1e-4) & (np.abs(speed) < 1e-3)
         joint[rest], depth[rest], speed[rest] = -1, 0.0, 0.0
 

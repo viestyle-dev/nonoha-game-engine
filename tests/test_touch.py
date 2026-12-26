@@ -23,7 +23,7 @@ from test_articulation import (
 )
 
 from nonoha_game_engine import requests, systems, worlds
-from nonoha_game_engine.articulation import ArticulationSystem, quat_rotate
+from nonoha_game_engine.articulation import MAX_FORCES, ArticulationSystem, quat_rotate
 from nonoha_game_engine.ecs import World
 from nonoha_game_engine.schema import SCHEMA
 from nonoha_game_engine.skeleton import SkinFaces
@@ -365,6 +365,10 @@ def test_a_grab_holds_the_point_it_first_touches_and_draws_it_to_the_finger_with
     assert moved[0] > 0.04  # drawn toward the finger
     assert angle(world.col("JointPose", "rot")[row, SPINE]) > 1.0  # the spine bends with it: one body
     assert max(depths) == 0.0  # a grab does not push
+    assert world.col("Dents", "joint")[row].tolist()[MAX_FORCES:] == [HEAD, -1]  # it dents in its own slot
+    assert world.col("Dents", "point")[row, MAX_FORCES].tolist() == pytest.approx(
+        world.col("JointGrabs", "point")[row, 0].tolist())  # where it holds
+    assert float(world.col("Dents", "depth")[row, MAX_FORCES]) == pytest.approx(0.007, abs=0.001)  # grip, at rest
     for _ in range(30):  # the line leaves the head: the grab still holds
         chain.tick(row=viewer_row(2, eye, touch=GRAB, origin=(0.3, 1.53, 1)))
     assert world.col("JointGrabs", "joint")[row, 0] == HEAD
@@ -375,6 +379,7 @@ def test_a_grab_holds_the_point_it_first_touches_and_draws_it_to_the_finger_with
     assert not world.has("ViewerHold")[viewer]
     chain.tick(180, row=viewer_row(2, eye, origin=eye))
     assert angle(world.col("JointPose", "rot")[row, SPINE]) == pytest.approx(spine_rest, abs=0.5)  # its own pose
+    assert world.col("Dents", "joint")[row, MAX_FORCES] == -1  # the skin let go comes back and the dent is let go
 
 
 def test_a_press_that_goes_on_as_a_grab_is_one_touch(world_of):
