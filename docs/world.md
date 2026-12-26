@@ -475,7 +475,9 @@ Water lies on an entity joint by joint, and runs, drips, soaks in and dries ther
   - What soaks in weighs where the entry's `water.weight` names it (`{"Hair": 1}`: parts of joint or humanoid bone
     names to 0..1): the entity gets `JointGravity`, and a joint a part names (the first) feels its `soak` times that
     weight more of its weight, so a strand or a hem hangs lower while it is wet and rises as it dries. A joint no part
-    names (the trunk under wet cloth) feels none more. Not written: nothing weighs.
+    names (the trunk under wet cloth) feels none more. Not written, or naming no joint, or 0 for each: nothing weighs
+    and the entity gets no `JointGravity`. When the resource table is read again, the parts go back to 0 and are
+    written as the table now gives, so an entry that weighs no more lets go of what it weighed.
   - A joint that soaks wicks: it draws water from each joint next to it that is wetter (that one's `soak` where it
     soaks too, its `film` where it does not), whatever their heights, 1/e of the difference left after `wick_s` (2)
     seconds. Water spreads along a strand and through cloth, and the hair over a wet head takes it in. A joint

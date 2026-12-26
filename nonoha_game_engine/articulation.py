@@ -1738,17 +1738,16 @@ class Solver:
         self._root_places = body.offsets[body.roots]  # the roots' rest places (the mocap bodies' with no offset)
         self.held = 0  # the joints a step took out of their limits and that were put back on their edge
         self.resets = 0  # the ticks in which MuJoCo found a bad acceleration and put the body back at rest
-        self._felt = body.gravity.astype(np.float64)  # the part of its weight each body feels now (weigh)
         self._pose = self._solved()
 
     def weigh(self, part: np.ndarray) -> None:
         """Let each joint's body feel ``part`` (0..1, one per joint) more of its weight than its kind gives it, the sum
         held to 1, from the next step on (MuJoCo's gravcomp takes the rest away); 0 everywhere is the kind's own."""
-        felt = np.clip(self.body.gravity + np.asarray(part, dtype=np.float64), 0.0, 1.0)
-        if np.array_equal(felt, self._felt):
-            return
-        self._felt = felt
-        self.model.body_gravcomp[self.bodies] = 1.0 - felt
+        felt = self.body.gravity + part  # a new array of f64: the kind's part and the part more
+        np.minimum(felt, 1.0, out=felt)  # np.clip of a small array takes about twice as long
+        np.maximum(felt, 0.0, out=felt)
+        np.subtract(1.0, felt, out=felt)  # what gravcomp takes away
+        self.model.body_gravcomp[self.bodies] = felt
 
     def advance(self, dt: float, targets: np.ndarray, forces: np.ndarray, max_steps: int,
                 torques: np.ndarray | None = None, max_turn: float = 0.0, grabs: Grabs | None = None) -> int:

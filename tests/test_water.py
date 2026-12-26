@@ -296,8 +296,10 @@ def test_hair_that_has_soaked_up_water_hangs_lower_by_the_entry_s_weight_and_ris
     assert hair_tip_height(world, wet) == pytest.approx(at_rest, abs=1e-3)  # it rose back
 
 
-def test_a_model_entry_with_no_water_weight_gets_no_joint_gravity_and_soaking_does_not_move_it(world_of):
-    world_id, entry = world_of(water={"soak": ["Hair"]}, doc=hair_back())
+@pytest.mark.parametrize("water", [{"soak": ["Hair"]}, {"soak": ["Hair"], "weight": {"Tail": 1.0}},
+                                   {"soak": ["Hair"], "weight": {"Hair": 0.0}}])
+def test_a_model_entry_that_weighs_no_joint_gets_no_joint_gravity_and_soaking_does_not_move_it(world_of, water):
+    world_id, entry = world_of(water=water, doc=hair_back())
     chain = Chain(world_id, entry)
     chain.tick()
     wet, dry = character(entry), character(entry)
@@ -307,6 +309,38 @@ def test_a_model_entry_with_no_water_weight_gets_no_joint_gravity_and_soaking_do
     world.col("JointWater", "soak")[wet, HAIR] = 1.0
     chain.tick(60)
     assert hair_tip_height(world, wet) == hair_tip_height(world, dry)
+
+
+def write_water(tmp_path, water) -> None:
+    """The resource table of world_of with the model entry's ``water`` written anew (read it with load_resources)."""
+    entry_def = {"name": "m", "file": "models/m.vrm", "water": water}
+    (tmp_path / "resources.json").write_text(json.dumps({"format": 1, "kinds": ["none"], "models": [entry_def]}))
+
+
+def test_the_table_read_again_gives_the_weight_of_what_has_soaked_and_lets_it_go(world_of, tmp_path):
+    world_id, entry = world_of(water={"soak": ["Hair"]}, doc=hair_back())
+    chain = Chain(world_id, entry)
+    chain.tick()
+    wet = character(entry)
+    chain.tick(30)
+    world = entry.world
+    at_rest = hair_tip_height(world, wet)
+    assert not world.has("JointGravity")[wet]
+    write_water(tmp_path, {"soak": ["Hair"], "weight": {"Hair": 0.5}})
+    requests.load_resources(entry.ctx)
+    world.col("JointWater", "soak")[wet, HAIR] = 1.0
+    chain.tick()
+    assert world.has("JointGravity")[wet]
+    assert world.col("JointGravity", "part")[wet, HAIR] > 0.45
+    chain.tick(60)
+    assert hair_tip_height(world, wet) < at_rest - 0.01  # it weighs as the table now gives
+    write_water(tmp_path, {"soak": ["Hair"]})
+    requests.load_resources(entry.ctx)
+    chain.tick()
+    assert world.col("JointWater", "soak")[wet, HAIR] > 0.5  # still soaked
+    assert not world.col("JointGravity", "part")[wet].any()  # but it weighs no more
+    chain.tick(60)
+    assert hair_tip_height(world, wet) == pytest.approx(at_rest, abs=1e-3)
 
 
 def test_a_pour_that_misses_the_body_leaves_it_dry(world_of):
