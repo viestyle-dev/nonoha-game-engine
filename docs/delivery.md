@@ -158,7 +158,7 @@ no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](
 | Bytes | Type | Content |
 | --- | --- | --- |
 | 0 | `u32` | tick |
-| 4 | `u16` | format (9) |
+| 4 | `u16` | format (10) |
 | 6 | `u16` | rows N |
 | 8 | `f64` | time: `now` of the step, the time of `signals` |
 | 16 | rows | N rows, each 24 + 8 J bytes and the surface |
@@ -170,7 +170,7 @@ no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](
 | 6 | `u16` | joints J (`JointPose.count`) |
 | 8 | `f32[3]`, `u32` | how far the root joints stand off their rest places (`JointPose.root`), x y z in metres of the model's frame; 0 |
 | 24 | `i16[J, 4]` | each joint's rotation relative to its rest rotation, x y z w in steps of 1/32767, w 0 or more |
-| 24 + 8 J | `u8`, `u8`, `u16`, `u8`, `u8`, `u16`, `u16`, 2 zeros | the surface: expressions E, dents D, wet joints W (J while any joint has water, else 0), drops P, pale spots S, flushed joints F (J while any joint flushes, else 0), folded joints K (J while any joint folds 0.1 mm or more, else 0) |
+| 24 + 8 J | `u8`, `u8`, `u16`, `u8`, `u8`, `u16`, `u16`, `u16` | the surface: expressions E, dents D, wet joints W (J while any joint has water, else 0), drops P, pale spots S, flushed joints F (J while any joint flushes, else 0), folded joints K (J while any joint folds 0.1 mm or more, else 0), swaying joints G (those whose flesh sways 0.1 mm or more) |
 | 36 + 8 J | `u8[E]` | each expression's weight (steps of 1/255), in the order of the model entry's `expressions` |
 | 36 + 8 J + E | `u8[W]`, `u8[W]` | each joint's `JointWater.film`, then each joint's `soak` (steps of 1/255) |
 | 36 + 8 J + E + 2 W | `u8[F]` | each joint's `JointBlood.flush` (steps of 1/255) |
@@ -178,6 +178,7 @@ no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](
 | 36 + 8 J + E + 2 W + F + K | D × 14 bytes | each dent: joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm), depth `i16` (0.1 mm; below 0 it bulges), pressed `u8` (1 while a press or a grab holds it, however shallow; 0 while it comes back), a zero |
 | 36 + 8 J + E + 2 W + F + K + 14 D | P × 18 bytes | each drop of `WaterDrops`: id `u8` (the same from bundle to bundle), falling `u8` (1: it fell off), joint `u16`, point `i16[3]` (0.1 mm, the joint's frame; falling, the model's), radius `u16` (0.01 mm), velocity `i16[3]` (mm/s, the same frame) |
 | 36 + 8 J + E + 2 W + F + K + 14 D + 18 P | S × 12 bytes | each pale spot of `JointBlood`: slot `u8` (the same spot has the same slot from bundle to bundle; 0..5 a dent's, 6..10 a flush place's), drained `i8` (steps of 1/127: 1 the blood is all out, below 0 more than at rest), joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm) |
+| 36 + 8 J + E + 2 W + F + K + 14 D + 18 P + 12 S | G × 5 bytes | each swaying joint of `JointFlesh`: joint `u16`, how far its flesh stands off where its bone holds it `i8[3]` (steps of 0.2 mm, the model's frame, at most 25.4 mm) |
 | | | zeros to a multiple of 8 bytes |
 
 - Little endian. A row starts on a multiple of 8. It goes out at every publish step (the bundled sample model, 154
@@ -187,7 +188,7 @@ no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](
   `{"persist": true, "fields": {"weight": {"dtype": "f32", "shape": [16]}}}`). Only the dents that hold a joint are
   sent. A dry entity sends no water (W 0): the bundled sample model wet on every joint adds 308 bytes, and each drop
   18 (32 at most: 576). A pale spot adds 12 bytes (6 at most), a flush 1 byte a joint while any joint flushes (the
-  bundled sample model: 154), and a fold 1 byte a joint while any joint folds (154).
+  bundled sample model: 154), a fold 1 byte a joint while any joint folds (154), and a swaying joint 5 bytes.
 
 ## stats
 

@@ -4,7 +4,7 @@ In the publish phase it reads ``JointPose`` (``articulation.py``) of every entit
 bundle on the output ``bundle`` (u8, its length the bundle's), then the step. A page reads it with
 ``static/nge-pose.js`` and draws the pose on the bones of the same model (the catalog's ``model_defs``).
 
-The bundle (little endian; ``FORMAT`` 9):
+The bundle (little endian; ``FORMAT`` 10):
 
 - the head, 16 bytes: tick u32, format u16, rows u16, time f64 (seconds since the world's first tick, the time of the
   signals, so a page places it on the clock it learns from them);
@@ -13,7 +13,7 @@ The bundle (little endian; ``FORMAT`` 9):
   its rotation relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more);
 - then the row's surface: expressions u8, dents u8, wet joints u16 (W: the row's joints where any joint has water,
   else 0), drops u8, pale spots u8, flushed joints u16 (F: the row's joints where any joint flushes, else 0), folded
-  joints u16 (K: the row's joints where any joint folds, else 0) and 2 zeros, each expression's weight u8 (steps of
+  joints u16 (K: the row's joints where any joint folds, else 0), swaying joints u16 (J), each expression's weight u8 (steps of
   1/255), each joint's film then each joint's soak u8 (W of each, steps of 1/255), each joint's flush u8 (F, steps of
   1/255), each joint's fold u8 (K, steps of 0.2 mm, at most 51 mm), each dent (14 bytes): joint u16, point i16 x, y, z (millimetres in the joint's
   frame), radius u16 (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges), pressed u8 (1: a press or a
@@ -23,7 +23,8 @@ The bundle (little endian; ``FORMAT`` 9):
   (hundredths of a millimetre), velocity i16 x, y, z (millimetres a second, in the same frame), and each pale spot
   (12 bytes): slot u8 (the same spot has the same slot from bundle to bundle), drained i8 (steps of 1/127: 1 the blood
   is all out, below 0 more blood than at rest), joint u16, point i16 x, y, z (millimetres in the joint's frame),
-  radius u16 (millimetres); then zeros to a multiple of 8 bytes.
+  radius u16 (millimetres), and each swaying joint (5 bytes): joint u16, how far its flesh stands off where its bone
+  holds it i8 x, y, z (steps of 0.2 mm in the model's frame, at most 25.4 mm); then zeros to a multiple of 8 bytes.
 
 So every row starts on a multiple of 8. A world with no Articulated entity sends nothing.
 
@@ -31,7 +32,7 @@ The surface comes from the entity's types, when the world has them: ``Expression
 0..1, in the order of the model entry's ``expressions``), ``JointWater`` and ``WaterDrops`` (``water.py``,
 ``drops.py``), ``Dents`` (``articulation.py``; only the dents that hold a joint), ``JointBlood`` (``blood.py``; the
 spots that hold a joint, and the flush while any joint flushes) and ``JointFlesh`` (``flesh_motion.py``; the fold
-while any joint folds). The form of ``Expressions`` is below; a world declares it (a
+while any joint folds, and the joints whose flesh sways a step or more). The form of ``Expressions`` is below; a world declares it (a
 scene's type), and one in another form is not read (a warning, once).
 """
 
@@ -57,16 +58,19 @@ from .system_node import SystemNode
 from .systems import Context
 from .water import JOINT_WATER
 
-FORMAT = 9
+FORMAT = 10
 HEAD = struct.Struct("<IHHd")
 ROW = struct.Struct("<IHH")
 ROOT = struct.Struct("<fffI")  # the root joints' offset x y z (m), 0: in steps of 1 mm, a root that moves slowly
 # jumped a millimetre at a time on a page, and so did the feet its legs hold on the floor
-SURFACE = struct.Struct("<BBHBBHHxx")  # expressions, dents, wet joints, drops, pale spots, flushed, folded joints
+SURFACE = struct.Struct("<BBHBBHHH")  # expressions, dents, wet joints, drops, pale spots, flushed, folded, swaying
 FOLD_STEP = 0.0002  # metres: a joint's fold is sent in these steps (u8: at most 51 mm)
 DENT_ROW = struct.Struct("<HhhhHhBx")  # joint, point x y z (mm), radius (mm), depth (0.1 mm), pressed, 0
 DROP_ROW = struct.Struct("<BBHhhhHhhh")  # id, falling, joint, point x y z (0.1 mm), radius (0.01 mm), velocity (mm/s)
 PALE_ROW = struct.Struct("<BbHhhhH")  # slot, drained (1/127), joint, point x y z (mm), radius (mm)
+JIGGLE_ROW = struct.Struct("<Hbbb")  # joint, how far its flesh stands off its bone x y z (0.2 mm)
+JIGGLE_STEP = 0.0002  # metres: a joint's sway is sent in these steps (i8: at most 25.4 mm)
+JIGGLE_DTYPE = np.dtype([("joint", "<u2"), ("shift", "i1", (3,))])  # JIGGLE_ROW as a numpy record (5 bytes)
 ROT_STEPS = 32767
 MAX_EXPRESSIONS = 16
 EXPRESSIONS = {"persist": True, "fields": {"weight": {"dtype": "f32", "shape": [MAX_EXPRESSIONS]}}}
@@ -115,7 +119,15 @@ class Pale(NamedTuple):
     radius: float
 
 
-JointValues = Sequence[float] | np.ndarray  # a value for each joint: the node passes its copy of the world's column,
+class Jiggle(NamedTuple):
+    """The joints whose flesh sways (``JointFlesh.jiggle``) as a row carries them: the joints (g) and how far the flesh
+    of each stands off where its bone holds it (g × 3; m, the model's frame)."""
+
+    joints: Sequence[int] | np.ndarray = ()
+    shift: Sequence[Sequence[float]] | np.ndarray = ()
+
+
+JointValues =Sequence[float] | np.ndarray  # a value for each joint: the node passes its copy of the world's column,
 # so a row's values are not turned into Python's floats and back to an array
 
 
@@ -132,6 +144,7 @@ class Surface(NamedTuple):
     pale: Sequence[Pale] = ()
     flush: JointValues = ()
     fold: JointValues = ()
+    jiggle: Jiggle = Jiggle()
 
 
 def _steps(value: float, per: float, low: int, high: int) -> int:
@@ -152,7 +165,7 @@ def surface_bytes(surface: Surface) -> bytes:
     if len(surface.film) != len(surface.soak):
         raise ValueError("a surface has as many joints' soak as film")
     parts = [SURFACE.pack(len(surface.expressions), len(surface.dents), len(surface.film), len(surface.drops),
-                          len(surface.pale), len(surface.flush), len(surface.fold)),
+                          len(surface.pale), len(surface.flush), len(surface.fold), len(surface.jiggle.joints)),
              _units(surface.expressions), _units(surface.film), _units(surface.soak), _units(surface.flush),
              _units(np.asarray(surface.fold, dtype=np.float64) / (255 * FOLD_STEP))]
     for dent in surface.dents:
@@ -168,6 +181,12 @@ def surface_bytes(surface: Surface) -> bytes:
         x, y, z = (_steps(v, 1000, -32768, 32767) for v in spot.point)
         parts.append(PALE_ROW.pack(spot.slot & 0xFF, _steps(spot.drained, 127, -127, 127), spot.joint, x, y, z,
                                    _steps(spot.radius, 1000, 0, 65535)))
+    if len(surface.jiggle.joints):  # all at once: the bytes JIGGLE_ROW.pack of each, its steps as _steps rounds them
+        rows = np.zeros(len(surface.jiggle.joints), dtype=JIGGLE_DTYPE)
+        rows["joint"] = surface.jiggle.joints
+        rows["shift"] = np.clip(np.rint(np.asarray(surface.jiggle.shift, dtype=np.float64) * (1 / JIGGLE_STEP)),
+                                -127, 127)
+        parts.append(rows.tobytes())
     out = b"".join(parts)
     return out + bytes(-len(out) % 8)
 
@@ -274,9 +293,14 @@ class PoseBundleNode(SystemNode):
             if (flush_of > 0.0).any():  # none flushes: none sent
                 flush = flush_of.astype(np.float64)
         fold: JointValues = ()
+        jiggle = Jiggle()
         if self._readable(world, "JointFlesh", JOINT_FLESH) and world.has("JointFlesh")[row]:
             n = int(world.col("JointPose", "count")[row])
             fold_of = world.col("JointFlesh", "fold")[row, :n]
             if (fold_of >= 0.5 * FOLD_STEP).any():  # none folds a step: none sent
                 fold = fold_of.astype(np.float64)
-        return Surface(expressions, film, soak, dents, drops, pale, flush, fold)
+            jiggle_of = world.col("JointFlesh", "jiggle")[row, :n]
+            swaying = np.flatnonzero((np.abs(jiggle_of) >= 0.5 * JIGGLE_STEP).any(axis=1))  # a step or more
+            if len(swaying):
+                jiggle = Jiggle(swaying, jiggle_of[swaying].astype(np.float64))
+        return Surface(expressions, film, soak, dents, drops, pale, flush, fold, jiggle)

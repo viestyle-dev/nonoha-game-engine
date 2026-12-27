@@ -13,7 +13,7 @@ const near = (actual, expected, eps = 1e-4) =>
     `${[...actual]} is not near ${expected}`);
 const dry = {
   expressions: new Float32Array(0), film: new Float32Array(0), soak: new Float32Array(0), flush: new Float32Array(0),
-  fold: new Float32Array(0), dents: [], drops: [], pale: [],
+  fold: new Float32Array(0), dents: [], drops: [], pale: [], jiggle: [],
 };
 const bundleOf = (time, id, rot, surface = dry) =>
   ({ tick: 0, time, rows: new Map([[id, { model: 0, count: rot.length / 4, rot: Float32Array.from(rot), ...surface }]]) });
@@ -37,6 +37,9 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
     { slot: 0, drained: 95 / 127, joint: 1, point: [0.01, -0.02, 0.003], radius: 0.017 },
     { slot: 9, drained: -25 / 127, joint: 0, point: [0, 0.004, 0], radius: 0.009 }, // below 0: redder than at rest
   ]);
+  assert.equal(a.jiggle.length, 1);
+  assert.equal(a.jiggle[0].joint, 1);
+  near(a.jiggle[0].shift, [0.002, -0.0034, 0.0254], 1e-9); // metres, in steps of 0.2 mm
   assert.equal(a.dents.length, 2);
   assert.deepEqual(a.dents[0], { joint: 1, point: [0.01, -0.02, 0.003], radius: 0.04, depth: 0.0015, pressed: true });
   assert.deepEqual(a.dents[1], { joint: 0, point: [0, 0, 0], radius: 0.03, depth: -0.0002, pressed: false }); // below 0: it bulges
@@ -55,6 +58,7 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   assert.equal(b.flush.length, 0); // no joint flushes
   assert.equal(b.fold.length, 0); // no joint folds
   assert.deepEqual(b.pale, []);
+  assert.deepEqual(b.jiggle, []); // no joint sways
   near(a.root, [0.012, -0.034, 0.0056], 1e-7); // metres, less than a millimetre kept
   near(b.root, [0, 0, 0]);
 });
@@ -129,6 +133,19 @@ test('PoseTrack takes the fold between the two bundles around a time', () => {
   track.push(bundleOf(2.0, 9, [0, 0, 0, 1], dry)); // none folds a step: none sent
   near(track.surface(9, 1.25).fold, [0.003, 0], 1e-7); // toward 0 on each joint
   near(track.surface(9, 2.5).fold, []);
+});
+
+test('PoseTrack takes each joint\'s sway between the two bundles around a time, from or to 0 where one has none', () => {
+  const track = new PoseTrack();
+  const sway = (...joints) => ({ ...dry, jiggle: joints.map(([joint, shift]) => ({ joint, shift })) });
+  track.push(bundleOf(1.0, 9, [0, 0, 0, 1], sway([3, [0.004, 0, -0.002]], [5, [0, 0.002, 0]])));
+  track.push(bundleOf(2.0, 9, [0, 0, 0, 1], sway([3, [0, 0.004, 0.002]], [7, [0.002, 0, 0]])));
+  const s = new Map(track.surface(9, 1.25).jiggle.map(({ joint, shift }) => [joint, shift]));
+  assert.deepEqual([...s.keys()].sort(), [3, 5, 7]);
+  near(s.get(3), [0.003, 0.001, -0.001], 1e-9); // toward the later one's
+  near(s.get(5), [0, 0.0015, 0], 1e-9); // swaying less than a step later: toward 0
+  near(s.get(7), [0.0005, 0, 0], 1e-9); // from 0
+  near(new Map(track.surface(9, 2.5).jiggle.map(({ joint, shift }) => [joint, shift])).get(7), [0.002, 0, 0], 1e-9);
 });
 
 test('PoseTrack moves a drop toward the later bundle\'s drop of the same id on the same joint', () => {

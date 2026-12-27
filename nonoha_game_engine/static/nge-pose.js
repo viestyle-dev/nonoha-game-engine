@@ -7,16 +7,19 @@
 // off their rest places as f32 x, y, z (metres in the model's frame) and u32 0, and per joint its rotation relative to the
 // rest rotation as i16 x, y, z, w in steps of 1/32767; then the row's surface: expressions u8,
 // dents u8, wet joints u16 (W: the row's joints, or 0 when it is dry), drops u8, pale spots u8, flushed joints u16 (F:
-// the row's joints, or 0 when none flushes), folded joints u16 (K: the row's joints, or 0 when none folds) and 2 zeros,
+// the row's joints, or 0 when none flushes), folded joints u16 (K: the row's joints, or 0 when none folds), swaying
+// joints u16 (J),
 // each expression's weight u8 (1/255), each joint's film then each joint's soak u8 (1/255, W of each), each joint's
 // flush u8 (1/255, F), each joint's fold u8 (0.2 mm, K: how far the flesh at its bend is pushed out), each dent (joint u16, point i16 x y z in
 // mm of the joint's frame, radius u16 mm, depth i16 in 0.1 mm, pressed u8: 1 while a press or a grab holds it, and a
 // zero), each drop (id u8, falling u8, joint u16, point i16
 // x y z in 0.1 mm of the joint's frame or, falling, of the model's, radius u16 in 0.01 mm, velocity i16 x y z in mm/s
 // of the same frame), each pale spot (slot u8, drained i8 in 1/127: 1 the blood is all out, below 0 more than at
-// rest, joint u16, point i16 x y z in mm of the joint's frame, radius u16 mm), and zeros to a multiple of 8 bytes.
+// rest, joint u16, point i16 x y z in mm of the joint's frame, radius u16 mm), each swaying joint (joint u16, how far
+// its flesh stands off where its bone holds it i8 x y z in 0.2 mm of the model's frame), and zeros to a multiple of 8
+// bytes.
 
-export const POSE_FORMAT = 9;
+export const POSE_FORMAT = 10;
 export const POSE_HEAD_BYTES = 16;
 export const POSE_ROW_BYTES = 24; // id, model, joints, the root's offset
 export const POSE_SURFACE_BYTES = 12;
@@ -24,13 +27,16 @@ export const POSE_FOLD_STEP = 0.0002; // metres
 export const POSE_DENT_BYTES = 14;
 export const POSE_DROP_BYTES = 18;
 export const POSE_PALE_BYTES = 12;
+export const POSE_JIGGLE_BYTES = 5;
+export const POSE_JIGGLE_STEP = 0.0002; // metres
 export const POSE_ROT_STEP = 1 / 32767;
 
 /** One bundle: { tick, time, rows: Map(id -> { model, count, root: [x, y, z], rot: Float32Array(count * 4), expressions:
  * Float32Array, film: Float32Array, soak: Float32Array (each joint's water, 0..1; empty: dry), flush: Float32Array
  * (each joint's flush, 0..1; empty: none flushes), fold: Float32Array (each joint's fold, metres; empty: none folds), dents: [{ joint, point: [x, y, z], radius, depth, pressed }],
  * drops: [{ id, falling, joint, point: [x, y, z], radius, velocity: [x, y, z] }], pale: [{ slot, drained, joint,
- * point: [x, y, z], radius }] }) } (metres, metres a second). Throws on another format or a length that does not match the rows. */
+ * point: [x, y, z], radius }], jiggle: [{ joint, shift: [x, y, z] }] (the joints whose flesh sways a step or more) })
+ * } (metres, metres a second). Throws on another format or a length that does not match the rows. */
 export function readPoseBundle(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.byteLength < POSE_HEAD_BYTES) throw new Error(`a pose bundle is ${POSE_HEAD_BYTES} bytes or more`);
@@ -60,8 +66,9 @@ export function readPoseBundle(bytes) {
     const nPale = view.getUint8(at + 5);
     const nFlush = view.getUint16(at + 6, true);
     const nFold = view.getUint16(at + 8, true);
+    const nJiggle = view.getUint16(at + 10, true);
     const size = POSE_SURFACE_BYTES + nExpressions + nWet * 2 + nFlush + nFold + nDents * POSE_DENT_BYTES
-      + nDrops * POSE_DROP_BYTES + nPale * POSE_PALE_BYTES;
+      + nDrops * POSE_DROP_BYTES + nPale * POSE_PALE_BYTES + nJiggle * POSE_JIGGLE_BYTES;
     const padded = size + ((8 - (size % 8)) % 8);
     if (at + padded > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
     const expressions = new Float32Array(nExpressions);
@@ -111,8 +118,16 @@ export function readPoseBundle(bytes) {
         radius: view.getUint16(p + 10, true) / 1000,
       });
     }
+    const jiggle = [];
+    const firstJiggle = firstDrop + nDrops * POSE_DROP_BYTES + nPale * POSE_PALE_BYTES;
+    for (let i = 0, j = firstJiggle; i < nJiggle; i++, j += POSE_JIGGLE_BYTES) {
+      jiggle.push({
+        joint: view.getUint16(j, true),
+        shift: [2, 3, 4].map((k) => view.getInt8(j + k) * POSE_JIGGLE_STEP),
+      });
+    }
     at += padded;
-    rows.set(id, { model, count: joints, root, rot, expressions, film, soak, flush, fold, dents, drops, pale });
+    rows.set(id, { model, count: joints, root, rot, expressions, film, soak, flush, fold, dents, drops, pale, jiggle });
   }
   if (at !== bytes.byteLength) throw new Error('the pose bundle has bytes after its rows');
   return { tick, time, rows };
@@ -201,7 +216,9 @@ export class PoseTrack {
 
   /** The surface of entity `id` at engine time `time`, between the two bundles around it as sample() takes them:
    * { expressions: Float32Array, film, soak: Float32Array (each joint's water; empty: dry), flush: Float32Array (each
-   * joint's flush; empty: none), fold: Float32Array (each joint's, metres; empty: none), dents, drops, pale } (a dent of the earlier bundle, its depth toward the later one's
+   * joint's flush; empty: none), fold: Float32Array (each joint's, metres; empty: none), dents, drops, pale, jiggle }
+   * (a joint's sway toward the later one's, one that sways in one bundle only from or to 0; a dent of the earlier
+   * bundle, its depth toward the later one's
    * on the same joint; a pale spot of the earlier bundle, its drained toward the later one's of the same slot on the
    * same joint; a drop of the earlier bundle, its point and
    * radius toward the later one's of the same id where it is on the same joint, or falls in both; one that falls in the
@@ -239,10 +256,19 @@ export class PoseTrack {
       const next = (b.row.pale ?? []).find((p) => p.slot === spot.slot && p.joint === spot.joint);
       return { ...spot, drained: next ? mix(spot.drained, next.drained) : spot.drained };
     });
+    const swaying = new Map();
+    for (const sway of a.row.jiggle ?? []) swaying.set(sway.joint, [sway.shift, [0, 0, 0]]);
+    for (const sway of b.row.jiggle ?? []) {
+      const pair = swaying.get(sway.joint);
+      if (pair) pair[1] = sway.shift;
+      else swaying.set(sway.joint, [[0, 0, 0], sway.shift]);
+    }
+    if (b === a) for (const pair of swaying.values()) pair[1] = pair[0];
+    const jiggle = [...swaying].map(([joint, [x, y]]) => ({ joint, shift: x.map((v, k) => mix(v, y[k])) }));
     return {
       expressions, film: water(a.row.film, b.row.film), soak: water(a.row.soak, b.row.soak),
       flush: water(a.row.flush ?? new Float32Array(0), b.row.flush ?? new Float32Array(0)),
-      fold: water(a.row.fold ?? new Float32Array(0), b.row.fold ?? new Float32Array(0)), dents, drops, pale,
+      fold: water(a.row.fold ?? new Float32Array(0), b.row.fold ?? new Float32Array(0)), dents, drops, pale, jiggle,
     };
   }
 }

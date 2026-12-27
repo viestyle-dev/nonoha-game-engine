@@ -52,7 +52,7 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `Gaze` | update | Turns the neck, head and eyes of the `Articulated` entities with `Gaze` toward a viewer ([below](#gaze)) |
 | `Water` | update | Pours water on the `Articulated` entities along lines; it lies on each joint, runs down, drips off, soaks in and dries, and drops slide down the bodies and fall ([below](#water)) |
 | `Blood` | late | Blood under the skin of the `Articulated` entities: pale where a press or a grab holds it, coming back after it is let go, and a flush where the model shows it after moving ([below](#blood)) |
-| `Flesh` | late | How the flesh of the `Articulated` entities moves with their bones: where a joint bends, how far the flesh pressed together on its inner side is pushed out ([below](#flesh)) |
+| `Flesh` | late | How the flesh of the `Articulated` entities moves with their bones: where a joint bends, how far the flesh pressed together on its inner side is pushed out, and how far soft flesh sways off its bone ([below](#flesh)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -187,7 +187,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame, in the pose `JointPose` gives, as the pages draw it: not MuJoCo's bodies, a step behind after a step and only driven toward a constrained joint's rotation), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
 | `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6], `pressed` u8[6] (1: a press or a grab holds it in this tick): slots 0 to 3 are the forces', 4 and 5 the grabs' |
-| `JointFlesh` | persist (`Flesh` gives it to every `Articulated` entity) | `fold` f32[256]: metres the flesh at each joint's bend is pushed out |
+| `JointFlesh` | persist (`Flesh` gives it to every `Articulated` entity) | `fold` f32[256]: metres the flesh at each joint's bend is pushed out; `jiggle` f32[256, 3]: metres each joint's flesh stands off where its bone holds it, in the model's frame; the sway's state (`shift`, `shift_speed`, `centre`, `centre_speed` f32[256, 3] in the model's frame, `known` u8, `time` f64) |
 | `JointBlood` | persist (`Blood` gives it to every `Articulated` entity) | pale spots, slot `k` following dent `k` of `Dents` (0..5), then the flush places (6..10: the cheeks and the ears by side, the nose): `joint` i16[11] (-1: none), `point` f32[11, 3] (the joint's frame), `radius` f32[11], `drained` f32[11] (1: the blood is all out; below 0, more than at rest), `owed` f32[11] (blood the skin held so owes; 0 at a flush place); `flush` f32[256] (0..1 for each joint); `effort` f32 (0..1, how warm the body is from moving) |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
@@ -576,6 +576,27 @@ A page moves the skin by it where the bend's inner side is, which it finds from 
 - `fold = gain × bend × flesh` (metres; `gain` 1). The bundled sample model's left elbow has 10.9 mm of flesh: bent
   90°, 5.4 mm; 135°, 9.3 mm.
 - `PoseBundle` sends each joint's fold while any joint folds 0.1 mm or more ([delivery.md](delivery.md#pose)).
+
+Soft flesh also sways on its bone: when the bone starts or stops it goes on a little and swings back, and where a
+finger presses it and lets go it gives and springs back. A page moves the skin by `jiggle`, more where the flesh is
+deep, which it finds from the model's vertices.
+
+- The joints that sway are the humanoid joints with vertices of their own that the model entry's `flesh.soft`
+  (`{part of a joint name or a humanoid bone name: 0..1}`) weighs. An entry with no `flesh` sways nowhere; another
+  key, or a weight out of 0..1, refuses the model (a warning). Every joint whose vertices are a swaying joint's flesh
+  (a twist joint under it) carries its sway.
+- The flesh of a joint is a mass on a spring to the bone (`jiggle_hz` 6, `jiggle_damping` 0.35) at its middle: on the
+  bone, between the joint and the mean of the humanoid joints next below it, where the middle of its vertices is at
+  rest. Its shift `x` (model's frame) goes `x'' = -ω² (x - x_press) - 2 ζ ω x' - a`, `a` the acceleration of the
+  middle as the bone carries it, from `JointCapsules` (the joints' places after the tick and their time: run `Flesh`
+  where the world has `Articulation`). Gravity is not in it: the flesh at rest already hangs under it. A tick solves
+  the spring exactly, `a` held over it. It never stands off further than `jiggle_share` (0.3) of the joint's flesh
+  (the upper quartile of its vertices' depths).
+- A dent on a swaying joint pushes the flesh's middle away from the dent's point by `jiggle_press` (0.3) of its depth,
+  so the flesh gives under a press and swings back when it is let go.
+- `jiggle = weight × x`: a page moves the skin by it where the bones have put it. When the frames' time does not
+  move on (a world held still), the sway is kept; after a gap of more than 0.25 s, it starts again from rest.
+- `PoseBundle` sends the joints whose flesh sways 0.1 mm or more ([delivery.md](delivery.md#pose)).
 
 ## Files: scenes, prefabs, clips and the resource table
 

@@ -30,6 +30,9 @@ from nonoha_game_engine.pose_bundle import (
     EXPRESSIONS,
     FORMAT,
     HEAD,
+    JIGGLE_DTYPE,
+    JIGGLE_ROW,
+    JIGGLE_STEP,
     MAX_EXPRESSIONS,
     PALE_ROW,
     ROOT,
@@ -37,6 +40,7 @@ from nonoha_game_engine.pose_bundle import (
     SURFACE,
     Dent,
     Drop,
+    Jiggle,
     Pale,
     PoseBundleNode,
     Surface,
@@ -68,7 +72,7 @@ def fixture_bundle() -> bytes:
                                 [Drop(9, False, 1, [0.0123, -0.05, 0.0], 0.0021, [0.0, -0.04, 0.001]),
                                  Drop(200, True, 0, [0.1, 0.8, -0.02], 0.0026, [0.0, -1.5, 0.0])],
                                 [Pale(0, 0.75, 1, [0.01, -0.02, 0.003], 0.017), Pale(9, -0.2, 0, [0.0, 0.004, 0.0], 0.009)],
-                                [0.4, 0.0], [0.0, 0.0124]),
+                                [0.4, 0.0], [0.0, 0.0124], Jiggle([1], [[0.002, -0.0034, 0.0254]])),
                         Surface()],
                        [[0.012, -0.034, 0.0056], [0.0, 0.0, 0.0]])
 
@@ -90,8 +94,8 @@ def test_the_bundle_has_a_head_and_a_row_per_entity_with_its_surface():
     assert ROW.unpack_from(bundle, HEAD.size) == (3, 0, 2)
     assert ROOT.unpack_from(bundle, HEAD.size + ROW.size) == pytest.approx((0.012, -0.034, 0.0056, 0), abs=1e-7)  # less than a mm is kept
     surface = HEAD.size + ROW.size + ROOT.size + 2 * 8
-    # 2 expressions, 2 dents, water on 2 joints, 2 drops, 2 pale spots, a flush and a fold on 2 joints
-    assert SURFACE.unpack_from(bundle, surface) == (2, 2, 2, 2, 2, 2, 2)
+    # 2 expressions, 2 dents, water on 2 joints, 2 drops, 2 pale spots, a flush and a fold on 2 joints, a joint sways
+    assert SURFACE.unpack_from(bundle, surface) == (2, 2, 2, 2, 2, 2, 2, 1)
     assert bundle[surface + SURFACE.size:surface + SURFACE.size + 2] == bytes([255, 128])
     water = surface + SURFACE.size + 2
     assert bundle[water:water + 4] == bytes([128, 255, 0, 64])  # each joint's film, then each joint's soak
@@ -106,13 +110,27 @@ def test_the_bundle_has_a_head_and_a_row_per_entity_with_its_surface():
     pale = drops + 2 * DROP_ROW.size
     assert PALE_ROW.unpack_from(bundle, pale) == (0, 95, 1, 10, -20, 3, 17)  # drained in 1/127, mm
     assert PALE_ROW.unpack_from(bundle, pale + PALE_ROW.size) == (9, -25, 0, 0, 4, 0, 9)  # below 0: redder than at rest
-    second = surface + 112  # 12 + 2 + 4 + 2 + 2 + 2 × 14 + 2 × 18 + 2 × 12 = 110, to a multiple of 8
+    assert JIGGLE_ROW.unpack_from(bundle, pale + 2 * PALE_ROW.size) == (1, 10, -17, 127)  # steps of 0.2 mm
+    second = surface + 120  # 12 + 2 + 4 + 2 + 2 + 2 × 14 + 2 × 18 + 2 × 12 + 5 = 115, to a multiple of 8
 
     assert ROW.unpack_from(bundle, second) == ((1 << 20) | 5, 1, 3)
     assert ROOT.unpack_from(bundle, second + ROW.size) == (0, 0, 0, 0)
-    assert SURFACE.unpack_from(bundle, second + ROW.size + ROOT.size + 3 * 8) == (0, 0, 0, 0, 0, 0, 0)
+    assert SURFACE.unpack_from(bundle, second + ROW.size + ROOT.size + 3 * 8) == (0, 0, 0, 0, 0, 0, 0, 0)
     assert len(bundle) == second + ROW.size + ROOT.size + 3 * 8 + 16
     assert second % 8 == 0 and len(bundle) % 8 == 0
+
+
+def test_a_swaying_joint_is_sent_as_its_row_packs_it():
+    """The swaying joints go out as numpy records: each the bytes JIGGLE_ROW packs of it, with its steps rounded as
+    _steps rounds them (half to even, past the end to the end)."""
+    shifts = np.array([[0.0001, -0.0001, 0.0003], [0.03, -0.03, 0.00005], [-0.0254, 0.0254, 0.0]])
+    sent = surface_bytes(Surface(jiggle=Jiggle([2, 300, 65535], shifts)))
+    rows = sent[SURFACE.size:SURFACE.size + 3 * JIGGLE_ROW.size]
+    packed = b"".join(JIGGLE_ROW.pack(j, *(int(min(max(round(v / JIGGLE_STEP), -127), 127)) for v in shift))
+                      for j, shift in zip([2, 300, 65535], shifts))
+    assert rows == packed
+    assert JIGGLE_ROW.unpack_from(rows, JIGGLE_ROW.size) == (300, 127, -127, 0)  # past 25.4 mm: at its end
+    assert JIGGLE_DTYPE.itemsize == JIGGLE_ROW.size
 
 
 def test_each_joints_value_is_sent_as_it_rounds_on_its_own():
@@ -180,7 +198,7 @@ def test_node_sends_the_poses_then_the_step(world_entry):
         at += ROW.size + ROOT.size
         by_id[entity] = (model, root, np.frombuffer(bundle, "<i2", count * 4, at).reshape(count, 4).tolist())
         at += count * 8
-        assert SURFACE.unpack_from(bundle, at) == (0, 0, 0, 0, 0, 0, 0)  # the world has none of the surface's types
+        assert SURFACE.unpack_from(bundle, at) == (0, 0, 0, 0, 0, 0, 0, 0)  # the world has none of the surface's types
         at += 16  # the empty surface, 12 bytes, padded to 16
     assert at == len(bundle)
     model, root, rot = by_id[int(a)]
@@ -237,7 +255,7 @@ def test_node_sends_the_expressions_water_and_dents_the_world_has(world_entry, c
     world.add(a, "Dents", joint=joint, point=point, radius=radius, depth=depth, pressed=pressed)
     bundle = np.asarray(publish(PoseBundleNode("pose"), world_id, entry, 1, 0.0)[0][1][0]).tobytes()
     at = HEAD.size + ROW.size + ROOT.size + 2 * 8  # two joints
-    assert SURFACE.unpack_from(bundle, at) == (MAX_EXPRESSIONS, 2, 2, 0, 0, 0, 0)
+    assert SURFACE.unpack_from(bundle, at) == (MAX_EXPRESSIONS, 2, 2, 0, 0, 0, 0, 0)
     assert bundle[at + SURFACE.size:at + SURFACE.size + 2] == bytes([0, 255])
     water = at + SURFACE.size + MAX_EXPRESSIONS
     assert bundle[water:water + 4] == bytes([128, 255, 0, 64])  # film of each joint, then soak of each
@@ -257,7 +275,7 @@ def test_node_sends_the_drops_the_world_has_and_none_when_there_are_none(world_e
     node = PoseBundleNode("pose")
     at = HEAD.size + ROW.size + ROOT.size + 2 * 8
     bundle = np.asarray(publish(node, world_id, entry, 1, 0.0)[0][1][0]).tobytes()
-    assert SURFACE.unpack_from(bundle, at) == (0, 0, 0, 0, 0, 0, 0)  # none on the body: none sent
+    assert SURFACE.unpack_from(bundle, at) == (0, 0, 0, 0, 0, 0, 0, 0)  # none on the body: none sent
     row = int(world.indices(a)[0])
     joint = world.col("WaterDrops", "joint")[row]
     joint[3], joint[7] = 1, FALLING
@@ -267,7 +285,7 @@ def test_node_sends_the_drops_the_world_has_and_none_when_there_are_none(world_e
     world.col("WaterDrops", "size")[row, [3, 7]] = [0.002, 0.003]
     world.col("WaterDrops", "id")[row, [3, 7]] = [4, 5]
     bundle = np.asarray(publish(node, world_id, entry, 2, 0.0)[0][1][0]).tobytes()
-    assert SURFACE.unpack_from(bundle, at) == (0, 0, 0, 2, 0, 0, 0)
+    assert SURFACE.unpack_from(bundle, at) == (0, 0, 0, 2, 0, 0, 0, 0)
     first = at + SURFACE.size
     assert DROP_ROW.unpack_from(bundle, first) == (4, 0, 1, 100, -200, 0, 200, 0, 0, 0)
     assert DROP_ROW.unpack_from(bundle, first + DROP_ROW.size) == (5, 1, 0, 0, 5000, 0, 300, 0, -2000, 0)
@@ -284,5 +302,5 @@ def test_node_does_not_read_a_type_of_another_form_and_warns_once(world_entry, c
     node = PoseBundleNode("pose")
     for tick in (1, 2):
         bundle = np.asarray(publish(node, world_id, entry, tick, 0.0)[0][1][0]).tobytes()
-        assert SURFACE.unpack_from(bundle, HEAD.size + ROW.size + ROOT.size) == (0, 0, 0, 0, 0, 0, 0)
+        assert SURFACE.unpack_from(bundle, HEAD.size + ROW.size + ROOT.size) == (0, 0, 0, 0, 0, 0, 0, 0)
     assert sum("another form" in r.getMessage() for r in caplog.records) == 1

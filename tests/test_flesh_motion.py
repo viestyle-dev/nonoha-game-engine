@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
+from typing import NamedTuple
 
 import numpy as np
 import pytest
@@ -14,8 +16,24 @@ from test_flesh import NAMES, PARENTS, PLACES, SPRING, arm
 from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.articulation import quat_rotate
 from nonoha_game_engine.ecs import World
-from nonoha_game_engine.flesh_motion import FleshSystem, bend_forms, bends, model_folds
-from nonoha_game_engine.pose_bundle import FOLD_STEP, SURFACE, PoseBundleNode
+from nonoha_game_engine.flesh_motion import (
+    FleshSystem,
+    bend_forms,
+    bends,
+    flesh_entry,
+    model_folds,
+    model_sways,
+    rest_frames,
+    spring_step,
+)
+from nonoha_game_engine.pose_bundle import (
+    FOLD_STEP,
+    JIGGLE_ROW,
+    JIGGLE_STEP,
+    PALE_ROW,
+    SURFACE,
+    PoseBundleNode,
+)
 from nonoha_game_engine.schema import SCHEMA
 from nonoha_game_engine.skeleton import JointTable
 from nonoha_game_engine.step import PHASE_LATE, PHASE_PUBLISH, make_step
@@ -92,9 +110,9 @@ def world_of(tmp_path):
     doc, binary = with_skin(model_doc(), skin, at={5: (0.0, 1.0, 0.0), 4: (0.0, 1.2, 0.0)})
     (tmp_path / "models" / "m.vrm").write_bytes(glb(doc, binary))
 
-    def make():
+    def make(**extra):
         (tmp_path / "resources.json").write_text(json.dumps({"format": 1, "kinds": ["none"],
-                                                             "models": [{"name": "m", "file": "models/m.vrm"}]}))
+                                                             "models": [{"name": "m", "file": "models/m.vrm", **extra}]}))
         ctx = systems.Context(data_dir=tmp_path)
         requests.load_resources(ctx)
         entry = worlds.WorldEntry(World(8, SCHEMA), ctx, 7)
@@ -161,3 +179,178 @@ def model_folds_of(entry):
 def test_a_gain_below_0_is_refused():
     with pytest.raises(ValueError):
         FleshSystem("flesh").set_properties({"gain": -0.1})
+
+
+SPINE = 1  # the joint table's order of model_doc: hips, spine, head, ...
+
+
+class Swaying(NamedTuple):
+    world: World
+    row: int
+    node: FleshSystem
+    run: Callable
+    entry: worlds.WorldEntry
+    n: int
+
+
+def swaying(world_of, **values) -> Swaying:
+    """A world of model_doc whose entry's ``flesh.soft`` weighs the spine 1, an entity
+    with its pose at rest, and run(seconds, places=None, dents=()) that writes its frames (``JointCapsules``) at those
+    seconds, each joint at its rest place plus ``places`` (n × 3), and runs Flesh."""
+    world_id, entry = world_of(flesh={"soft": {"spine": 1.0}})
+    node = FleshSystem("flesh")
+    node.set_properties(values)
+    late(node, world_id, entry)  # registers the types
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    world.add(e, "JointCapsules")
+    row = int(world.indices(e)[0])
+    from nonoha_game_engine.articulation import model_file
+    from nonoha_game_engine.skeleton import read_joint_table
+    table = read_joint_table(model_file(entry.ctx, 0))
+    positions, rotations = rest_frames(table)
+    n = len(table)
+    world.col("JointPose", "count")[row] = n
+    world.col("JointPose", "rot")[row, :n] = [0.0, 0.0, 0.0, 1.0]
+    world.col("JointCapsules", "count")[row] = n
+
+    def run(seconds: float, places=None, dents=()):
+        world.col("JointCapsules", "a")[row, :n] = positions + (0.0 if places is None else places)
+        world.col("JointCapsules", "rot")[row, :n] = rotations
+        world.col("JointCapsules", "time")[row] = seconds
+        if world.has("Dents")[row]:
+            world.col("Dents", "joint")[row] = -1
+        for k, (joint, point, depth) in enumerate(dents):
+            if not world.has("Dents")[row]:
+                world.add(e, "Dents")
+                world.col("Dents", "joint")[row] = -1
+            world.col("Dents", "joint")[row, k] = joint
+            world.col("Dents", "point")[row, k] = point
+            world.col("Dents", "depth")[row, k] = depth
+        late(node, world_id, entry)
+        return world.col("JointFlesh", "jiggle")[row]
+
+    return Swaying(world, row, node, run, entry, n)
+
+
+def test_the_joints_the_entry_weighs_sway_with_the_joints_their_flesh_is_on():
+    table = arm_table()
+    sways = model_sways(table, {"LowerArm": 0.5, "Hand": 1.0})
+    assert sways.joints.tolist() == [LOWER, HAND]
+    assert sways.weight.tolist() == [0.5, 1.0]
+    assert sorted(sways.carriers.tolist()) == [LOWER, HAND]
+    assert (sways.flesh > 0.0).all()
+    assert model_sways(table, {}).joints.tolist() == []  # an entry with no flesh.soft: none sways
+    assert model_sways(table, {"hair": 1.0}).joints.tolist() == []  # a spring has no flesh of its own: it sways itself
+    for wrong in ({"soft": {"spine": 2.0}}, {"soft": ["spine"]}, {"stiff": {}}, ["soft"]):
+        with pytest.raises(ValueError):
+            flesh_entry(wrong)
+
+
+def test_soft_flesh_lags_its_bone_when_it_starts_swings_back_and_settles(world_of):
+    s = swaying(world_of)
+    world, row, node, run, entry, n = s
+    speed = np.array([0.6, 0.0, 0.0])  # the whole body starts to move along +X at 0.6 m/s at 0.1 s
+    shifts, t = [], 0.0
+    for tick in range(int(2.5 / DT)):
+        t = tick * DT
+        jiggle = run(t, np.broadcast_to(speed * max(t - 0.1, 0.0), (n, 3)))
+        shifts.append(jiggle[SPINE].copy())
+    shifts = np.array(shifts)
+    x = shifts[:, 0]
+    assert np.abs(shifts[:6]).max() < 1e-9  # still, and the first ticks that only learn the place and speed
+    assert x.min() < -0.001  # it lags behind the bone that starts
+    start = int(0.1 / DT)
+    first = start + int(np.argmin(x[start:start + 20]))
+    assert x[first:first + 30].max() > 0.0  # and swings back past it
+    assert abs(x[-1]) < 1e-5 and np.abs(shifts[:, 1:]).max() < 1e-6  # it settles; nothing across the move
+    flesh = float(model_sways_of(entry).flesh[0])
+    assert np.abs(x).max() <= node.jiggle["jiggle_share"] * flesh + 1e-9
+    jiggle = world.col("JointFlesh", "jiggle")[row]
+    assert not jiggle[[j for j in range(n) if j not in model_sways_of(entry).carriers.tolist()]].any()
+
+
+def test_a_dent_pushes_the_flesh_away_and_letting_go_sets_it_swaying(world_of):
+    s = swaying(world_of)
+    node, run = s.node, s.run
+    from nonoha_game_engine.articulation import CONJUGATE, model_file
+    from nonoha_game_engine.skeleton import read_joint_table
+    positions, rotations = rest_frames(read_joint_table(model_file(s.entry.ctx, 0)))
+    middle = model_sways_of(s.entry).carry[0] @ positions  # where the bone carries the spine's flesh, at rest
+    point = quat_rotate(rotations[SPINE] * CONJUGATE, middle - positions[SPINE]) + np.array([0.0, 0.0, 0.1])
+    pressed, after = [], []
+    for tick in range(int(1.0 / DT)):
+        pressed.append(run(tick * DT, dents=[(SPINE, point, 0.004)])[SPINE, 2])
+    assert pressed[-1] == pytest.approx(-node.jiggle["jiggle_press"] * 0.004, rel=1e-3)  # away from the point
+    for tick in range(int(1.0 / DT), int(2.0 / DT)):
+        after.append(run(tick * DT)[SPINE, 2])
+    assert max(after) > 0.0 > min(after)  # it swings back past its rest
+    assert abs(after[-1]) < abs(pressed[-1]) / 20  # and settles
+
+
+def started(s: Swaying, ticks: int) -> tuple[float, np.ndarray]:
+    """Run ``ticks`` ticks of the whole body starting to move along +X at 0.6 m/s at 0.05 s: (the last tick's time, its
+    jiggle)."""
+    t, jiggle = 0.0, np.zeros(0)
+    for tick in range(ticks):
+        t = tick * DT
+        jiggle = s.run(t, np.broadcast_to(np.array([0.6, 0.0, 0.0]) * max(t - 0.05, 0.0), (s.n, 3)))
+    return t, jiggle
+
+
+def test_a_world_held_still_keeps_the_sway_and_a_gap_starts_it_from_rest(world_of):
+    s = swaying(world_of)
+    t, jiggle = started(s, 12)
+    kept = jiggle[SPINE].copy()
+    assert kept.any()
+    for _ in range(3):  # the frames' time does not move on
+        jiggle = s.run(t, np.broadcast_to(np.array([0.6, 0.0, 0.0]) * (t - 0.05), (s.n, 3)))
+    assert jiggle[SPINE] == pytest.approx(kept)
+    assert not s.run(t + 1.0)[SPINE].any()  # a second later: from rest
+
+
+def test_pose_bundle_sends_the_joints_that_sway_a_step_or_more(world_of):
+    s = swaying(world_of)
+    entry, n = s.entry, s.n
+    _, jiggle = started(s, 10)
+    bundler = PoseBundleNode("pose")
+    sent = []
+    bundler.outputs["bundle"].subscribe(id(sent), lambda values: sent.append(values))
+    ctx = entry.ctx
+    bundler.inputs["step"].dispatch(make_step(entry.ctx.world_id, entry.epoch, ctx.tick, PHASE_PUBLISH, ctx.now, DT))
+    bundle = np.asarray(sent[0][0]).tobytes()
+    at = 16 + 24 + n * 8
+    counts = SURFACE.unpack_from(bundle, at)
+    moving = [j for j in range(n) if (np.abs(jiggle[j]) >= 0.5 * JIGGLE_STEP).any()]
+    assert counts[7] == len(moving) > 0
+    first = at + SURFACE.size + counts[5] + counts[6] + counts[4] * PALE_ROW.size
+    rows = [JIGGLE_ROW.unpack_from(bundle, first + JIGGLE_ROW.size * k) for k in range(counts[7])]
+    assert [r[0] for r in rows] == moving
+    assert rows[[r[0] for r in rows].index(SPINE)][1] == round(float(jiggle[SPINE, 0]) / JIGGLE_STEP)
+
+
+def model_sways_of(entry):
+    from nonoha_game_engine.articulation import model_file
+    from nonoha_game_engine.skeleton import read_joint_table
+    return model_sways(read_joint_table(model_file(entry.ctx, 0)), {"spine": 1.0})
+
+
+def test_jiggle_values_out_of_their_range_are_refused():
+    for wrong in ({"jiggle_hz": 0.0}, {"jiggle_damping": -0.1}, {"jiggle_share": -1.0}, {"jiggle_press": -0.5}):
+        with pytest.raises(ValueError):
+            FleshSystem("flesh").set_properties(wrong)
+
+
+@pytest.mark.parametrize("damping", [0.0, 0.35, 1.0, 1.8])
+def test_a_spring_step_is_the_spring_solved_in_fine_steps(damping: float):
+    """spring_step's 2 × 2 takes a spring as fine steps of it do, under, at and over critical damping and for a tick
+    longer than its period."""
+    for dt in (1 / 60, 0.0225, 0.4):
+        x, v = 0.003, -0.02
+        omega = 2.0 * math.pi * 6.0
+        h = dt / 200000
+        for _ in range(200000):
+            v += h * (-omega * omega * x - 2.0 * damping * omega * v)
+            x += h * v
+        assert spring_step(6.0, damping, dt) @ np.array([0.003, -0.02]) == pytest.approx([x, v], abs=2e-5)
