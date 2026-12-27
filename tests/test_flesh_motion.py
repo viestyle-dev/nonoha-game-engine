@@ -258,12 +258,12 @@ def test_deep_flesh_sways_fully_and_thin_flesh_by_its_depth(world_of):
         flesh = float(model_sways_of(entry).flesh[model_sways_of(entry).joints.tolist().index(SPINE)])
         node.set_properties({"jiggle_depth": flesh * 2 if twice else flesh / 2})
         speed = np.array([0.6, 0.0, 0.0])  # the whole body starts to move along +X at 0.6 m/s at 0.1 s
-        for tick in range(int(0.3 / DT)):
-            t = tick * DT
-            jiggle = run(t, np.broadcast_to(speed * max(t - 0.1, 0.0), (n, 3)))
-        swung[twice] = jiggle[SPINE].copy()
+        times = [tick * DT for tick in range(int(0.3 / DT))]
+        last = [run(t, np.broadcast_to(speed * max(t - 0.1, 0.0), (n, 3))) for t in times][-1]
+        swung[twice] = last[SPINE].copy()
     assert flesh is not None and np.linalg.norm(swung[False]) > 1e-4  # it sways with no part named
     assert swung[True] == pytest.approx(swung[False] * 0.5, rel=1e-5)
+
 
 def test_soft_flesh_lags_its_bone_when_it_starts_swings_back_and_settles(world_of):
     s = swaying(world_of)
