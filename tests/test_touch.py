@@ -790,6 +790,44 @@ def test_a_strike_gives_at_most_strike_most_and_none_below_strike_speed(world_of
         assert world.col("Contacts", "joint")[row, 0] == (-1 if expected else HEAD)
 
 
+def test_a_sweep_is_timed_by_the_view_times_its_lines_were_made_at_not_the_ticks_they_came_in(world_of):
+    # A page makes its lines faster than the ticks take them: two lines a tick apart on its clock (its view time) come
+    # two ticks apart, the one between them in the same tick as the first and dropped (Viewers keeps the newest). The
+    # line turned 0.06 rad: over its view times (one tick) 3.3 m/s, a strike; over the ticks it came in 1.7 m/s.
+    for view, expected in ((True, 3.3), (False, 0.0)):  # no view time: timed by the ticks the lines came in
+        world_id, entry = world_of()
+        chain = Chain(world_id, entry)
+        chain.hits.set_properties({"strike_most": 10.0})
+        chain.tick()
+        _, row = character(entry)
+        chain.tick(30)
+        made = entry.ctx.now + DT - 0.1  # the first line's view time: 0.1 s behind the tick it comes in
+        first, second = swept(0.06), swept(0.0)
+        if view:
+            first[0, -1], second[0, -1] = made % VIEW_TIME_TURN, (made + DT) % VIEW_TIME_TURN
+        chain.tick(row=first)
+        chain.tick()  # no line comes in this tick
+        chain.tick(row=second)
+        world = entry.world
+        assert world.col("Contacts", "joint")[row, 0] == HEAD
+        assert world.col("Contacts", "strike")[row, 0] == pytest.approx(0.4 * expected, rel=0.1)
+
+
+def test_a_view_time_gone_back_gives_no_sweep(world_of):
+    world_id, entry = world_of()
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    made = entry.ctx.now + DT - 0.1
+    first, second = swept(0.25), swept(0.0)
+    first[0, -1], second[0, -1] = made % VIEW_TIME_TURN, (made - DT) % VIEW_TIME_TURN  # its clock went back a tick
+    chain.tick(row=first)
+    chain.tick(row=second)
+    world = entry.world
+    assert world.col("Contacts", "joint")[row, 0] == HEAD and world.col("Contacts", "strike")[row, 0] == 0.0
+
+
 def test_an_eye_moved_with_its_still_finger_does_not_strike_and_a_line_too_old_gives_no_sweep(world_of):
     world_id, entry = world_of()
     chain = Chain(world_id, entry)

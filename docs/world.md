@@ -434,10 +434,12 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
 - What the line touches is the viewer's contact: `Contacts` (`joint` i16[4], `point` f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began, `strike` f32[4]: newton-seconds of a strike at this tick, 0 for a press or a grab; a slot whose `joint` is -1 holds nothing) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
 - A pressing finger swept fast onto the body strikes it. `RayHit` keeps each pressing viewer's line before its newest
-  (`ViewerLine` on the viewer: `origin`, `dir` f32[3], `seen` f64, `apart` f64). The finger's speed across the body
-  is how fast the line's direction sweeps at the distance it touches, in the model's frame (the eye's own move is
-  left out: a phone moved under a still finger does not strike; a line that came more than 0.25 s before gives no
-  sweep). At `strike_speed` (2.5 m/s) or more the press is a strike: `strike_mass` (0.4 kg) times the speed, at most
+  (`ViewerLine` on the viewer: `origin`, `dir` f32[3], `seen` f64, `made` f64, `apart` f64). The finger's speed
+  across the body is how fast the line's direction sweeps at the distance it touches, in the model's frame, over the
+  seconds between the view times the two lines were made at (`made`: the world's time the viewer saw as it sent the
+  line, `seen` less `lag`; the ticks they came in are a tick off either way). The eye's own move is left out: a phone
+  moved under a still finger does not strike; a line that came more than 0.25 s before, or a view time gone back,
+  gives no sweep. At `strike_speed` (2.5 m/s) or more the press is a strike: `strike_mass` (0.4 kg) times the speed, at most
   `strike_most` (1.5 N s), along the sweep at the point, over the tick with the push (`JointForces.impulse`,
   `Contacts.strike`, `Dents.struck`). The hand bounces off: for `strike_s` (0.2 s) the viewer's line presses nothing
   (`ViewerLine.apart`), and the press after it is a new touch. No part of the body is named: its weight, joints and

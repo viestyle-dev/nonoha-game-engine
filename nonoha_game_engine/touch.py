@@ -36,7 +36,8 @@ ends it.
 A pressing finger swept fast onto the body strikes it. RayHit keeps each pressing viewer's line before its newest
 (``ViewerLine``); where the line touches, the finger's speed across the body is how fast the line's direction sweeps
 at the distance it touches (the eye's own move is left out: a phone moved under a still finger does not strike), in
-the model's frame. At ``strike_speed`` or more, the press is a strike: ``strike_mass`` times that speed (at most
+the model's frame, over the seconds between the view times the two lines were made at (the page's clock; the ticks
+they came in are a tick off either way, and on a stroke of a few lines that halves the speed). At ``strike_speed`` or more, the press is a strike: ``strike_mass`` times that speed (at most
 ``strike_most``) newton-seconds along the sweep, given over the tick with the press's push at the point hit
 (``JointForces.impulse`` holds them), and written to the contact (``Contacts.strike``). The hand bounces off: for
 ``strike_s`` seconds after it, the viewer's line presses nothing, and the press after that is a new touch. Nothing
@@ -49,7 +50,7 @@ Types:
 | ``Viewer`` | Viewers | ``number`` u16, ``touch`` u8 (0: none, 1: a finger presses, 2: it grabs), ``origin``, ``dir`` f32[3] (the line, world frame), ``seen`` f64 (world seconds), ``lag`` f32 (seconds the world it sees is behind the world's time; 0: the newest) |
 | ``ViewerPress`` | RayHit (on a pressing viewer, from the tick its line first touches a body till it lets go or grabs) | ``entity`` u32 (the entity touched), ``joint`` i16 (-1: none), ``point`` f32[3] (the point the press first touched, metres in the joint's frame), ``since`` f32 (world seconds the press first touched it) |
 | ``ViewerHold`` | RayHit (on a grabbing viewer, from the tick the grab begins) | ``entity`` u32 (the entity held), ``joint`` i16 (-1: the grab began off the bodies), ``point`` f32[3] (the point held, metres in the joint's frame), ``distance`` f32 (metres along the line, world frame) |
-| ``ViewerLine`` | RayHit (on a pressing viewer) | ``origin``, ``dir`` f32[3] (its newest line, world frame), ``seen`` f64 (world seconds it came), ``apart`` f64 (world seconds till which a strike keeps its finger off the bodies; 0: none) |
+| ``ViewerLine`` | RayHit (on a pressing viewer) | ``origin``, ``dir`` f32[3] (its newest line, world frame), ``seen`` f64 (world seconds it came), ``made`` f64 (its view time: the world's seconds the viewer saw as it sent it; ``seen`` when not given), ``apart`` f64 (world seconds till which a strike keeps its finger off the bodies; 0: none) |
 | ``Contacts`` | RayHit (given to every Articulated entity, with ``JointGrabs``) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (model frame), ``viewer`` u16[MAX_FORCES], ``since`` f32[MAX_FORCES] (world seconds the touch began), ``strike`` f32[MAX_FORCES] (newton-seconds of a strike at that tick; 0: a press or a grab). A slot whose ``joint`` is -1 holds nothing: its other fields mean nothing |
 """
 
@@ -101,7 +102,7 @@ VIEWER_HOLD = {"fields": {"entity": {"dtype": "u32"}, "joint": {"dtype": "i16", 
 VIEWER_PRESS = {"fields": {"entity": {"dtype": "u32"}, "joint": {"dtype": "i16", "default": -1},
                            "point": {"dtype": "f32", "shape": [3]}, "since": {"dtype": "f32"}}}
 VIEWER_LINE = {"fields": {"origin": {"dtype": "f32", "shape": [3]}, "dir": {"dtype": "f32", "shape": [3]},
-                          "seen": {"dtype": "f64"}, "apart": {"dtype": "f64"}}}
+                          "seen": {"dtype": "f64"}, "made": {"dtype": "f64"}, "apart": {"dtype": "f64"}}}
 SWEEP_GAP = 0.25  # seconds: a line that came longer than this before the newest gives no sweep (the finger was lost)
 FAR = 100.0  # metres: how far a line reaches
 PRESS, GRAB = 1, 2  # a viewer's touch
@@ -663,24 +664,29 @@ class RayHitSystem(SystemNode):
     def _swept(world: World, v: int, origin: np.ndarray, direction: np.ndarray, now: float
                ) -> tuple[np.ndarray, float] | None:
         """The line pressing viewer ``v`` sent before its newest, as its sweep is taken (its unit direction and the
-        seconds between them; seconds 0: none to take, the first line of a press or one too old), with its newest kept
+        seconds between the view times the two were made at; seconds 0: none to take, the first line of a press, one too
+        old, or a view time gone back), with its newest kept
         as the one before the next; None while a strike keeps its finger off the bodies (till ``ViewerLine.apart``, the
         world's time ``now`` before it)."""
         seen = float(world.col("Viewer", "seen")[v])
+        made = seen - float(world.col("Viewer", "lag")[v])  # its view time (the tick it came in, when not given)
         if not world.has("ViewerLine")[v]:
-            world.add(int(world.ids(np.array([v]))[0]), "ViewerLine", origin=origin, dir=direction, seen=seen)
+            world.add(int(world.ids(np.array([v]))[0]), "ViewerLine", origin=origin, dir=direction, seen=seen,
+                      made=made)
             return np.zeros(3), 0.0
-        was = float(world.col("ViewerLine", "seen")[v])
+        was, made_was = float(world.col("ViewerLine", "seen")[v]), float(world.col("ViewerLine", "made")[v])
         before = world.col("ViewerLine", "dir")[v].astype(np.float64)
         if seen > was:  # a new line came: it is the one before the next
             world.col("ViewerLine", "origin")[v], world.col("ViewerLine", "dir")[v] = origin, direction
-            world.col("ViewerLine", "seen")[v] = seen
+            world.col("ViewerLine", "seen")[v], world.col("ViewerLine", "made")[v] = seen, made
         if now < float(world.col("ViewerLine", "apart")[v]):
             return None
         size = float(np.linalg.norm(before))
-        if seen <= was or seen - was > SWEEP_GAP or size < 1e-9:  # no new line, or the one before is too old
+        seconds = made - made_was  # on the page's clock: the ticks they came in are a tick off either way
+        # no new line, the one before too old, or the page's clock gone back
+        if seen <= was or seen - was > SWEEP_GAP or not 0.0 < seconds <= SWEEP_GAP or size < 1e-9:
             return np.zeros(3), 0.0
-        return before / size, seen - was
+        return before / size, seconds
 
     def _sweep(self, world: World, row: int, direction: np.ndarray, swept: tuple[np.ndarray, float],
                distance: float) -> np.ndarray:
