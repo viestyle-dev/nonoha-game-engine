@@ -749,14 +749,15 @@ def test_a_finger_swept_fast_onto_the_head_strikes_it_along_the_sweep_and_bounce
     chain.tick(row=swept(0.25))
     assert world.col("Contacts", "joint")[row, 0] == -1  # beside the head: the line touches nothing yet
     rest_x = float(world.col("JointCapsules", "a")[row, HAIR][0])
+    chain.tick()  # no line comes in this tick: a sweep spans at least SWEEP_LEAST (two ticks here)
     chain.tick(row=swept(0.0))
     struck_at = entry.ctx.now
     assert world.col("Contacts", "joint")[row, 0] == HEAD
     point = world.col("Contacts", "point")[row, 0]
-    # the line's direction swept 0.25 rad in a tick, at the distance it touches the head: 13 m/s, 0.05 kg
+    # the line's direction swept 0.25 rad in two ticks, at the distance it touches the head: 6.6 m/s, 0.05 kg
     speed = float(np.linalg.norm(np.array([math.sin(0.25), 0.0, -math.cos(0.25)]) - [0.0, 0.0, -1.0])) \
-        * (EYE[2] - float(point[2])) / DT
-    assert speed > 10.0
+        * (EYE[2] - float(point[2])) / (2 * DT)
+    assert speed > 5.0
     assert world.col("Contacts", "strike")[row, 0] == pytest.approx(0.05 * speed, rel=0.02)
     assert world.col("Dents", "struck")[row, 0] == pytest.approx(0.05 * speed, rel=0.02)
     assert world.col("Contacts", "since")[row, 0] == pytest.approx(struck_at)
@@ -774,7 +775,7 @@ def test_a_finger_swept_fast_onto_the_head_strikes_it_along_the_sweep_and_bounce
 
 
 def test_a_strike_gives_at_most_strike_most_and_none_below_strike_speed(world_of):
-    for most, sweep, expected in ((0.3, 0.25, 0.3), (10.0, 0.04, 0.0)):  # capped; 2.2 m/s, under 2.5 m/s: a press
+    for most, sweep, expected in ((0.3, 0.25, 0.3), (10.0, 0.08, 0.0)):  # capped; 2.2 m/s, under 2.5 m/s: a press
         world_id, entry = world_of()
         chain = Chain(world_id, entry)
         chain.hits.set_properties({"strike_most": most})
@@ -782,6 +783,7 @@ def test_a_strike_gives_at_most_strike_most_and_none_below_strike_speed(world_of
         _, row = character(entry)
         chain.tick(30)
         chain.tick(row=swept(sweep))
+        chain.tick()  # the sweep spans two ticks (SWEEP_LEAST)
         chain.tick(row=swept(0.0))
         world = entry.world
         assert world.col("Contacts", "joint")[row, 0] == HEAD
@@ -791,9 +793,10 @@ def test_a_strike_gives_at_most_strike_most_and_none_below_strike_speed(world_of
 
 
 def test_a_sweep_is_timed_by_the_view_times_its_lines_were_made_at_not_the_ticks_they_came_in(world_of):
-    # A page makes its lines faster than the ticks take them: two lines a tick apart on its clock (its view time) come
-    # two ticks apart, the one between them in the same tick as the first and dropped (Viewers keeps the newest). The
-    # line turned 0.06 rad: over its view times (one tick) 3.3 m/s, a strike; over the ticks it came in 1.7 m/s.
+    # A page makes its lines faster than the ticks take them: two lines two ticks apart on its clock (its view time)
+    # come three ticks apart, the one between them in the same tick as the first and dropped (Viewers keeps the
+    # newest). The line turned 0.12 rad: over its view times (two ticks) 3.3 m/s, a strike; over the ticks it came in
+    # 2.2 m/s.
     for view, expected in ((True, 3.3), (False, 0.0)):  # no view time: timed by the ticks the lines came in
         world_id, entry = world_of()
         chain = Chain(world_id, entry)
@@ -802,15 +805,34 @@ def test_a_sweep_is_timed_by_the_view_times_its_lines_were_made_at_not_the_ticks
         _, row = character(entry)
         chain.tick(30)
         made = entry.ctx.now + DT - 0.1  # the first line's view time: 0.1 s behind the tick it comes in
-        first, second = swept(0.06), swept(0.0)
+        first, second = swept(0.12), swept(0.0)
         if view:
-            first[0, -1], second[0, -1] = made % VIEW_TIME_TURN, (made + DT) % VIEW_TIME_TURN
+            first[0, -1], second[0, -1] = made % VIEW_TIME_TURN, (made + 2 * DT) % VIEW_TIME_TURN
         chain.tick(row=first)
-        chain.tick()  # no line comes in this tick
+        chain.tick(2)  # no line comes in these ticks
         chain.tick(row=second)
         world = entry.world
         assert world.col("Contacts", "joint")[row, 0] == HEAD
         assert world.col("Contacts", "strike")[row, 0] == pytest.approx(0.4 * expected, rel=0.1)
+
+
+def test_a_line_made_one_frame_after_the_kept_one_is_not_taken_so_a_late_input_does_not_strike(world_of):
+    # A slow stroke whose input came late once: the finger stood still a frame, then caught up in the next (0.06 rad in
+    # one frame, 3.3 m/s if timed over it). The lines are a frame (a tick here) apart on the page's clock.
+    world_id, entry = world_of()
+    chain = Chain(world_id, entry)
+    chain.hits.set_properties({"strike_most": 10.0})
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    made = entry.ctx.now + DT - 0.1
+    world = entry.world
+    for frame, turn in enumerate((0.06, 0.06, 0.0, 0.0)):  # still for a frame, the jump, then still again
+        line = swept(turn)
+        line[0, -1] = (made + frame * DT) % VIEW_TIME_TURN
+        chain.tick(row=line)
+        assert world.col("Contacts", "strike")[row, 0] == 0.0  # the jump is taken over two frames: 1.6 m/s, a press
+    assert world.col("Contacts", "joint")[row, 0] == HEAD
 
 
 def test_a_view_time_gone_back_gives_no_sweep(world_of):
