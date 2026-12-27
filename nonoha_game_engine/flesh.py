@@ -18,8 +18,10 @@ person's bones by VRM humanoid bone name (``PERSON``), so it holds for any human
   a hem) and a joint with no humanoid bone above has no bone under it: its depth is ``inf``.
 
 ``flush_places`` finds, from the same head's vertices and eyes, where a person's face flushes first: each cheek (below
-and out from its eye, on the face's front), each ear (the side of the head at the eyes' height) and the nose (the
-front-most point below the eyes in the middle), each a point and a radius by the head's height.
+and out from its eye, on the face's front), each ear (the vertices that stand out at the side of the head about the
+eyes' height, behind them: a point in their middle and a radius by how far they spread, so the whole ear flushes) and
+the nose (the front-most point below the eyes in the middle); the cheeks' and the nose's radii are by the head's
+height.
 
 The model's frame at rest is glTF's and VRM 1.0's (Y up, facing +Z, the left hand on +X, a T pose, palms down), as in
 ``joint_limits``. The right side is the left one mirrored in X = 0; the shifts are along Y and Z, so they hold for both.
@@ -38,10 +40,13 @@ CHEEK = 0.09  # the flesh of a cheek over the jaw, as a share of the head's heig
 FACE_DOWN = 0.45  # how far below the eyes the soft face reaches, as a share of the head's height
 EYE_UP = 0.45  # where the eyes are when the model names none, as a share of the head's height above its joint
 # where a face flushes (flush_places), as shares of the head's height: a cheek CHEEK_DOWN below its eye and CHEEK_OUT
-# of the face's half width out from the middle; an ear the outermost EAR_POINTS vertices within EAR_BAND of the eyes'
-# height; the nose the front-most vertex within NOSE_MIDDLE of the middle, NOSE_DOWN below the eyes
+# of the face's half width out from the middle; an ear the vertices within EAR_BAND (below, above) of the eyes' height
+# and behind them, further out than EAR_OUT of the outermost there: its point their middle, its radius EAR_SPREAD times
+# the distance 95% of them are within (an ear's rim, the thin part that shines through, flushes about half its middle),
+# at most EAR_RADIUS (a head with no ear standing out: its whole side is as far out); the nose the front-most vertex
+# within NOSE_MIDDLE of the middle, NOSE_DOWN below the eyes
 CHEEK_DOWN, CHEEK_OUT, CHEEK_RADIUS = 0.17, 0.55, 0.18
-EAR_BAND, EAR_POINTS, EAR_RADIUS = 0.12, 12, 0.14
+EAR_BAND, EAR_OUT, EAR_SPREAD, EAR_RADIUS = (0.30, 0.12), 0.8, 1.5, 0.3
 NOSE_MIDDLE, NOSE_DOWN, NOSE_RADIUS = 0.04, (0.05, 0.30), 0.08
 FLUSH_PLACES = ("cheek", "ear", "nose")  # the names of the places a face flushes, as a model entry's blood names them
 SLICES = 6  # slices along a bone in which its body's radius is taken
@@ -219,10 +224,13 @@ def flush_places(points: np.ndarray, joint: np.ndarray, eyes: Mapping[str, np.nd
             near = ahead[apart < 0.04 * height]
             k = near[np.argmax(points[near, 2])] if len(near) else ahead[np.argmin(apart)]
             places.append(FlushPlace("cheek", points[k].copy(), CHEEK_RADIUS * height))
-        ring = np.flatnonzero((np.abs(points[:, 1] - eye[1]) < EAR_BAND * height) & (side > 0))
+        ring = np.flatnonzero((points[:, 1] > eye[1] - EAR_BAND[0] * height)
+                              & (points[:, 1] < eye[1] + EAR_BAND[1] * height) & (points[:, 2] < eye[2]) & (side > 0))
         if len(ring):
-            far = ring[np.argsort(side[ring])[-EAR_POINTS:]]
-            places.append(FlushPlace("ear", points[far].mean(axis=0), EAR_RADIUS * height))
+            ear = ring[side[ring] > EAR_OUT * float(side[ring].max())]
+            ear_middle = points[ear].mean(axis=0)
+            spread = float(np.quantile(np.linalg.norm(points[ear] - ear_middle, axis=1), 0.95))
+            places.append(FlushPlace("ear", ear_middle, min(EAR_SPREAD * max(spread, SKIN), EAR_RADIUS * height)))
     below = eye[1] - points[:, 1]
     middle = np.flatnonzero((np.abs(points[:, 0] - joint[0]) < NOSE_MIDDLE * height)
                             & (below > NOSE_DOWN[0] * height) & (below < NOSE_DOWN[1] * height))

@@ -293,7 +293,7 @@ def test_the_cheeks_ears_and_nose_flush_in_the_slots_after_the_dents_and_cool_wi
     point, radius = body.col("point")[places], body.col("radius")[places]
     assert point[0, 0] > 0.02 and point[2, 0] < -0.02 and point[0, 2] > 0.05  # the cheeks in front, either side
     assert abs(point[4, 0]) < 0.01 and point[4, 2] > 0.09  # the nose: the front-most in the middle (the head's frame)
-    assert radius[0] > radius[1] > radius[4] > 0.0
+    assert radius[0] > radius[4] > 0.0 and radius[1] > 0.0  # the ear as wide as it stands out (test_flesh)
     assert (body.col("joint")[:MAX_DENTS] == -1).all()  # the dents' slots: no pale spot
     body.tick(60 * 30)  # still: the body cools and each place is let go once it flushes less than NONE
     assert (body.col("joint")[places] == -1).all() and not body.col("drained")[places].any()

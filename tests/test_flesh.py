@@ -121,14 +121,37 @@ def test_a_face_flushes_on_its_cheeks_below_and_out_from_the_eyes_its_ears_at_th
         assert cheek.point[1] == pytest.approx(eye_y - 0.17 * height, abs=0.04 * height)  # the front-most near it
         assert cheek.radius == pytest.approx(CHEEK_RADIUS * height)
     for ear, sign in ((left_ear, 1), (right_ear, -1)):
-        assert sign * ear.point[0] > 0.09 and abs(ear.point[2]) < 0.04  # the side of the head
-        assert ear.point[1] == pytest.approx(eye_y, abs=0.12 * height)
-        assert ear.radius == pytest.approx(EAR_RADIUS * height)
+        assert sign * ear.point[0] > 0.08 and abs(ear.point[2]) < 0.04  # the side of the head
+        assert eye_y - 0.30 * height < ear.point[1] < eye_y + 0.12 * height
+        assert ear.radius == pytest.approx(EAR_RADIUS * height)  # no ear stands out: the side, at most this wide
     assert abs(nose.point[0]) < 0.04 * height and nose.point[2] > 0.09  # the front-most point in the middle
     assert eye_y - 0.30 * height < nose.point[1] < eye_y - 0.05 * height
     assert nose.radius == pytest.approx(NOSE_RADIUS * height)
     assert left_cheek.point[0] == pytest.approx(-right_cheek.point[0], abs=0.01)  # a round head: the same both sides
     assert flush_places(np.zeros((0, 3)), joint, eye_at) == []  # no head vertices: no places
+
+
+def test_an_ear_flushes_all_over_its_middle_to_its_rim_and_not_the_face_in_front():
+    """A round head with an ear on each side: a flap 1.5 cm out from the head, 6 cm high and 4 cm deep, behind the eyes
+    and reaching below them (as an ear does). Its place is in the flap's middle and as wide as the flap, so its rim
+    flushes with it; the eyes, in front, do not."""
+    rng = np.random.default_rng(5)
+    flap = np.column_stack([rng.uniform(0.112, 0.118, 400), rng.uniform(1.44, 1.50, 400), rng.uniform(-0.05, -0.01, 400)])
+    points = np.concatenate([head_points(), flap, flap * np.array([-1.0, 1.0, 1.0])])
+    eye_at = {"leftEye": np.array([0.03, 1.5, 0.07]), "rightEye": np.array([-0.03, 1.5, 0.07])}
+    places = {(p.name, p.point[0] > 0): p for p in flush_places(points, np.array([0.0, 1.4, 0.0]), eye_at)}
+
+    def share(place, at: np.ndarray) -> np.ndarray:  # the pale spot's shape a page draws: (1 - s^2)^2
+        s = np.linalg.norm(at - place.point, axis=1) / place.radius
+        return np.clip(1.0 - s * s, 0.0, 1.0) ** 2
+
+    for sign, on in ((1.0, True), (-1.0, False)):
+        ear, own = places[("ear", on)], flap * np.array([sign, 1.0, 1.0])
+        assert np.linalg.norm(ear.point - own.mean(axis=0)) < 0.01  # the flap's middle
+        assert share(ear, own).mean() > 0.6 and share(ear, own).min() > 0.1  # all over to its rim
+        assert share(ear, np.array([[sign * 0.03, 1.5, 0.095]]))[0] == 0.0  # the eye, in front, not
+    # the place the ear had before, the outermost vertices' mean with a radius by the head's height, left the flap's
+    # lower half white: the flap's lowest point is 5 cm below its top
 
 
 def test_a_dent_is_as_deep_and_wide_as_the_flesh_under_the_point(world_of, tmp_path):

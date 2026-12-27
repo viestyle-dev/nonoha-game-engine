@@ -546,8 +546,10 @@ skin, not as paint on the texture ([`blood.py`](../nonoha_game_engine/blood.py))
 - Flush places: a face flushes first on the cheeks, the ears and the nose. When a model is read, the places of its head
   are found from its vertices and eyes at rest ([`flesh.py`](../nonoha_game_engine/flesh.py)'s `flush_places`: a
   cheek 0.17 of the head's height below its eye and 0.55 of the face's half width out, radius 0.18 of the height; an
-  ear the outermost vertices at the eyes' height, 0.14; the nose the front-most vertex in the middle below the eyes,
-  0.08), and those the entry's `blood.places` (`{"cheek" | "ear" | "nose": 0..1}`) weighs take the slots after the
+  ear the middle of the vertices standing out at the side about the eyes' height and behind them (further out than 0.8
+  of the outermost, from 0.30 of the height below the eyes to 0.12 above), radius 1.5 times the distance 95% of them
+  are within, at most 0.3 of the height, so the whole ear flushes to its rim; the nose the front-most vertex in the
+  middle below the eyes, 0.08), and those the entry's `blood.places` (`{"cheek" | "ear" | "nose": 0..1}`) weighs take the slots after the
   dents' (the head's joint, the point in its frame, the radius). At each step of the flush a place's `drained` is
   `-effort × weight`, blood above its joint's flush, so a page draws it as a pale spot past its colour; a place flushed
   less than 0.01 is let go. A model with no humanoid head, no head vertices or no `blood.places` has none.
