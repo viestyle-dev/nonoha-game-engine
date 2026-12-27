@@ -559,7 +559,8 @@ A page moves the skin by it where the bend's inner side is, which it finds from 
   of the humanoid joints next below it (an end bone: on along the bone above).
 - `bend = max(c0 - c, 0) / 2`, `c0` and `c` the cosines of the angle between the two bones at rest and now (the bone
   below turned by the joint's `JointPose` rotation): 0 at the rest's angle and opened past it, `sin²(θ/2)` for a
-  joint straight at rest bent θ. A twist folds nothing.
+  joint straight at rest bent θ. A twist folds nothing. `c` is a quadratic form of the rotation (`qᵀ M q`, `M` made
+  once per model from the two bones), so a tick turns no bone.
 - The flesh of a joint is the upper quartile of the flesh depths of the vertices of its bone and the bone above within
   1.5 times its radius of it (the radius: the tenth quantile of their distances from the joint).
 - `fold = gain × bend × flesh` (metres; `gain` 1). The bundled sample model's left elbow has 10.9 mm of flesh: bent

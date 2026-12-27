@@ -13,7 +13,9 @@ inner side is (it finds the side from the pose it draws: it computes no amount).
 - How far a joint is bent is the cosine of the angle between its two bones: at rest ``c0``, now ``c`` (the bone below
   turned by the joint's ``JointPose`` rotation, in the joint's frame at rest). ``bend = max(c0 - c, 0) / 2``: 0 at the
   rest's angle (and opened past it), ``sin²(θ/2)`` for a joint straight at rest bent θ (0.5 at 90°, 0.85 at 135°, 1
-  folded back).
+  folded back). ``c = a · R(q) b`` for the bone above ``a`` and below ``b`` is a quadratic form of the rotation ``q``,
+  so the form of each joint is made once, when the model is read (``bend_forms``), and a tick takes ``qᵀ M q``: not a
+  turn of each bone (on the 53 joints of a model, about a quarter of the time).
 - The flesh of a joint is the depth of its flesh where it is deep around the joint: the ``SOFT``
   quantile of the flesh depths of the vertices of its own bone and the bone above within ``REACH`` times the joint's
   radius of it (the radius: the ``RING`` quantile of their distances from the joint, the skin around the joint being
@@ -55,14 +57,15 @@ JOINT_FLESH = {"persist": True, "fields": {"fold": {"dtype": "f32", "shape": [MA
 
 class ModelFolds(NamedTuple):
     """What is read of a model: the joints that fold, the bone below each in its frame at rest (unit), the cosine of
-    the angle between its two bones at rest, the bone above each in the joint's frame at rest (unit), and its flesh
-    (metres)."""
+    the angle between its two bones at rest, the bone above each in the joint's frame at rest (unit), its flesh
+    (metres), and the form of the cosine between its two bones (``bend_forms`` of below and above)."""
 
     joints: np.ndarray
     below: np.ndarray
     rest_cos: np.ndarray
     above: np.ndarray
     flesh: np.ndarray
+    forms: np.ndarray
 
 
 def rest_frames(table: JointTable) -> tuple[np.ndarray, np.ndarray]:
@@ -79,11 +82,23 @@ def rest_frames(table: JointTable) -> tuple[np.ndarray, np.ndarray]:
     return positions, rotations
 
 
-def bends(rotations: np.ndarray, below: np.ndarray, above: np.ndarray, rest_cos: np.ndarray) -> np.ndarray:
+def bend_forms(below: np.ndarray, above: np.ndarray) -> np.ndarray:
+    """For each joint (k × 4 × 4), the symmetric ``M`` with ``qᵀ M q = above · R(q) below`` for a unit rotation ``q``
+    (x y z w), ``below`` and ``above`` its bones in its frame at rest (k × 3). ``R(q) b = (w² − u·u) b + 2 (u·b) u +
+    2 w (u × b)``, so ``M`` is ``a bᵀ + b aᵀ − (a·b) I`` for ``u uᵀ``, ``a·b`` for ``w²`` and ``b × a`` for ``u w``."""
+    ab = np.einsum("ij,ij->i", above, below)
+    forms = np.zeros((len(below), 4, 4))
+    forms[:, :3, :3] = (above[:, :, None] * below[:, None, :] + below[:, :, None] * above[:, None, :]
+                        - ab[:, None, None] * np.eye(3))
+    forms[:, 3, 3] = ab
+    forms[:, :3, 3] = forms[:, 3, :3] = np.cross(below, above)
+    return forms
+
+
+def bends(rotations: np.ndarray, forms: np.ndarray, rest_cos: np.ndarray) -> np.ndarray:
     """How far each joint is bent past its rest (0..1, see the module): ``rotations`` (k × 4) its pose relative to
-    rest, ``below`` and ``above`` its bones in its frame at rest (k × 3, unit), ``rest_cos`` the cosine between them
-    at rest."""
-    now = np.einsum("ij,ij->i", quat_rotate(rotations, below), above)
+    rest, ``forms`` its ``bend_forms`` (k × 4 × 4), ``rest_cos`` the cosine between its bones at rest."""
+    now = np.einsum("kj,kj->k", np.einsum("ki,kij->kj", rotations, forms), rotations)
     return np.maximum(rest_cos - now, 0.0) * 0.5
 
 
@@ -134,9 +149,9 @@ def model_folds(table: JointTable) -> ModelFolds:
         above.append(a)
         rest_cos.append(float(a @ b))
         flesh.append(float(np.quantile(depth[near], SOFT)))
-    return ModelFolds(np.array(joints, dtype=np.int64), np.array(below).reshape(-1, 3),
-                      np.array(rest_cos, dtype=np.float64), np.array(above).reshape(-1, 3),
-                      np.array(flesh, dtype=np.float64))
+    below_of_joints, above_of_joints = np.array(below).reshape(-1, 3), np.array(above).reshape(-1, 3)
+    return ModelFolds(np.array(joints, dtype=np.int64), below_of_joints, np.array(rest_cos, dtype=np.float64),
+                      above_of_joints, np.array(flesh, dtype=np.float64), bend_forms(below_of_joints, above_of_joints))
 
 
 class FleshSystem(SystemNode):
@@ -167,9 +182,9 @@ class FleshSystem(SystemNode):
     def run(self, world: World, ctx: Context) -> None:
         rows = world.view("Articulated", "JointPose")
         rows = rows[world.col("JointPose", "count")[rows] > 0]
-        lacking = world.ids(rows)[~world.has("JointFlesh")[rows]]
-        if len(lacking):
-            world.add(lacking, "JointFlesh")
+        lacking = rows[~world.has("JointFlesh")[rows]]
+        if len(lacking):  # only the first tick of an entity: its ids are not looked up on the others
+            world.add(world.ids(lacking), "JointFlesh")
         self._read_models(world, ctx, rows)
         fold = world.col("JointFlesh", "fold")
         counts = world.col("JointPose", "count")
@@ -179,7 +194,7 @@ class FleshSystem(SystemNode):
             if model is None or len(model.joints) == 0 or int(counts[row]) <= int(model.joints[-1]):
                 continue  # not read, or another model's joints: no fold
             rot = world.col("JointPose", "rot")[row, model.joints].astype(np.float64)
-            fold[row, model.joints] = self.gain * model.flesh * bends(rot, model.below, model.above, model.rest_cos)
+            fold[row, model.joints] = self.gain * model.flesh * bends(rot, model.forms, model.rest_cos)
 
     def _read_models(self, world: World, ctx: Context, rows: np.ndarray) -> None:
         """Read each model of ``rows`` not read yet (once per reading of the resource table)."""

@@ -12,8 +12,9 @@ from test_articulation import glb, model_doc, with_skin
 from test_flesh import NAMES, PARENTS, PLACES, SPRING, arm
 
 from nonoha_game_engine import requests, systems, worlds
+from nonoha_game_engine.articulation import quat_rotate
 from nonoha_game_engine.ecs import World
-from nonoha_game_engine.flesh_motion import FleshSystem, bends, model_folds
+from nonoha_game_engine.flesh_motion import FleshSystem, bend_forms, bends, model_folds
 from nonoha_game_engine.pose_bundle import FOLD_STEP, SURFACE, PoseBundleNode
 from nonoha_game_engine.schema import SCHEMA
 from nonoha_game_engine.skeleton import JointTable
@@ -50,16 +51,31 @@ def test_the_joints_with_a_humanoid_bone_above_fold_and_an_elbow_has_more_flesh_
 def test_a_bend_is_0_at_rest_and_opened_and_sin_squared_of_half_the_angle_past_it():
     below, above, rest = np.array([[1.0, 0.0, 0.0]]), np.array([[1.0, 0.0, 0.0]]), np.array([1.0])
     for degrees in (0.0, 45.0, 90.0, 135.0, 180.0):
-        bent = bends(about([0, 1, 0], degrees)[None], below, above, rest)
+        bent = bends(about([0, 1, 0], degrees)[None], bend_forms(below, above), rest)
         assert bent[0] == pytest.approx(math.sin(math.radians(degrees) / 2) ** 2)
-    assert bends(about([1, 0, 0], 80.0)[None], below, above, rest)[0] == pytest.approx(0.0)  # a twist folds nothing
+    assert bends(about([1, 0, 0], 80.0)[None], bend_forms(below, above), rest)[0] == pytest.approx(0.0)  # a twist folds nothing
     # bent 30° at rest: opening it folds nothing, closing it 60° past folds from there
     bent_below = np.array([[math.cos(math.radians(30.0)), 0.0, -math.sin(math.radians(30.0))]])
     rest_bent = np.array([math.cos(math.radians(30.0))])
-    assert bends(about([0, 1, 0], -30.0)[None], bent_below, above, rest_bent)[0] == pytest.approx(0.0)
-    past = bends(about([0, 1, 0], 60.0)[None], bent_below, above, rest_bent)[0]
+    assert bends(about([0, 1, 0], -30.0)[None], bend_forms(bent_below, above), rest_bent)[0] == pytest.approx(0.0)
+    past = bends(about([0, 1, 0], 60.0)[None], bend_forms(bent_below, above), rest_bent)[0]
     assert past == pytest.approx((math.cos(math.radians(30.0)) - math.cos(math.radians(90.0))) / 2)
 
+
+
+def test_a_bend_form_gives_the_cosine_of_the_bones_as_turning_the_bone_below_does():
+    """qᵀ M q is above · R(q) below for any unit rotation and any two bones, as turning the bone below gives it."""
+    rng = np.random.default_rng(7)
+    turns = rng.normal(size=(200, 4))
+    turns /= np.linalg.norm(turns, axis=1, keepdims=True)
+    below, above = rng.normal(size=(200, 3)), rng.normal(size=(200, 3))
+    below /= np.linalg.norm(below, axis=1, keepdims=True)
+    above /= np.linalg.norm(above, axis=1, keepdims=True)
+    turned = np.einsum("ij,ij->i", quat_rotate(turns, below), above)
+    rest = np.ones(200)  # a cosine past every one: the bend is (1 - c) / 2 for each
+    assert bends(turns, bend_forms(below, above), rest) == pytest.approx((1.0 - turned) / 2, abs=1e-12)
+    folds = model_folds(arm_table())
+    assert folds.forms == pytest.approx(bend_forms(folds.below, folds.above))
 
 @pytest.fixture
 def world_of(tmp_path):

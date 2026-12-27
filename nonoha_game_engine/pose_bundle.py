@@ -115,26 +115,30 @@ class Pale(NamedTuple):
     radius: float
 
 
+JointValues = Sequence[float] | np.ndarray  # a value for each joint: the node passes its copy of the world's column,
+# so a row's values are not turned into Python's floats and back to an array
+
+
 class Surface(NamedTuple):
     """What a row carries beside its pose: expression weights (0..1), each joint's water (film and soak, 0..1; none:
     dry), dents, drops, pale spots, each joint's flush (0..1; none: no joint flushes) and fold (metres; none: no joint
     folds)."""
 
     expressions: Sequence[float] = ()
-    film: Sequence[float] = ()
-    soak: Sequence[float] = ()
+    film: JointValues = ()
+    soak: JointValues = ()
     dents: Sequence[Dent] = ()
     drops: Sequence[Drop] = ()
     pale: Sequence[Pale] = ()
-    flush: Sequence[float] = ()
-    fold: Sequence[float] = ()
+    flush: JointValues = ()
+    fold: JointValues = ()
 
 
 def _steps(value: float, per: float, low: int, high: int) -> int:
     return int(min(max(round(float(value) * per), low), high))
 
 
-def _units(values: Sequence[float]) -> bytes:
+def _units(values: JointValues) -> bytes:
     """Values of 0..1 as u8 in steps of 1/255, all at once: the bytes ``_steps(w, 255, 0, 255)`` gives each (rounded
     half to even, out of range to the nearer end). A row sends one for each joint (water, flush), so not one call a
     value."""
@@ -235,13 +239,13 @@ class PoseBundleNode(SystemNode):
         expressions: Sequence[float] = ()
         if self._readable(world, "Expressions", EXPRESSIONS) and world.has("Expressions")[row]:
             expressions = world.col("Expressions", "weight")[row].tolist()
-        film: Sequence[float] = ()
-        soak: Sequence[float] = ()
+        film: JointValues = ()
+        soak: JointValues = ()
         if self._readable(world, "JointWater", JOINT_WATER) and world.has("JointWater")[row]:
             n = int(world.col("JointPose", "count")[row])
             film_of, soak_of = world.col("JointWater", "film")[row, :n], world.col("JointWater", "soak")[row, :n]
             if (film_of > 0.0).any() or (soak_of > 0.0).any():  # dry: none sent
-                film, soak = film_of.tolist(), soak_of.tolist()
+                film, soak = film_of.astype(np.float64), soak_of.astype(np.float64)
         dents: list[Dent] = []
         if self._readable(world, "Dents", DENTS) and world.has("Dents")[row]:
             joint, point = world.col("Dents", "joint")[row], world.col("Dents", "point")[row]
@@ -259,7 +263,7 @@ class PoseBundleNode(SystemNode):
                 drops = [Drop(int(ids[k]), bool(joint[k] == FALLING), max(int(joint[k]), 0), at[k].tolist(),
                               float(size[k]), vel[k].tolist()) for k in live.tolist()]
         pale: list[Pale] = []
-        flush: Sequence[float] = ()
+        flush: JointValues = ()
         if self._readable(world, "JointBlood", JOINT_BLOOD) and world.has("JointBlood")[row]:
             joint, point = world.col("JointBlood", "joint")[row], world.col("JointBlood", "point")[row]
             drained, radius = world.col("JointBlood", "drained")[row], world.col("JointBlood", "radius")[row]
@@ -268,11 +272,11 @@ class PoseBundleNode(SystemNode):
             n = int(world.col("JointPose", "count")[row])
             flush_of = world.col("JointBlood", "flush")[row, :n]
             if (flush_of > 0.0).any():  # none flushes: none sent
-                flush = flush_of.tolist()
-        fold: Sequence[float] = ()
+                flush = flush_of.astype(np.float64)
+        fold: JointValues = ()
         if self._readable(world, "JointFlesh", JOINT_FLESH) and world.has("JointFlesh")[row]:
             n = int(world.col("JointPose", "count")[row])
             fold_of = world.col("JointFlesh", "fold")[row, :n]
             if (fold_of >= 0.5 * FOLD_STEP).any():  # none folds a step: none sent
-                fold = fold_of.tolist()
+                fold = fold_of.astype(np.float64)
         return Surface(expressions, film, soak, dents, drops, pale, flush, fold)
