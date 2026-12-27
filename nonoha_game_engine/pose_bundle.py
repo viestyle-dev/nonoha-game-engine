@@ -4,7 +4,7 @@ In the publish phase it reads ``JointPose`` (``articulation.py``) of every entit
 bundle on the output ``bundle`` (u8, its length the bundle's), then the step. A page reads it with
 ``static/nge-pose.js`` and draws the pose on the bones of the same model (the catalog's ``model_defs``).
 
-The bundle (little endian; ``FORMAT`` 8):
+The bundle (little endian; ``FORMAT`` 9):
 
 - the head, 16 bytes: tick u32, format u16, rows u16, time f64 (seconds since the world's first tick, the time of the
   signals, so a page places it on the clock it learns from them);
@@ -12,9 +12,10 @@ The bundle (little endian; ``FORMAT`` 8):
   their rest places (``JointPose.root``): f32 x, y, z (metres in the model's frame) and u32 0, then for each joint
   its rotation relative to the rest rotation as i16 x, y, z, w (steps of 1/32767; w is 0 or more);
 - then the row's surface: expressions u8, dents u8, wet joints u16 (W: the row's joints where any joint has water,
-  else 0), drops u8, pale spots u8, flushed joints u16 (F: the row's joints where any joint flushes, else 0), each
-  expression's weight u8 (steps of 1/255), each joint's film then each joint's soak u8 (W of each, steps of 1/255),
-  each joint's flush u8 (F, steps of 1/255), each dent (14 bytes): joint u16, point i16 x, y, z (millimetres in the joint's
+  else 0), drops u8, pale spots u8, flushed joints u16 (F: the row's joints where any joint flushes, else 0), folded
+  joints u16 (K: the row's joints where any joint folds, else 0) and 2 zeros, each expression's weight u8 (steps of
+  1/255), each joint's film then each joint's soak u8 (W of each, steps of 1/255), each joint's flush u8 (F, steps of
+  1/255), each joint's fold u8 (K, steps of 0.2 mm, at most 51 mm), each dent (14 bytes): joint u16, point i16 x, y, z (millimetres in the joint's
   frame), radius u16 (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges), pressed u8 (1: a press or a
   grab holds it in this tick, however shallow; 0: it is coming back) and 1 zero, and each drop (18 bytes):
   id u8 (the same drop has the same id from bundle to bundle), falling u8 (1: it fell off, 0: it lies on a joint),
@@ -28,8 +29,9 @@ So every row starts on a multiple of 8. A world with no Articulated entity sends
 
 The surface comes from the entity's types, when the world has them: ``Expressions`` (``weight`` f32[MAX_EXPRESSIONS],
 0..1, in the order of the model entry's ``expressions``), ``JointWater`` and ``WaterDrops`` (``water.py``,
-``drops.py``), ``Dents`` (``articulation.py``; only the dents that hold a joint) and ``JointBlood`` (``blood.py``; the
-spots that hold a joint, and the flush while any joint flushes). The form of ``Expressions`` is below; a world declares it (a
+``drops.py``), ``Dents`` (``articulation.py``; only the dents that hold a joint), ``JointBlood`` (``blood.py``; the
+spots that hold a joint, and the flush while any joint flushes) and ``JointFlesh`` (``flesh_motion.py``; the fold
+while any joint folds). The form of ``Expressions`` is below; a world declares it (a
 scene's type), and one in another form is not read (a warning, once).
 """
 
@@ -49,17 +51,19 @@ from .articulation import ARTICULATED, DENTS, JOINT_POSE
 from .blood import JOINT_BLOOD
 from .drops import FALLING, WATER_DROPS
 from .ecs import World
+from .flesh_motion import JOINT_FLESH
 from .step import PHASE_PUBLISH
 from .system_node import SystemNode
 from .systems import Context
 from .water import JOINT_WATER
 
-FORMAT = 8
+FORMAT = 9
 HEAD = struct.Struct("<IHHd")
 ROW = struct.Struct("<IHH")
 ROOT = struct.Struct("<fffI")  # the root joints' offset x y z (m), 0: in steps of 1 mm, a root that moves slowly
 # jumped a millimetre at a time on a page, and so did the feet its legs hold on the floor
-SURFACE = struct.Struct("<BBHBBH")  # expressions, dents, wet joints, drops, pale spots, flushed joints
+SURFACE = struct.Struct("<BBHBBHHxx")  # expressions, dents, wet joints, drops, pale spots, flushed, folded joints
+FOLD_STEP = 0.0002  # metres: a joint's fold is sent in these steps (u8: at most 51 mm)
 DENT_ROW = struct.Struct("<HhhhHhBx")  # joint, point x y z (mm), radius (mm), depth (0.1 mm), pressed, 0
 DROP_ROW = struct.Struct("<BBHhhhHhhh")  # id, falling, joint, point x y z (0.1 mm), radius (0.01 mm), velocity (mm/s)
 PALE_ROW = struct.Struct("<BbHhhhH")  # slot, drained (1/127), joint, point x y z (mm), radius (mm)
@@ -113,7 +117,8 @@ class Pale(NamedTuple):
 
 class Surface(NamedTuple):
     """What a row carries beside its pose: expression weights (0..1), each joint's water (film and soak, 0..1; none:
-    dry), dents, drops, pale spots and each joint's flush (0..1; none: no joint flushes)."""
+    dry), dents, drops, pale spots, each joint's flush (0..1; none: no joint flushes) and fold (metres; none: no joint
+    folds)."""
 
     expressions: Sequence[float] = ()
     film: Sequence[float] = ()
@@ -122,6 +127,7 @@ class Surface(NamedTuple):
     drops: Sequence[Drop] = ()
     pale: Sequence[Pale] = ()
     flush: Sequence[float] = ()
+    fold: Sequence[float] = ()
 
 
 def _steps(value: float, per: float, low: int, high: int) -> int:
@@ -142,8 +148,9 @@ def surface_bytes(surface: Surface) -> bytes:
     if len(surface.film) != len(surface.soak):
         raise ValueError("a surface has as many joints' soak as film")
     parts = [SURFACE.pack(len(surface.expressions), len(surface.dents), len(surface.film), len(surface.drops),
-                          len(surface.pale), len(surface.flush)),
-             _units(surface.expressions), _units(surface.film), _units(surface.soak), _units(surface.flush)]
+                          len(surface.pale), len(surface.flush), len(surface.fold)),
+             _units(surface.expressions), _units(surface.film), _units(surface.soak), _units(surface.flush),
+             _units(np.asarray(surface.fold, dtype=np.float64) / (255 * FOLD_STEP))]
     for dent in surface.dents:
         x, y, z = (_steps(v, 1000, -32768, 32767) for v in dent.point)
         parts.append(DENT_ROW.pack(dent.joint, x, y, z, _steps(dent.radius, 1000, 0, 65535),
@@ -262,4 +269,10 @@ class PoseBundleNode(SystemNode):
             flush_of = world.col("JointBlood", "flush")[row, :n]
             if (flush_of > 0.0).any():  # none flushes: none sent
                 flush = flush_of.tolist()
-        return Surface(expressions, film, soak, dents, drops, pale, flush)
+        fold: Sequence[float] = ()
+        if self._readable(world, "JointFlesh", JOINT_FLESH) and world.has("JointFlesh")[row]:
+            n = int(world.col("JointPose", "count")[row])
+            fold_of = world.col("JointFlesh", "fold")[row, :n]
+            if (fold_of >= 0.5 * FOLD_STEP).any():  # none folds a step: none sent
+                fold = fold_of.tolist()
+        return Surface(expressions, film, soak, dents, drops, pale, flush, fold)

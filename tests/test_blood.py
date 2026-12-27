@@ -255,8 +255,8 @@ def test_pose_bundle_sends_the_pale_spots_and_the_flush(world_of):
     node.inputs["step"].dispatch(make_step(body.world_id, body.entry.epoch, ctx.tick, PHASE_PUBLISH, ctx.now, DT))
     bundle = np.asarray(sent[0][0]).tobytes()
     at = 16 + 24 + 6 * 8
-    _, dents, wet, drops, pale, flushed = SURFACE.unpack_from(bundle, at)
-    assert (dents, wet, drops, pale, flushed) == (1, 0, 0, 1, 6)
+    _, dents, wet, drops, pale, flushed, folded = SURFACE.unpack_from(bundle, at)
+    assert (dents, wet, drops, pale, flushed, folded) == (1, 0, 0, 1, 6, 0)
     flush = bundle[at + SURFACE.size:at + SURFACE.size + 6]
     assert flush[HEAD] == round(255 * float(body.col("flush")[HEAD])) and flush[HEAD] > 0
     assert flush[SPINE] == 0

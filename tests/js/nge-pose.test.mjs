@@ -13,7 +13,7 @@ const near = (actual, expected, eps = 1e-4) =>
     `${[...actual]} is not near ${expected}`);
 const dry = {
   expressions: new Float32Array(0), film: new Float32Array(0), soak: new Float32Array(0), flush: new Float32Array(0),
-  dents: [], drops: [], pale: [],
+  fold: new Float32Array(0), dents: [], drops: [], pale: [],
 };
 const bundleOf = (time, id, rot, surface = dry) =>
   ({ tick: 0, time, rows: new Map([[id, { model: 0, count: rot.length / 4, rot: Float32Array.from(rot), ...surface }]]) });
@@ -32,6 +32,7 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   near(a.film, [128 / 255, 1]);
   near(a.soak, [0, 64 / 255]);
   near(a.flush, [102 / 255, 0]);
+  near(a.fold, [0, 0.0124], 1e-7); // metres, in steps of 0.2 mm
   assert.deepEqual(a.pale, [ // drained in 1/127, mm
     { slot: 0, drained: 95 / 127, joint: 1, point: [0.01, -0.02, 0.003], radius: 0.017 },
     { slot: 9, drained: -25 / 127, joint: 0, point: [0, 0.004, 0], radius: 0.009 }, // below 0: redder than at rest
@@ -52,6 +53,7 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   assert.deepEqual(b.dents, []);
   assert.deepEqual(b.drops, []);
   assert.equal(b.flush.length, 0); // no joint flushes
+  assert.equal(b.fold.length, 0); // no joint folds
   assert.deepEqual(b.pale, []);
   near(a.root, [0.012, -0.034, 0.0056], 1e-7); // metres, less than a millimetre kept
   near(b.root, [0, 0, 0]);
@@ -119,6 +121,14 @@ test('PoseTrack takes the pale spots and the flush between the two bundles aroun
   assert.equal(s.pale[0].drained, 0.6); // the same slot on the same joint: toward the later one's
   assert.equal(s.pale[1].drained, 0.5); // the slot is on another joint later: the earlier one's
   assert.deepEqual(track.surface(9, 0.5).pale.map((p) => p.slot), [1, 2]);
+});
+
+test('PoseTrack takes the fold between the two bundles around a time', () => {
+  const track = new PoseTrack();
+  track.push(bundleOf(1.0, 9, [0, 0, 0, 1], { ...dry, fold: Float32Array.from([0.004, 0]) }));
+  track.push(bundleOf(2.0, 9, [0, 0, 0, 1], dry)); // none folds a step: none sent
+  near(track.surface(9, 1.25).fold, [0.003, 0], 1e-7); // toward 0 on each joint
+  near(track.surface(9, 2.5).fold, []);
 });
 
 test('PoseTrack moves a drop toward the later bundle\'s drop of the same id on the same joint', () => {

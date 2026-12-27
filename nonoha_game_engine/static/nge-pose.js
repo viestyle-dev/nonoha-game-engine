@@ -7,18 +7,20 @@
 // off their rest places as f32 x, y, z (metres in the model's frame) and u32 0, and per joint its rotation relative to the
 // rest rotation as i16 x, y, z, w in steps of 1/32767; then the row's surface: expressions u8,
 // dents u8, wet joints u16 (W: the row's joints, or 0 when it is dry), drops u8, pale spots u8, flushed joints u16 (F:
-// the row's joints, or 0 when none flushes), each expression's weight u8 (1/255), each joint's film then each joint's
-// soak u8 (1/255, W of each), each joint's flush u8 (1/255, F), each dent (joint u16, point i16 x y z in
+// the row's joints, or 0 when none flushes), folded joints u16 (K: the row's joints, or 0 when none folds) and 2 zeros,
+// each expression's weight u8 (1/255), each joint's film then each joint's soak u8 (1/255, W of each), each joint's
+// flush u8 (1/255, F), each joint's fold u8 (0.2 mm, K: how far the flesh at its bend is pushed out), each dent (joint u16, point i16 x y z in
 // mm of the joint's frame, radius u16 mm, depth i16 in 0.1 mm, pressed u8: 1 while a press or a grab holds it, and a
 // zero), each drop (id u8, falling u8, joint u16, point i16
 // x y z in 0.1 mm of the joint's frame or, falling, of the model's, radius u16 in 0.01 mm, velocity i16 x y z in mm/s
 // of the same frame), each pale spot (slot u8, drained i8 in 1/127: 1 the blood is all out, below 0 more than at
 // rest, joint u16, point i16 x y z in mm of the joint's frame, radius u16 mm), and zeros to a multiple of 8 bytes.
 
-export const POSE_FORMAT = 8;
+export const POSE_FORMAT = 9;
 export const POSE_HEAD_BYTES = 16;
 export const POSE_ROW_BYTES = 24; // id, model, joints, the root's offset
-export const POSE_SURFACE_BYTES = 8;
+export const POSE_SURFACE_BYTES = 12;
+export const POSE_FOLD_STEP = 0.0002; // metres
 export const POSE_DENT_BYTES = 14;
 export const POSE_DROP_BYTES = 18;
 export const POSE_PALE_BYTES = 12;
@@ -26,7 +28,7 @@ export const POSE_ROT_STEP = 1 / 32767;
 
 /** One bundle: { tick, time, rows: Map(id -> { model, count, root: [x, y, z], rot: Float32Array(count * 4), expressions:
  * Float32Array, film: Float32Array, soak: Float32Array (each joint's water, 0..1; empty: dry), flush: Float32Array
- * (each joint's flush, 0..1; empty: none flushes), dents: [{ joint, point: [x, y, z], radius, depth, pressed }],
+ * (each joint's flush, 0..1; empty: none flushes), fold: Float32Array (each joint's fold, metres; empty: none folds), dents: [{ joint, point: [x, y, z], radius, depth, pressed }],
  * drops: [{ id, falling, joint, point: [x, y, z], radius, velocity: [x, y, z] }], pale: [{ slot, drained, joint,
  * point: [x, y, z], radius }] }) } (metres, metres a second). Throws on another format or a length that does not match the rows. */
 export function readPoseBundle(bytes) {
@@ -57,7 +59,8 @@ export function readPoseBundle(bytes) {
     const nDrops = view.getUint8(at + 4);
     const nPale = view.getUint8(at + 5);
     const nFlush = view.getUint16(at + 6, true);
-    const size = POSE_SURFACE_BYTES + nExpressions + nWet * 2 + nFlush + nDents * POSE_DENT_BYTES
+    const nFold = view.getUint16(at + 8, true);
+    const size = POSE_SURFACE_BYTES + nExpressions + nWet * 2 + nFlush + nFold + nDents * POSE_DENT_BYTES
       + nDrops * POSE_DROP_BYTES + nPale * POSE_PALE_BYTES;
     const padded = size + ((8 - (size % 8)) % 8);
     if (at + padded > bytes.byteLength) throw new Error('the pose bundle ends inside a row');
@@ -71,7 +74,11 @@ export function readPoseBundle(bytes) {
     }
     const flush = new Float32Array(nFlush);
     for (let i = 0, f = at + POSE_SURFACE_BYTES + nExpressions + nWet * 2; i < nFlush; i++) flush[i] = view.getUint8(f + i) / 255;
-    const firstDent = at + POSE_SURFACE_BYTES + nExpressions + nWet * 2 + nFlush;
+    const fold = new Float32Array(nFold);
+    for (let i = 0, f = at + POSE_SURFACE_BYTES + nExpressions + nWet * 2 + nFlush; i < nFold; i++) {
+      fold[i] = view.getUint8(f + i) * POSE_FOLD_STEP;
+    }
+    const firstDent = at + POSE_SURFACE_BYTES + nExpressions + nWet * 2 + nFlush + nFold;
     const dents = [];
     for (let i = 0, d = firstDent; i < nDents; i++, d += POSE_DENT_BYTES) {
       dents.push({
@@ -105,7 +112,7 @@ export function readPoseBundle(bytes) {
       });
     }
     at += padded;
-    rows.set(id, { model, count: joints, root, rot, expressions, film, soak, flush, dents, drops, pale });
+    rows.set(id, { model, count: joints, root, rot, expressions, film, soak, flush, fold, dents, drops, pale });
   }
   if (at !== bytes.byteLength) throw new Error('the pose bundle has bytes after its rows');
   return { tick, time, rows };
@@ -194,7 +201,7 @@ export class PoseTrack {
 
   /** The surface of entity `id` at engine time `time`, between the two bundles around it as sample() takes them:
    * { expressions: Float32Array, film, soak: Float32Array (each joint's water; empty: dry), flush: Float32Array (each
-   * joint's flush; empty: none), dents, drops, pale } (a dent of the earlier bundle, its depth toward the later one's
+   * joint's flush; empty: none), fold: Float32Array (each joint's, metres; empty: none), dents, drops, pale } (a dent of the earlier bundle, its depth toward the later one's
    * on the same joint; a pale spot of the earlier bundle, its drained toward the later one's of the same slot on the
    * same joint; a drop of the earlier bundle, its point and
    * radius toward the later one's of the same id where it is on the same joint, or falls in both; one that falls in the
@@ -234,7 +241,8 @@ export class PoseTrack {
     });
     return {
       expressions, film: water(a.row.film, b.row.film), soak: water(a.row.soak, b.row.soak),
-      flush: water(a.row.flush ?? new Float32Array(0), b.row.flush ?? new Float32Array(0)), dents, drops, pale,
+      flush: water(a.row.flush ?? new Float32Array(0), b.row.flush ?? new Float32Array(0)),
+      fold: water(a.row.fold ?? new Float32Array(0), b.row.fold ?? new Float32Array(0)), dents, drops, pale,
     };
   }
 }

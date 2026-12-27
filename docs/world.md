@@ -52,6 +52,7 @@ A request that builds the world again ends its tick: no step is sent until the n
 | `Gaze` | update | Turns the neck, head and eyes of the `Articulated` entities with `Gaze` toward a viewer ([below](#gaze)) |
 | `Water` | update | Pours water on the `Articulated` entities along lines; it lies on each joint, runs down, drips off, soaks in and dries, and drops slide down the bodies and fall ([below](#water)) |
 | `Blood` | late | Blood under the skin of the `Articulated` entities: pale where a press or a grab holds it, coming back after it is let go, and a flush where the model shows it after moving ([below](#blood)) |
+| `Flesh` | late | How the flesh of the `Articulated` entities moves with their bones: where a joint bends, how far the flesh pressed together on its inner side is pushed out ([below](#flesh)) |
 | `HierarchySystem` | late | Computes `LocalToWorld` from `LocalTransform` and `Parent` |
 | `Query` | update, late, publish | Sends rows of the world as columns |
 | `Write` | update, late | Writes columns back by entity ID |
@@ -186,6 +187,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame, in the pose `JointPose` gives, as the pages draw it: not MuJoCo's bodies, a step behind after a step and only driven toward a constrained joint's rotation), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
 | `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6], `pressed` u8[6] (1: a press or a grab holds it in this tick): slots 0 to 3 are the forces', 4 and 5 the grabs' |
+| `JointFlesh` | persist (`Flesh` gives it to every `Articulated` entity) | `fold` f32[256]: metres the flesh at each joint's bend is pushed out |
 | `JointBlood` | persist (`Blood` gives it to every `Articulated` entity) | pale spots, slot `k` following dent `k` of `Dents`: `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius` f32[6], `drained` f32[6] (1: the blood is all out; below 0, more than at rest), `owed` f32[6] (blood the skin held so owes); `flush` f32[256] (0..1 for each joint); `effort` f32 (0..1, how warm the body is from moving) |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
@@ -543,6 +545,26 @@ skin, not as paint on the texture ([`blood.py`](../nonoha_game_engine/blood.py))
   elsewhere. An entry with no `blood` flushes nowhere; its pale spots still come. Another form is said once.
 - `PoseBundle` sends the spots that hold a joint, and each joint's flush while any joint flushes
   ([delivery.md](delivery.md#pose)).
+
+### Flesh
+
+Where a joint bends, the flesh on the inner side of the bend is pressed together between the bone above and the bone
+below, and it gathers and bulges out instead of sinking into the bone ([`flesh_motion.py`](../nonoha_game_engine/flesh_motion.py)).
+A page moves the skin by it where the bend's inner side is, which it finds from the pose it draws.
+
+- `Flesh` (late, after `Articulation`: it reads the `JointPose` of the tick) gives every `Articulated` entity
+  `JointFlesh`.
+- The joints that fold have a VRM humanoid bone name, a humanoid bone above them and flesh under them
+  (`flesh.flesh_depths`). The bone above runs from the humanoid joint above to the joint; the bone below, to the mean
+  of the humanoid joints next below it (an end bone: on along the bone above).
+- `bend = max(c0 - c, 0) / 2`, `c0` and `c` the cosines of the angle between the two bones at rest and now (the bone
+  below turned by the joint's `JointPose` rotation): 0 at the rest's angle and opened past it, `sin²(θ/2)` for a
+  joint straight at rest bent θ. A twist folds nothing.
+- The flesh of a joint is the upper quartile of the flesh depths of the vertices of its bone and the bone above within
+  1.5 times its radius of it (the radius: the tenth quantile of their distances from the joint).
+- `fold = gain × bend × flesh` (metres; `gain` 1). The bundled sample model's left elbow has 10.9 mm of flesh: bent
+  90°, 5.4 mm; 135°, 9.3 mm.
+- `PoseBundle` sends each joint's fold while any joint folds 0.1 mm or more ([delivery.md](delivery.md#pose)).
 
 ## Files: scenes, prefabs, clips and the resource table
 

@@ -390,7 +390,7 @@ def _declared():
 
 def test_every_type_a_node_declares_is_marked_persist():
     declared = _declared()
-    assert sorted(declared) == ["Animator", "Articulated", "Contacts", "Dents", "Gaze", "JointBlood", "JointCapsules",
+    assert sorted(declared) == ["Animator", "Articulated", "Contacts", "Dents", "Gaze", "JointBlood", "JointCapsules", "JointFlesh",
                                 "JointForces",
                                 "JointGrabs", "JointGravity", "JointPose", "JointTargets", "JointTurns", "JointWater", "Sound",
                                 "Viewer", "ViewerHold", "ViewerPress", "WaterDrops"]  # a new one: decide its mark
