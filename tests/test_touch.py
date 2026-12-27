@@ -38,13 +38,11 @@ from nonoha_game_engine.touch import (
     RayHitSystem,
     ViewersSystem,
     frames_between,
-    joints_above,
     line_capsule_spans,
     line_capsules,
     line_frame,
     placings,
     section_spans,
-    touched_joint,
     view_lag,
 )
 
@@ -62,15 +60,13 @@ def viewer_row(number: int, eye, touch: int = 0, origin=(0, 0, 0), direction=(0,
 
 @pytest.fixture
 def world_of(tmp_path):
-    """make(touch=None, kinds=...) -> (world_id, entry): a world (16 rows) whose data folder holds the model."""
+    """make(kinds=...) -> (world_id, entry): a world (16 rows) whose data folder holds the model."""
     put = []
     (tmp_path / "models").mkdir()
     (tmp_path / "models" / "m.vrm").write_bytes(glb(model_doc()))
 
-    def make(touch=None, kinds=("none", "viewer")):
+    def make(kinds=("none", "viewer")):
         entry_def: dict = {"name": "m", "file": "models/m.vrm"}
-        if touch is not None:
-            entry_def["touch"] = touch
         (tmp_path / "resources.json").write_text(json.dumps({"format": 1, "kinds": list(kinds), "models": [entry_def]}))
         ctx = systems.Context(data_dir=tmp_path)
         requests.load_resources(ctx)
@@ -184,21 +180,22 @@ def test_viewers_are_not_drawn_without_the_kind_and_it_is_said_once(world_of, ca
 
 
 def test_a_pressing_line_on_the_head_is_a_contact_and_a_push_that_dents_and_comes_back(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
     chain.tick(30)  # the capsules are written after the first tick
+    # 1.56 m: above the round top of the trunk's capsule (1.535 m), so the pushed head does not leave the line to it
     world = entry.world
     head_before = angle(world.col("JointPose", "rot")[row, HEAD])
-    press = viewer_row(2, (0, 1.53, 1), touch=True, origin=(0, 1.53, 1), direction=(0, 0, -1))
+    press = viewer_row(2, (0, 1.56, 1), touch=True, origin=(0, 1.56, 1), direction=(0, 0, -1))
     chain.tick(row=press)
     assert world.col("Contacts", "joint")[row].tolist() == [HEAD, -1, -1, -1]
     assert world.col("Contacts", "viewer")[row, 0] == 2
     began = float(world.col("Contacts", "since")[row, 0])
     assert began == pytest.approx(entry.ctx.now)
     point = world.col("Contacts", "point")[row, 0]
-    assert point[1] == pytest.approx(1.53, abs=0.01) and 0.0 < point[2] < 0.1  # the front of the head
+    assert point[1] == pytest.approx(1.56, abs=0.01) and 0.0 < point[2] < 0.1  # the front of the head
     depths = []
     for _ in range(20):
         chain.tick(row=press)
@@ -208,7 +205,7 @@ def test_a_pressing_line_on_the_head_is_a_contact_and_a_push_that_dents_and_come
     assert max(depths) > 0.003  # 12 N × 0.6 mm/N = 7.2 mm at rest
     assert world.col("Dents", "radius")[row, 0] == pytest.approx(0.04)
     assert angle(world.col("JointPose", "rot")[row, HEAD]) > head_before + 0.5  # the push moved the head
-    release = viewer_row(2, (0, 1.53, 1))
+    release = viewer_row(2, (0, 1.56, 1))
     after = []
     for _ in range(90):
         chain.tick(row=release)
@@ -227,7 +224,7 @@ def head_skin(radius: float) -> np.ndarray:
 
 def test_a_press_is_taken_on_the_skin_of_a_joint_fitted_to_it(world_of, tmp_path):
     (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(model_doc(), {3: head_skin(0.08)}, at={3: (0.0, 1.5, 0.0)})))  # node 3: Head
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -243,37 +240,35 @@ def test_a_press_is_taken_on_the_skin_of_a_joint_fitted_to_it(world_of, tmp_path
 
 def test_the_end_of_a_chain_no_vertex_follows_is_neither_touched_nor_stops_the_line(world_of, tmp_path):
     """The hair's tip bone draws nothing (no vertex follows it; its body lies past the drawn hair, as a VRM's end
-    bones): a line through its body alone touches nothing, one through the drawn hair touches the hair, and where the
-    tip is not to be touched, it does not hide what is behind it."""
+    bones): a line through its body alone touches nothing, one through the drawn hair touches the hair, and one through
+    the tip's body on into the spine touches the spine."""
     (tmp_path / "models" / "m.vrm").write_bytes(glb(*skinned(model_doc(), [5, 4, 3, 2])))  # not the ribbon, the tip
-    for touch, behind in ((None, -1), (["Spine", "Head"], SPINE)):
-        world_id, entry = world_of(touch=touch)
-        chain = Chain(world_id, entry)
-        chain.tick()
-        _, row = character(entry)
-        chain.tick(2)
-        world = entry.world
-        assert world.col("JointCapsules", "touch")[row, TIP] == 0
-        assert world.col("JointCapsules", "radius")[row, TIP] == 0.0
-        if touch is None:
-            chain.tick(row=viewer_row(1, (1, 1.47, -0.05), touch=True, origin=(1, 1.47, -0.05), direction=(-1, 0, 0)))
-            assert world.col("Contacts", "joint")[row, 0] == behind  # through the tip's body alone: nothing
-            chain.tick(row=viewer_row(1, (1, 1.55, -0.056), touch=True, origin=(1, 1.55, -0.056), direction=(-1, 0, 0)))
-            assert world.col("Contacts", "joint")[row, 0] == HAIR
-        else:  # from behind, through the tip's body and on into the spine's
-            chain.tick(row=viewer_row(1, (0, 1.47, -1), touch=True, origin=(0, 1.47, -1), direction=(0, 0, 1)))
-            assert world.col("Contacts", "joint")[row, 0] == behind
+    world_id, entry = world_of()
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(2)
+    world = entry.world
+    assert world.col("JointCapsules", "touch")[row, TIP] == 0
+    assert world.col("JointCapsules", "radius")[row, TIP] == 0.0
+    chain.tick(row=viewer_row(1, (1, 1.47, -0.05), touch=True, origin=(1, 1.47, -0.05), direction=(-1, 0, 0)))
+    assert world.col("Contacts", "joint")[row, 0] == -1  # through the tip's body alone: nothing
+    chain.tick(row=viewer_row(1, (1, 1.55, -0.056), touch=True, origin=(1, 1.55, -0.056), direction=(-1, 0, 0)))
+    assert world.col("Contacts", "joint")[row, 0] == HAIR
+    chain.tick(row=viewer_row(1, (0, 1.47, -1), touch=True, origin=(0, 1.47, -1), direction=(0, 0, 1)))
+    assert world.col("Contacts", "joint")[row, 0] == SPINE  # from behind, through the tip's body and into the spine's
 
 
-def test_only_the_joints_the_model_lets_be_touched_are_hit(world_of):
-    for touch, expected in ((["Head"], -1), (None, SPINE)):
-        world_id, entry = world_of(touch=touch)
-        chain = Chain(world_id, entry)
-        chain.tick()
-        _, row = character(entry)
-        chain.tick(2)
-        chain.tick(row=viewer_row(1, (0, 1.35, 1), touch=True, origin=(0, 1.35, 1), direction=(0, 0, -1)))
-        assert entry.world.col("Contacts", "joint")[row, 0] == expected
+def test_every_joint_with_a_touch_body_is_hit_with_no_list_of_parts(world_of):
+    """A model is touched as one body: the trunk is hit as the head is, with no entry naming what may be touched."""
+    world_id, entry = world_of()
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(2)
+    assert entry.world.col("JointCapsules", "touch")[row, SPINE] == 1
+    chain.tick(row=viewer_row(1, (0, 1.35, 1), touch=True, origin=(0, 1.35, 1), direction=(0, 0, -1)))
+    assert entry.world.col("Contacts", "joint")[row, 0] == SPINE
 
 
 def test_a_force_at_a_point_off_the_center_turns_the_body_more(world_of):
@@ -300,7 +295,7 @@ def test_a_force_at_a_point_off_the_center_turns_the_body_more(world_of):
 def test_a_press_on_a_light_strand_of_hair_bends_it_without_an_unstable_step(world_of, tmp_path, monkeypatch, caplog,
                                                                              max_bend):
     monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT where it runs when it goes unstable
-    world_id, entry = world_of(touch=["Hair"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.body.set_properties({"max_bend": max_bend})
     chain.hits.set_properties({"reach": 0.02})  # the press of this test as first written: 2 cm out on the strand
@@ -308,12 +303,12 @@ def test_a_press_on_a_light_strand_of_hair_bends_it_without_an_unstable_step(wor
     _, row = character(entry)
     chain.tick(30)
     world = entry.world
-    press = viewer_row(1, (0, 1.56, 1), touch=True, origin=(0, 1.56, 1), direction=(0, 0, -1))
+    press = viewer_row(1, (1, 1.54, -0.075), touch=True, origin=(1, 1.54, -0.075), direction=(-1, 0, 0))  # from the side, behind the head (it leans back)
     n = int(world.col("JointPose", "count")[row])
     turned, last, hair = [], world.col("JointPose", "rot")[row, :n].astype(np.float64), []
     with caplog.at_level(logging.WARNING):
         for k in range(120):
-            chain.tick(row=press if k < 60 else viewer_row(1, (0, 1.56, 1)))
+            chain.tick(row=press if k < 60 else viewer_row(1, (1, 1.54, -0.075)))
             if k == 0:
                 assert world.col("Contacts", "joint")[row, 0] == HAIR
             now = world.col("JointPose", "rot")[row, :n].astype(np.float64)
@@ -338,7 +333,7 @@ def held_at(world, row: int) -> np.ndarray:
 
 
 def test_a_grab_holds_the_point_it_first_touches_and_draws_it_to_the_finger_without_a_push(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -383,7 +378,7 @@ def test_a_grab_holds_the_point_it_first_touches_and_draws_it_to_the_finger_with
 
 
 def test_a_press_that_goes_on_as_a_grab_is_one_touch(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -403,7 +398,7 @@ def test_a_press_that_goes_on_as_a_grab_is_one_touch(world_of):
 
 
 def test_a_press_whose_line_left_the_body_goes_on_as_a_grab_of_the_point_it_first_touched(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -431,7 +426,7 @@ def test_a_press_whose_line_left_the_body_goes_on_as_a_grab_of_the_point_it_firs
 def test_a_press_whose_line_has_come_onto_another_part_goes_on_as_a_grab_of_the_part_it_first_touched(world_of):
     """A long press on a part that moves on, the line then on another part (a waving hand, the hair behind it): the
     grab holds the part the finger was put on, where it is now, not the part the line is on."""
-    world_id, entry = world_of(touch=["Head", "Spine"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -454,7 +449,7 @@ def test_a_press_whose_line_has_come_onto_another_part_goes_on_as_a_grab_of_the_
 
 
 def test_a_press_slid_off_and_back_onto_a_body_is_one_touch_and_a_lifted_one_is_forgotten(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -475,7 +470,7 @@ def test_a_press_slid_off_and_back_onto_a_body_is_one_touch_and_a_lifted_one_is_
 
 
 def test_a_grab_that_begins_off_the_bodies_holds_nothing_till_the_finger_is_lifted(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -492,7 +487,7 @@ def test_a_grab_that_begins_off_the_bodies_holds_nothing_till_the_finger_is_lift
 
 
 def test_two_viewers_grab_in_two_slots_and_a_third_holds_nothing(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -506,8 +501,8 @@ def test_two_viewers_grab_in_two_slots_and_a_third_holds_nothing(world_of):
     assert world.col("Contacts", "joint")[row, 2] == -1
 
 
-def test_a_body_that_may_not_be_touched_hides_what_is_behind_it_but_not_where_bodies_meet(world_of):
-    world_id, entry = world_of(touch=["Hair"])  # the head may not be touched; its hair, which meets it, may
+def test_a_body_in_front_is_touched_and_hides_what_is_behind_it(world_of):
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, behind = character(entry)
@@ -518,14 +513,14 @@ def test_a_body_that_may_not_be_touched_hides_what_is_behind_it_but_not_where_bo
     world.col("LocalToWorld", "pos")[front] = [0.0, 0.0, 0.5]  # a second body in front of it (as the hierarchy puts it),
     world.col("LocalToWorld", "rot")[front] = [0.0, math.sin(math.pi / 4), 0.0, math.cos(math.pi / 4)]  # its hair aside
     chain.tick(30)
-    for touch in (True, GRAB):  # through the front body's head, which may not be touched, to the hair behind it
-        chain.tick(row=viewer_row(1, (0, 1.55, 2), touch=touch, origin=(0, 1.55, 2), direction=(0, 0, -1)))
-        assert world.col("Contacts", "joint")[[front, behind], 0].tolist() == [-1, -1]  # no press, no grab
-        assert world.col("JointGrabs", "joint")[[front, behind], 0].tolist() == [-1, -1]
-        chain.tick(row=viewer_row(1, (0, 1.55, 2)))
+    chain.tick(row=viewer_row(1, (0, 1.55, 2), touch=True, origin=(0, 1.55, 2), direction=(0, 0, -1)))
+    assert world.col("Contacts", "joint")[[front, behind], 0].tolist() == [HEAD, -1]  # the front body's head
+    chain.tick(row=viewer_row(1, (0, 1.55, 2)))
+    chain.tick(row=viewer_row(1, (0, 1.55, 2), touch=GRAB, origin=(0, 1.55, 2), direction=(0, 0, -1)))
+    assert world.col("JointGrabs", "joint")[[front, behind], 0].tolist() == [HEAD, -1]
+    chain.tick(row=viewer_row(1, (0, 1.55, 2)))
     chain.tick(row=viewer_row(1, (0, 1.55, -1), touch=True, origin=(0, 1.55, -1), direction=(0, 0, 1)))
-    assert world.col("Contacts", "joint")[behind, 0] == HAIR  # from behind: the hair, though the line is still in
-    # the head that it meets when it enters the hair
+    assert world.col("Contacts", "joint")[behind, 0] == HAIR  # from behind: the hair, which hangs behind the head
 
 
 SIDE = np.array([0.5, 0.0, 0.0], dtype=np.float32)  # a move of every joint, in the model's frame
@@ -542,13 +537,13 @@ def quad(x: tuple[float, float], z: float) -> np.ndarray:
     return np.array([[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y0, z], [x1, y1, z], [x0, y1, z]])
 
 
-def drawn_face(world_of, tmp_path, touch=None):
+def drawn_face(world_of, tmp_path):
     """A world whose model's head carries a drawn face 2 cm before its bone (inside its capsule, 3.5 cm wide) and its
     hair a strip 3 cm before it on the right (x 0 to 6 cm): (chain, world, row)."""
     doc, binary = with_skin(model_doc(), {HEAD_SLOT: quad((-0.06, 0.06), 0.02), HAIR_SLOT: quad((0.0, 0.06), 0.03)},
                             at=DRAWN_AT, triangles=True)
     (tmp_path / "models" / "m.vrm").write_bytes(glb(doc, binary))
-    world_id, entry = world_of(touch=touch)
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -649,26 +644,11 @@ def test_a_triangle_drawn_between_two_joints_is_touched_by_a_line_that_passes_be
     assert drawn.first_hit(a, rot, np.array([0.0, 0.5, 2.0]), way) == (np.inf, None)
 
 
-def test_skin_followed_most_by_a_joint_not_to_be_touched_is_touched_where_a_joint_bends_off_it():
-    """Joints 0 (the trunk, not to be touched), 1 (a shoulder under it) and 2 (a breast beside the shoulder, not to be
-    touched): skin that follows the trunk most is the shoulder's where the shoulder has a quarter of it and the other
-    joints not to be touched have little of it; skin that follows the breast much, or the shoulder little, stops the
-    line; skin that follows a joint that may be touched most is that joint's."""
-    above = joints_above((-1, 0, 0))
-    assert above.tolist() == [[False, False, False], [True, False, False], [True, False, False]]
-    touchable = np.array([False, True, False])
-    assert touched_joint(np.array([0.61, 0.28, 0.02]), touchable, above) == 1  # the shoulder's top
-    assert touched_joint(np.array([0.6, 0.25, 0.15]), touchable, above) == -1  # beside the breast
-    assert touched_joint(np.array([0.8, 0.2, 0.0]), touchable, above) == -1  # the trunk's
-    assert touched_joint(np.array([0.3, 0.7, 0.0]), touchable, above) == 1
-    assert touched_joint(np.array([0.2, 0.0, 0.8]), touchable, above) == -1
-
-
-def test_a_drawn_triangle_of_a_joint_not_to_be_touched_stops_the_line(world_of, tmp_path):
-    """A triangle the line crosses first that a joint the model does not let be touched carries hides what is drawn
-    behind it."""
-    chain, world, row = drawn_face(world_of, tmp_path, touch=["Head"])
-    assert pressed_at(chain, world, row, 0.03)[0] == -1  # the strip of hair in front of the face
+def test_the_first_drawn_triangle_is_touched_whatever_joint_carries_it(world_of, tmp_path):
+    """The triangle the line crosses first is touched, at the joint its skin follows most, and hides what is drawn
+    behind it: no joint is left out."""
+    chain, world, row = drawn_face(world_of, tmp_path)
+    assert pressed_at(chain, world, row, 0.03)[0] == HAIR  # the strip of hair in front of the face
     assert pressed_at(chain, world, row, -0.03)[0] == HEAD
 
 
@@ -692,7 +672,7 @@ def test_the_frames_between_two_ticks_go_the_share_of_the_way_the_time_is():
 
 
 def test_a_line_is_tested_on_the_pose_its_viewer_sees_and_the_point_is_given_where_it_is_now(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -728,7 +708,7 @@ def test_a_line_is_tested_on_the_pose_its_viewer_sees_and_the_point_is_given_whe
 
 
 def test_a_grab_begun_on_the_pose_its_viewer_sees_holds_that_point_at_the_distance_it_saw(world_of):
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)

@@ -174,7 +174,7 @@ def test_a_dent_is_as_deep_and_wide_as_the_flesh_under_the_point(world_of, tmp_p
     """The test model's head as a sphere of skin: a press on the forehead (skull) dents shallow and small."""
     skin = {3: head_points() + np.array([0.0, 0.0, 0.0])}  # node 3: Head
     (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(model_doc(), skin, at={3: (0.0, 1.5, 0.0)})))
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)
@@ -257,7 +257,7 @@ def test_a_press_that_slides_onto_thin_flesh_is_no_deeper_than_it_lets(world_of,
     `share` of the skull's flesh deep, and it is sent as pressed however shallow; let go, it comes back unpressed."""
     skin = {3: head_points()}
     (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(model_doc(), skin, at={3: (0.0, 1.5, 0.0)})))
-    world_id, entry = world_of(touch=["Head"])
+    world_id, entry = world_of()
     chain = Chain(world_id, entry)
     chain.tick()
     _, row = character(entry)

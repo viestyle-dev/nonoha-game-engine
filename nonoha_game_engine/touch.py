@@ -10,13 +10,11 @@ a row of the scene) when the resource table has it (so a page can show where the
 ``RayHit`` tests the line of each pressing viewer against the drawn skin of the ``Articulated`` entities
 (``DrawnSkin``: the triangles of the model file's skinned meshes, each vertex drawn by the joints it follows as a
 page skins it, on the joints' frames ``Articulation`` writes in ``JointCapsules`` after its tick): it touches the
-first triangle it crosses, at the point it crosses it, and the joint the skin there follows most, if the model's
-entry lets that joint be touched; where it follows most one the entry does not, a joint that may be touched with a
-quarter of it, where the others are above that one (where a joint bends off its parent), else the line touches nothing
-(what is behind is not touched through it). A model without a drawn skin is touched on its capsules
-(``JointCapsules``: each joint's touch body, fitted to the model's skin where the joint has skin), each as wide as its
-radius and ``reach`` (0: the skin), and only the joints the model's entry lets be touched (a line that passes through
-one of the others before does not touch what is behind it). The test is on the pose the viewer sees: RayHit keeps the
+first triangle it crosses, at the point it crosses it, and the joint the skin there follows most: a model is touched as
+one body, wherever its skin is drawn, with no list of the parts that may be touched (what is behind is not touched
+through it). A model without a drawn skin is touched on its capsules (``JointCapsules``: each joint's touch body,
+fitted to the model's skin where the joint has skin), each as wide as its radius and ``reach`` (0: the skin), those of
+the joints that have one (``JointCapsules.touch``). The test is on the pose the viewer sees: RayHit keeps the
 joints' frames of the last ``rewind`` seconds and tests the line on those of the world's time ``Viewer.lag`` back (a
 page draws behind the engine, and a fast hand is elsewhere on the newest pose); the point hit is given where the same
 point of the joint's frame is now. What the line touches first is the viewer's contact: it is written to the entity's
@@ -95,9 +93,6 @@ FAR = 100.0  # metres: how far a line reaches
 PRESS, GRAB = 1, 2  # a viewer's touch
 LEAF = 16  # the most triangles of a leaf of a model's drawn skin (``DrawnSkin``)
 BLOCK = 16  # the most leaves of a block of it
-SHARED_SKIN = 0.25  # the least share a joint that may be touched has of skin that follows most one that may not, to be
-# touched there (``touched_joint``)
-STRAY_SHARE = 0.05  # the most share the joints that may not be touched, but those above it, may have of that skin
 
 
 class ViewersSystem(SystemNode):
@@ -449,33 +444,6 @@ class DrawnSkin:
         return float(t[k]), np.bincount(self.joint[mine], weights=share, minlength=len(a))
 
 
-def joints_above(parents: tuple[int, ...]) -> np.ndarray:
-    """Which joints are above each in the tree (n × n: row j, the joints above joint j)."""
-    above = np.zeros((len(parents), len(parents)), dtype=bool)
-    for j in range(len(parents)):
-        p = parents[j]
-        while p >= 0:
-            above[j, p] = True
-            p = parents[p]
-    return above
-
-
-def touched_joint(shares: np.ndarray, touchable: np.ndarray, above: np.ndarray) -> int:
-    """The joint a line touches where it crosses skin that follows the joints by ``shares`` (n; the model lets the
-    joints ``touchable`` be touched, ``above`` as ``joints_above``): the one the skin follows most if it may be
-    touched; else the one that may be touched it follows most, if that has ``SHARED_SKIN`` of it or more and the
-    joints that may not be touched but are not above it have ``STRAY_SHARE`` or less (skin where a joint bends off
-    those above it: cloth over a shoulder that follows the upper chest 0.6 and the shoulder 0.3 is the shoulder's,
-    not that of a breast's joint beside it); else -1: the skin stops the line."""
-    most = int(np.argmax(shares))
-    if touchable[most]:
-        return most
-    k = int(np.argmax(np.where(touchable, shares, 0.0)))
-    if not touchable[k] or shares[k] < SHARED_SKIN or float(shares[~touchable & ~above[k]].sum()) > STRAY_SHARE:
-        return -1
-    return k
-
-
 @dataclass(frozen=True)
 class Frames:
     """Where an entity's touch bodies are at one time of the world: each joint's position and rotation in the model's
@@ -564,8 +532,7 @@ class RayHitSystem(SystemNode):
         self.rewind = 0.5
         self._past: dict[int, list[Frames]] = {}  # entity -> its touch bodies' frames of the last ticks, oldest first
         self._now: dict[int, Frames] = {}  # row -> its touch bodies' frames as this tick has them (read once a run)
-        self._drawn: dict[int, tuple[DrawnSkin, np.ndarray] | None] = {}  # model -> its drawn skin and the joints
-        # above each (``joints_above``); None: it has none, or is not read
+        self._drawn: dict[int, DrawnSkin | None] = {}  # model -> its drawn skin; None: it has none, or is not read
         self._read_at: tuple = ()  # (world, epoch, resources_rev) the drawn skins were read for
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
@@ -718,8 +685,7 @@ class RayHitSystem(SystemNode):
             drawn = None
             try:
                 table = read_joint_table(model_file(ctx, int(model)))
-                skin = DrawnSkin.of(table.faces)
-                drawn = None if skin is None else (skin, joints_above(table.parents))
+                drawn = DrawnSkin.of(table.faces)
             except (OSError, ValueError, KeyError) as e:
                 self._warn_once(f"model {model}", "model %d's drawn skin is not read (its capsules are touched): %s",
                                 model, e)
@@ -782,14 +748,12 @@ class RayHitSystem(SystemNode):
         the line first touches, or None, on the pose at the world's time ``when`` (None: the newest): what the viewer
         sees under its finger. The point is given where it is now (the same point of the joint's frame on the newest
         pose) and the distance where the viewer sees it. On a model with a drawn skin, the line touches the first
-        triangle it crosses, at the joint ``touched_joint`` gives for the skin there; where it gives none, the skin stops
-        the line (what is behind it is not touched through it). On one without, it touches the capsule it enters first of the
-        joints that may be touched; a joint that may not that the line passes through before it stops the line, one
-        the line is still in where it enters (two bodies that meet at a joint) does not."""
+        triangle it crosses, at the joint the skin there follows most (what is behind it is not touched through it). On
+        one without, it touches the capsule it enters first of the joints that have one."""
         size = float(np.linalg.norm(direction))
         if size < 1e-9:
             return None
-        best, found, shield = np.inf, None, np.inf  # shield: where the line has left a joint not to be touched
+        best, found = np.inf, None
         touch, count = world.col("JointCapsules", "touch"), world.col("JointCapsules", "count")
         models = world.col("Articulated", "model")
         for row in bodies.tolist():
@@ -800,31 +764,25 @@ class RayHitSystem(SystemNode):
             s = max(seen.scale, 1e-9)
             o = seen.to_model(origin)
             d = quat_rotate(seen.turn * CONJUGATE, direction / size)
-            touchable = touch[row, :n] > 0
             drawn = self._drawn.get(int(models[row]))
             if drawn is not None:
-                t, shares = drawn[0].first_hit(seen.a, seen.rot, o, d)
-                if shares is None:
-                    continue
-                j = touched_joint(shares, touchable, drawn[1])
-                if j < 0:
-                    shield = min(shield, t * s)
-                elif t * s < best:
-                    best, found = t * s, (row, j, seen, o + t * d)
+                t, shares = drawn.first_hit(seen.a, seen.rot, o, d)
+                if shares is not None and t * s < best:
+                    best, found = t * s, (row, int(np.argmax(shares)), seen, o + t * d)
                 continue
+            touchable = touch[row, :n] > 0
             tip, radius = world.col("JointCapsules", "tip"), world.col("JointCapsules", "radius")
             base, across = world.col("JointCapsules", "base"), world.col("JointCapsules", "across")
             thin = world.col("JointCapsules", "thin")
             reach = radius[row, :n] + np.where(touchable, self.reach / s, 0.0)
-            enter, leave = section_spans(o, d, seen, base[row, :n].astype(np.float64),
+            enter, _ = section_spans(o, d, seen, base[row, :n].astype(np.float64),
                                          tip[row, :n].astype(np.float64), across[row, :n].astype(np.float64),
                                          thin[row, :n].astype(np.float64), reach)
-            shield = min(shield, float(np.where(touchable, np.inf, leave).min()) * s)
             enter = np.where(touchable, enter, np.inf)
             j = int(np.argmin(enter))
             if enter[j] * s < best:
                 best, found = enter[j] * s, (row, j, seen, o + enter[j] * d)
-        if found is None or shield <= best:
+        if found is None:
             return None
         row, j, seen, at = found
         now = seen if when is None else self._newest(world, row)

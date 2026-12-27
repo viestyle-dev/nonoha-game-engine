@@ -35,17 +35,16 @@ Types (declared by the node ``Articulation``; a joint table may have up to ``MAX
 | ``JointGrabs`` | (none: written at every tick; ``touch.RayHitSystem`` gives it to every Articulated entity and writes the viewers' grabs) | ``joint`` i16[MAX_GRABS] (-1: none), ``point`` f32[MAX_GRABS, 3]: the point held, metres in the joint's frame; ``to`` f32[MAX_GRABS, 3]: where the finger holding it is, the model's frame |
 | ``JointGravity`` | (none: the system that gives it writes it at every tick) | ``part`` f32[MAX_JOINTS]: the part of its weight each joint's body feels on top of its kind's ``gravity`` (0..1; the sum is held to 1) |
 | ``JointPose`` | public, persist | ``rot`` f32[MAX_JOINTS, 4]: the rotation of each joint after the tick; ``root`` f32[3]: metres the root joints stand off their rest places, in the model's frame (``ground``; 0 without it); ``count``: the joints of the model |
-| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``touch_base``, ``touch_across``, ``touch_thin``, ``touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` and ``base`` f32[MAX_JOINTS, 3] (the end and the start of its capsule's line, in the joint's frame; ``base`` 0: the joint), ``across`` f32[MAX_JOINTS, 3] and ``thin`` f32[MAX_JOINTS] (its section is ``thin`` times as thick along the unit ``across`` as it is wide; 1: round), ``radius`` f32[MAX_JOINTS] (its section's half width), ``touch`` u8[MAX_JOINTS] (1: the model's entry lets it be touched and it draws skin, ``Body.touch_body``), ``count``, ``time`` f64 (the world's seconds of the tick the frames are of) |
+| ``JointCapsules`` | (given to every Articulated entity) | the touch bodies after the tick (``Body.touch_tip``, ``touch_base``, ``touch_across``, ``touch_thin``, ``touch_radius``): ``a`` f32[MAX_JOINTS, 3] and ``rot`` f32[MAX_JOINTS, 4] (each joint's position and rotation in the model's frame), ``tip`` and ``base`` f32[MAX_JOINTS, 3] (the end and the start of its capsule's line, in the joint's frame; ``base`` 0: the joint), ``across`` f32[MAX_JOINTS, 3] and ``thin`` f32[MAX_JOINTS] (its section is ``thin`` times as thick along the unit ``across`` as it is wide; 1: round), ``radius`` f32[MAX_JOINTS] (its section's half width), ``touch`` u8[MAX_JOINTS] (1: it has a touch body, a line may touch it: ``Body.touch_body``), ``count``, ``time`` f64 (the world's seconds of the tick the frames are of) |
 | ``Dents`` | (given to every Articulated entity) | ``joint`` i16[MAX_DENTS] (-1: none), ``point`` f32[MAX_DENTS, 3] (metres in the joint's frame), ``radius``, ``depth`` (metres; below 0 it bulges), ``speed`` f32[MAX_DENTS], ``pressed`` u8[MAX_DENTS] (1: a press or a grab holds it in this tick): slots 0 to MAX_FORCES - 1 are the forces', the next MAX_GRABS the grabs' |
 
 An entry of ``models`` (``skeleton.model_table``) is ``{"name", "file", "springs": [parts of joint names], "gains":
 {kind: [hz, damping ratio]}, "bone_gains": {part of a VRM humanoid bone name: [hz, damping ratio]}, "radii": {kind:
-metres}, "gravity": {kind: 0..1}, "touch": [parts of joint names],
+metres}, "gravity": {kind: 0..1},
 "dent": {"radius", "per_newton", "most", "grip", "share", "tip", "hz", "damping"}, "limits": true or {bone: [[lo, hi], [lo, hi], [lo, hi]] or
 null}, "contacts": true or [[[parts], [parts]], …], "fit": 0..1, "clearance": metres or null, "ground": [parts of joint
-names] or null, "balance": a part of a joint name or null}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. ``touch`` names the joints that
-may be touched (a part of the joint's node name or of its VRM humanoid bone name), and a joint a node constraint turns
-where the joint it hangs on and its source may be (a twist bone of an arm is the arm's); without it every joint may be.
+names] or null, "balance": a part of a joint name or null}``; a kind not written takes ``DEFAULT_GAINS``, ``DEFAULT_RADII`` and no gravity. A line may touch
+every joint that draws skin (``Body.touch_body``): a model is touched as one body, with no list of its parts.
 ``dent`` gives the dents (``DEFAULT_DENT``). ``limits`` gives the humanoid joints a person's range (below).
 ``bone_gains`` gives a humanoid joint whose VRM humanoid bone name has a part of it (the first part written that it has)
 that spring instead of its kind's: a finger carries little, so at the body's frequency its hand's swing flings it about
@@ -553,7 +552,6 @@ class BodyValues:
     gains: dict[str, tuple[float, float]]
     radii: dict[str, float]
     gravity: dict[str, float]
-    touch: tuple[str, ...] | None = None  # parts of the names of the joints that may be touched; None: every joint
     dent: tuple[tuple[str, float], ...] = tuple(DEFAULT_DENT.items())
     limits: tuple[tuple[str, Box], ...] | None = None  # the humanoid bones' boxes (joint_limits); None: no limits
     bone_gains: tuple[tuple[str, tuple[float, float]], ...] = ()  # parts of humanoid bone names -> [hz, damping ratio]
@@ -566,10 +564,9 @@ class BodyValues:
     @classmethod
     def read(cls, entry: dict) -> BodyValues:
         """The values of an entry (ValueError names what is wrong)."""
-        springs, touch = entry.get("springs", []), entry.get("touch")
-        if not all(isinstance(names, list) and all(isinstance(s, str) and s for s in names)
-                   for names in (springs, [] if touch is None else touch)):
-            raise ValueError("'springs' and 'touch' must be lists of names")
+        springs = entry.get("springs", [])
+        if not (isinstance(springs, list) and all(isinstance(s, str) and s for s in springs)):
+            raise ValueError("'springs' must be a list of names")
         dent = entry.get("dent", {})
         if not (isinstance(dent, dict) and not set(dent) - set(DEFAULT_DENT)):
             raise ValueError(f"'dent' is a dict of {', '.join(DEFAULT_DENT)}")
@@ -588,7 +585,6 @@ class BodyValues:
                    {k: _pair(gains[k], f"gains.{k}") if k in gains else DEFAULT_GAINS[k] for k in KINDS},
                    {k: _positive(radii[k], f"radii.{k}") if k in radii else DEFAULT_RADII[k] for k in KINDS},
                    {k: _part(gravity[k], f"gravity.{k}") if k in gravity else 0.0 for k in KINDS},
-                   None if touch is None else tuple(touch),
                    tuple((k, _positive(dent[k], f"dent.{k}") if k in dent else v) for k, v in DEFAULT_DENT.items()),
                    None if (limits := read_limits(entry.get("limits"))) is None else tuple(limits.items()),
                    tuple((part, _pair(gain, f"bone_gains.{part}")) for part, gain in bone_gains.items()),
@@ -642,16 +638,6 @@ class Body:
         self.gravity = np.array([values.gravity[KINDS[k]] for k in kind])  # the part of its weight a body feels
         self.joint_of = {**{name: i for i, name in enumerate(table.names)}, **table.humanoid}  # a name -> its joint
         bone_of = {joint: bone for bone, joint in table.humanoid.items()}
-        self.touch = np.array([values.touch is None or any(part in table.names[i] or part in bone_of.get(i, "")
-                                                           for part in values.touch) for i in range(n)])
-        # a joint a node constraint turns is a part of the limb it sits in: it may be touched where the joint it hangs
-        # on and the one it follows (its source) may (a VRM's twist bone at the back of an elbow, J_Roll_L_Elbow, is
-        # named for neither arm; hung on the upper arm and following the forearm, its skin is the arm's, and it stopped
-        # a line there). An aim on the hips toward a shin stays as its name gives. Parents first, as the table is
-        for c in sorted(table.constraints, key=lambda c: c.joint):
-            up = table.parents[c.joint]
-            if up >= 0 and self.touch[up] and self.touch[c.source]:
-                self.touch[c.joint] = True
         self.dent = dict(values.dent)
         self.roots = np.flatnonzero(self.parents < 0)
         named = [any(part in table.names[i] or part in bone_of.get(i, "") for part in values.ground) for i in range(n)]
@@ -748,13 +734,13 @@ class Body:
         self.touch_base = np.zeros((n, 3))  # where each touch body's line begins (the joint's frame; 0: the joint)
         self.touch_across = np.tile(np.array([1.0, 0.0, 0.0]), (n, 1))  # the way across it its section is thinnest
         self.touch_thin = np.ones(n)  # how thick its section is that way, as a share of its radius (1: round)
-        for i in np.flatnonzero(self.touch).tolist():
+        for i in range(n):
             if i not in self.contact_fitted and i < len(table.skin) and len(table.skin[i]) >= MIN_SKIN:
                 self.touch_base[i], self.touch_tip[i], self.touch_across[i], self.touch_thin[i], \
                     self.touch_radius[i] = fitted_touch_body(table.skin[i], self.tip[i], values.fit)
         bare = undrawn & ~parent_of_some
         bare[list(self.contact_fitted)] = False  # a contact body fitted to the skin covers the joints below it
-        self.touch_body = self.touch & ~bare
+        self.touch_body = ~bare
         self.touch_tip[bare], self.touch_radius[bare] = 0.0, 0.0
 
     def flesh_at(self, joint: int, point: np.ndarray) -> float:

@@ -289,10 +289,8 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   dent is spring-driven, so it sinks, comes back and wobbles a little. Slot g of
   `JointGrabs` presses dent 4 + g at the point it holds, toward `grip` metres while it holds (fingers that hold skin
   press into it; the grab pushes nothing). A model's entry gives `"dent": {"radius": 0.04, "per_newton": 0.0006,
-  "most": 0.012, "grip": 0.007, "share": 0.5, "tip": 0.008, "hz": 4, "damping": 0.3}` (these are the defaults) and
-  `"touch": [parts of joint names]`: the joints that may be touched (a part of the node name or the VRM humanoid bone
-  name; without it, every joint), and a joint a node constraint turns where the joint it hangs on and its source may
-  be (a VRM's twist bone at the back of an elbow, named for neither arm, is the arm's; an aim on the hips is not).
+  "most": 0.012, "grip": 0.007, "share": 0.5, "tip": 0.008, "hz": 4, "damping": 0.3}` (these are the defaults). A model
+  is touched as one body: every joint that draws skin may be touched, with no list of its parts.
 - Flesh: a dent goes at most `share` of the flesh under its point deep, and its radius is `tip` (what presses) and
   that flesh's depth, at most `radius`; the flesh stops a press, so while pressed it is never deeper than that (the
   spring's overshoot, and a press that slides from deep flesh onto thin, stop there): over a bone near the skin (the skull, a knuckle, an elbow, a collar bone, the
@@ -413,12 +411,9 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   that touch it would touch another joint or a place more than 1 cm off). The line touches the first triangle it
   crosses (either face), at the point it crosses it, and the joint the skin there follows most (its corners' weights
   by the share of the way the point is between them: cloth over a shoulder that follows the shoulder 0.5 and the
-  upper chest 0.3 is the shoulder, though most of its corners follow the upper chest most). If the model does not
-  let that joint be touched, the line touches the joint that may be touched the skin follows most, if that has a
-  quarter of it or more and the joints that may not be touched but are not above it have 0.05 or less (skin where a
-  joint bends off those above it: cloth over a shoulder that follows the upper chest 0.6 and the shoulder 0.3 is the
-  shoulder's, cloth that follows a breast's joint beside it as well is not); else it touches nothing (what is behind
-  it is not touched through it: a press on the chest does not touch the hair hanging behind it). The triangles a joint carries (two or three of their corners
+  upper chest 0.3 is the shoulder, though most of its corners follow the upper chest most). Every joint may be
+  touched so, the trunk and a breast's joint as a hand (what is behind is not touched through it: a press on the
+  chest does not touch the hair hanging behind it). The triangles a joint carries (two or three of their corners
   follow it most) are in leaves of 16 near one another and the leaves in blocks of 16; a leaf or block has a ball in
   the frame of each joint its vertices follow, and on a pose it is in the box about those balls where their joints
   are. The joints' frames are turned into the line's frame (the line is its third axis), where a box holds the line
@@ -435,9 +430,7 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   spans them: it begins where its round start covers the 0.05 quantile of those within its radius along the line and
   ends where its round end covers the 0.95 quantile, no further than its body's end. Else its body (`radii`). An end
   of a chain no vertex follows (`JointTable.undrawn` with no child: a VRM's end bone of hair or cloth, its body past
-  the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor is stopped by it. A joint the
-  model does not let be touched stops a line that passes through it (a joint the line is still in where it enters the
-  touched one, as where two bodies meet, does not).
+  the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor is stopped by it.
 - What the line touches is the viewer's contact: `Contacts` (`joint` i16[4], `point` f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
   While it presses, the viewer keeps the point its press first touched (where the finger was put on the body):
