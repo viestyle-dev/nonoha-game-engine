@@ -283,7 +283,10 @@ for every model. A page turns the scene of such a model the same way (`facesBack
   grabbed. The second clearance is stepped only while a grab holds.
 - A force with `at` acts at its point, so it turns the body too. Slot k of `JointForces` with `at` presses dent k at that
   point of its joint (though the joint moves in the tick): its depth goes toward `|force| × per_newton` (at most `most`) while the force acts and back to 0 after it, a spring of
-  `hz` and `damping` in the same steps as the joints, so it sinks, comes back and wobbles a little. Slot g of
+  `hz` and `damping` in the same steps as the joints. Where a bone is under the point, `|force|` is the force as given,
+  though the joint the skin rides on is light (a forearm's twist bone): the bone holds the skin up; where none is (hair,
+  a hem), it is the force scaled to move the joint (below, "Forces on light bodies"), so a light strand gives way. A
+  dent is spring-driven, so it sinks, comes back and wobbles a little. Slot g of
   `JointGrabs` presses dent 4 + g at the point it holds, toward `grip` metres while it holds (fingers that hold skin
   press into it; the grab pushes nothing). A model's entry gives `"dent": {"radius": 0.04, "per_newton": 0.0006,
   "most": 0.012, "grip": 0.007, "share": 0.5, "tip": 0.008, "hz": 4, "damping": 0.3}` (these are the defaults) and
@@ -372,7 +375,8 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 - Forces on light bodies: a force (`JointForces`) is scaled down so that its torque on the joint it pushes, and on each
   joint above it, holds that joint at most `max_bend` radians from its target (property `max_bend`, 0.5; 0: as given).
   A touch of 12 N on a strand of a VRM character's hair (10 to 20 g) went unstable in 31 of its 67 touchable joints;
-  with 0.5 none does, and a joint that carries the head or an arm takes the push as given.
+  with 0.5 none does, and a joint that carries the head or an arm takes the push as given. Only the joint's move is
+  scaled: the dent of a press over a bone takes the push as given.
 - Unstable steps: when MuJoCo finds a bad acceleration it puts the body back at rest. The node counts these per entity
   and says so when the count reaches 1, 2, 4, 8, ... (MuJoCo's own log says it once a run).
 - `PoseBundle` (publish) sends the poses to the pages as one small value ([delivery.md](delivery.md#pose)); a page

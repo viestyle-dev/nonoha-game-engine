@@ -102,7 +102,9 @@ arm whose own target is in the chest is held back only by the core.
 Forces and dents: a force with ``at`` acts at its point (a torque about the body's center is added). Slot ``k`` of
 ``JointForces`` presses dent ``k`` at its point's place on the joint (where the pose the tick starts from has the
 point, though the joint moves in the tick): while the force acts, the dent's depth is driven toward ``|force| × per_newton``
-(at most ``most`` metres, and at most ``share`` of the flesh under the point), and after it, back to 0, as a spring of ``hz`` and ``damping`` ratio solved in the same steps
+(at most ``most`` metres, and at most ``share`` of the flesh under the point; ``|force|`` as given where a bone is under
+the point, though the joint the skin rides on is light, as a forearm's twist bone: the bone holds the skin up; where
+none is, the force that moves the joint, see "Forces on light bodies"), and after it, back to 0, as a spring of ``hz`` and ``damping`` ratio solved in the same steps
 as the joints, so a dent sinks, comes back and wobbles a little. Slot ``g`` of ``JointGrabs`` presses dent
 ``MAX_FORCES + g`` at the point it holds, toward ``grip`` metres while it holds (fingers that hold skin press into it;
 the grab itself pushes nothing; at most ``share`` of the flesh too). A dent's radius is ``tip`` (what presses) and
@@ -141,7 +143,8 @@ Forces on light bodies: a force (``JointForces``) is scaled down so that the tor
 each joint above it, holds that joint at most ``max_bend`` radians from its target (the joint's stiffness × the bend).
 A touch of 12 N on a strand of hair (10 to 20 g) is otherwise thousands of times its weight: it flings the strand
 round, and a harder one makes MuJoCo's acceleration go bad and put the body back at rest. A joint that carries the head
-or an arm takes the same push as given.
+or an arm takes the same push as given. The dent of a press over a bone takes the push as given (see "Forces and
+dents"): only the joint's move is scaled.
 
 Unstable steps: when MuJoCo finds a bad acceleration it puts the body back at rest (its time goes back to 0). The
 solver counts these (``Solver.resets``) and the node says so each time the count reaches 1, 2, 4, 8, ... (MuJoCo's own
@@ -1716,6 +1719,16 @@ class Grabs(NamedTuple):
     to: np.ndarray
 
 
+class Press(NamedTuple):
+    """A force with a point (``JointForces`` with ``at``) as its dent takes it: its slot, its joint, its point (the
+    model's frame, then the joint's), the newtons given and the newtons that move the joint (``Solver.bounded``)."""
+    slot: int
+    joint: int
+    point: np.ndarray
+    given: float
+    moved: float
+
+
 class Solver:
     """One entity's body in MuJoCo, and the time it has not solved yet."""
 
@@ -2160,7 +2173,7 @@ class ArticulationSystem(SystemNode):
             if animated is not None and animated[row]:
                 self._clip_targets(world, ctx, key, row, solver.body, targets)
             forces, torques = np.zeros((n, 3)), None
-            presses: list[tuple[int, int, np.ndarray, float]] = []  # (slot, joint, point in the joint's frame, newtons)
+            presses: list[Press] = []
             if forced[row]:
                 force_at, force_point = world.col("JointForces", "at"), world.col("JointForces", "point")
                 for slot, joint in enumerate(force_joint[row].tolist()):
@@ -2168,16 +2181,18 @@ class ArticulationSystem(SystemNode):
                         continue
                     at_point = bool(force_at[row, slot])
                     point = force_point[row, slot].astype(np.float64) if at_point else solver.center(joint)
-                    value = solver.bounded(joint, point, force_value[row, slot].astype(np.float64), self.max_bend)
+                    given = force_value[row, slot].astype(np.float64)
+                    value = solver.bounded(joint, point, given, self.max_bend)
                     forces[joint] += value
                     if at_point:
                         torques = np.zeros((n, 3)) if torques is None else torques
                         torques[joint] += solver.torque_at(joint, point, value)
-                        presses.append((slot, joint, point, float(np.linalg.norm(value))))
+                        presses.append(Press(slot, joint, point, float(np.linalg.norm(given)),
+                                             float(np.linalg.norm(value))))
             if presses:  # a point of the pose the tick starts from (a line's): that point of its joint, though it moves
                 start_at, start_turn = solver.pose_frames()
-                presses = [(slot, j, quat_rotate(start_turn[j] * CONJUGATE, point - start_at[j]), newtons)
-                           for slot, j, point, newtons in presses]
+                presses = [p._replace(point=quat_rotate(start_turn[p.joint] * CONJUGATE, p.point - start_at[p.joint]))
+                           for p in presses]
             goal = targets[row, :n]
             if turned is not None and turned[row]:  # a turn on top of the target (gaze.GazeSystem)
                 goal = quat_mul(unit_rotations(goal), unit_rotations(world.col("JointTurns", "rot")[row, :n]))
@@ -2227,10 +2242,11 @@ class ArticulationSystem(SystemNode):
         world.col("JointCapsules", "time")[row] = seconds
 
     @staticmethod
-    def _dents(world, row: int, body: Body, presses: list[tuple[int, int, np.ndarray, float]], grabs: Grabs | None,
-               seconds: float) -> None:
+    def _dents(world, row: int, body: Body, presses: list[Press], grabs: Grabs | None, seconds: float) -> None:
         """Drive each dent toward the depth of its press or grab (or back to 0) for the seconds solved; the point of a
-        press (slot, joint, point, newtons) and of a grab is in its joint's frame."""
+        press and of a grab is in its joint's frame. Over a bone the skin takes the press's newtons as given (the bone
+        holds it up, however light the joint the skin rides on); with no bone under it (a spring: hair, a hem), the
+        newtons that move the joint (``Solver.bounded``): a light strand gives way and is hardly pressed."""
         joint = world.col("Dents", "joint")[row]
         held = [] if grabs is None else [(MAX_FORCES + g, j, grabs.points[g])
                                          for g, j in enumerate(grabs.joints[:MAX_GRABS].tolist()) if 0 <= j < body.size]
@@ -2242,9 +2258,10 @@ class ArticulationSystem(SystemNode):
         target = np.zeros(MAX_DENTS)
         bone = np.full(MAX_DENTS, np.inf)  # how deep the flesh lets each pressed dent go (inf: no bone under it)
         radius = world.col("Dents", "radius")[row]
-        for slot, j, at, newtons in presses:
+        for slot, j, at, given, moved in presses:
             joint[slot], point[slot] = j, at
             flesh = body.flesh_at(j, at)
+            newtons = given if math.isfinite(flesh) else moved
             radius[slot] = min(values["radius"], values["tip"] + flesh)
             bone[slot] = values["share"] * flesh
             target[slot] = min(newtons * values["per_newton"], values["most"], bone[slot])
@@ -2263,7 +2280,7 @@ class ArticulationSystem(SystemNode):
             stopped = depth > bone  # the flesh stops it: no deeper, and it no longer sinks
             depth[stopped], speed[stopped] = bone[stopped], np.minimum(speed[stopped], 0.0)
         pressed = np.zeros(MAX_DENTS, dtype=bool)
-        pressed[[slot for slot, *_ in presses] + [slot for slot, *_ in held]] = True
+        pressed[[p.slot for p in presses] + [slot for slot, *_ in held]] = True
         world.col("Dents", "pressed")[row] = pressed
         rest = ~pressed & (np.abs(depth) < 1e-4) & (np.abs(speed) < 1e-3)
         joint[rest], depth[rest], speed[rest] = -1, 0.0, 0.0

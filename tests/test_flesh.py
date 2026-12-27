@@ -7,10 +7,25 @@ import math
 import numpy as np
 import pytest
 import test_touch
-from test_articulation import HEAD, glb, model_doc, with_skin
+from test_articulation import (
+    ARM_AT,
+    HAIR,
+    HEAD,
+    arm_doc,
+    glb,
+    model_doc,
+    tick,
+    with_skin,
+)
+from test_articulation import ring as arm_ring
 from test_touch import Chain, character, viewer_row
 
-from nonoha_game_engine.articulation import DEFAULT_DENT
+from nonoha_game_engine.articulation import (
+    DEFAULT_DENT,
+    ArticulationSystem,
+    Body,
+    BodyValues,
+)
 from nonoha_game_engine.flesh import (
     CHEEK,
     CHEEK_RADIUS,
@@ -21,6 +36,7 @@ from nonoha_game_engine.flesh import (
     flesh_depths,
     flush_places,
 )
+from nonoha_game_engine.skeleton import joint_table
 
 world_of = test_touch.world_of  # the fixture: a world whose data folder holds the test model
 
@@ -177,6 +193,63 @@ def test_a_dent_is_as_deep_and_wide_as_the_flesh_under_the_point(world_of, tmp_p
     assert max(depths) <= bone + 1e-7  # the flesh stops it: a spring toward it no longer overshoots there
     assert max(depths) > 0.9 * bone  # 12 N would go 7.2 mm: it reaches the bone
     assert not math.isclose(world.col("Dents", "radius")[row, 0], DEFAULT_DENT["radius"])
+
+
+def body_of(doc: dict) -> Body:
+    return Body(joint_table(doc), BodyValues.read({}))
+
+
+def press_deepest(world_of, tmp_path, doc: dict, skin: dict, at: dict, joint: int, point, force) -> tuple[float, float]:
+    """The deepest dent of 40 ticks of a press of ``force`` at ``point`` (the model's frame) on ``joint`` of the model
+    ``doc`` skinned with ``skin``, and its radius (``tip`` and the flesh under the point, at most ``radius``)."""
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(doc, skin, at=at)))
+    world_id, entry = world_of()
+    node = ArticulationSystem("articulation")
+    tick(node, world_id, entry)
+    world = entry.world
+    e = world.create()
+    world.add(e, "Articulated", model=0)
+    tick(node, world_id, entry, 30)
+    row = int(world.indices(e)[0])
+    depths = []
+    for _ in range(40):
+        world.add(e, "JointForces", joint=[joint, -1, -1, -1], force=[list(force)] + [[0, 0, 0]] * 3,
+                  at=[1, 0, 0, 0], point=[list(point)] + [[0, 0, 0]] * 3)
+        tick(node, world_id, entry)
+        world.clear_commands()
+        depths.append(float(world.col("Dents", "depth")[row, 0]))
+    assert world.col("Dents", "joint")[row, 0] == joint
+    return max(depths), float(world.col("Dents", "radius")[row, 0])
+
+
+def test_skin_on_a_light_twist_bone_takes_the_press_as_given(world_of, tmp_path):
+    """A forearm's twist bone (light: a press of 12 N turns it at most ``max_bend``, so it is scaled to a few
+    hundredths of a newton) carrying the forearm's skin: the forearm's bone holds the skin up, so its dent goes to the
+    depth 12 N gives (the flesh lets it). Scaled as the twist bone's move is, it was a hundredth of a millimetre."""
+    doc = arm_doc()
+    doc["nodes"][5]["children"] = [6, 11]  # the lower arm: the hand and a twist bone half way to it
+    doc["nodes"] += [{"name": "LowerArmTwist.L", "translation": [0.11, 0, 0], "children": [12]},
+                     {"name": "LowerArmTwistTip.L", "translation": [0.05, 0, 0]}]
+    doc["skins"][0]["joints"] = list(range(13))
+    skin = {4: arm_ring((0.17, 0.38), 0.04), 11: arm_ring((0.42, 0.60), 0.03)}  # the upper arm's and the forearm's
+    at = {**ARM_AT, 11: (0.51, 1.45, 0.0)}
+    twist = body_of(doc).joint_of["LowerArmTwist.L"]
+    deepest, radius = press_deepest(world_of, tmp_path, doc, skin, at, twist, (0.55, 1.48, 0.0), (0.0, -12.0, 0.0))
+    flesh = radius - DEFAULT_DENT["tip"]
+    assert 0.0 < flesh < DEFAULT_DENT["radius"] - DEFAULT_DENT["tip"] - 1e-6  # a bone is under the forearm's skin
+    lets = min(12.0 * DEFAULT_DENT["per_newton"], DEFAULT_DENT["most"], DEFAULT_DENT["share"] * flesh)
+    assert deepest > 0.9 * lets  # (a spring: it overshoots a little)
+
+
+def test_a_strand_of_hair_gives_way_to_a_press(world_of, tmp_path):
+    """A strand of hair (a spring: no bone under it) is not held up: its dent is of the newtons that move it."""
+    strand = np.stack([np.zeros(6), np.linspace(1.5, 1.6, 6), np.full(6, -0.06)], axis=1)
+    skin = {3: head_points(), 4: strand}  # nodes: Head, Hair
+    at = {3: (0.0, 1.5, 0.0), 4: (0.0, 1.6, -0.05)}
+    deepest, radius = press_deepest(world_of, tmp_path, model_doc(), skin, at, HAIR, (0.0, 1.55, -0.06),
+                                    (0.0, 0.0, 12.0))
+    assert radius == pytest.approx(DEFAULT_DENT["radius"])  # no bone under it
+    assert deepest < 0.001  # 12 N as given would go 7.2 mm into it
 
 
 def test_a_press_that_slides_onto_thin_flesh_is_no_deeper_than_it_lets(world_of, tmp_path):
