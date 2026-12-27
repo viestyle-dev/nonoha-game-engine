@@ -28,9 +28,9 @@ where a finger presses it and lets go, it gives and springs back. ``Flesh`` give
 off where its bone holds it (``JointFlesh.jiggle``, metres in the model's frame), and a page moves the skin by it, more
 where the flesh is deep (it finds where from the model's vertices: it computes no amount).
 
-- The joints that sway are the humanoid joints with vertices of their own that the model entry's ``flesh.soft``
-  (``{part of a joint name or a humanoid bone name: 0..1}``) weighs; an entry with no ``flesh`` sways nowhere. Every
-  joint whose vertices are a swaying joint's flesh (a twist joint under it, as ``rest_skin`` gives) carries its sway.
+- The joints that sway are the humanoid joints with vertices of their own over a bone (a finite flesh depth): every
+  one, by the same rule, with no names or parts to choose them. Every joint whose vertices are a swaying joint's flesh
+  (a twist joint under it, as ``rest_skin`` gives) carries its sway.
 - The flesh of a joint is a mass on a spring to the bone of ``jiggle_hz`` and ``jiggle_damping`` ratio, at its middle:
   on the bone, between the joint and the mean of the humanoid joints next below it, where the middle of its vertices
   is at rest (the joint itself where none is below). Its shift ``x`` (model's frame) from where the bone holds it goes
@@ -42,7 +42,9 @@ where the flesh is deep (it finds where from the model's vertices: it computes n
 - A dent on a swaying joint (``Dents``), or on a joint whose vertices are its flesh (a twist bone), pushes the flesh's
   middle away from it by ``jiggle_press`` of its depth (``x_press``), so the flesh gives while a finger presses and
   swings back when it lets go.
-- ``jiggle`` of a joint is ``weight × x``: the skin moves by it where the bones have put it. A tick whose time does
+- ``jiggle`` of a joint is ``weight × x``, ``weight = min(flesh / jiggle_depth, 1)``: flesh as deep as
+  ``jiggle_depth`` or deeper sways fully, thinner flesh (a finger's, a knuckle's) by its depth against it. The skin
+  moves by it where the bones have put it. A tick whose time does
   not move on (a world held still) keeps the sway; a gap of more than ``MAX_GAP`` seconds starts it again from
   rest.
 
@@ -216,39 +218,24 @@ def model_folds(table: JointTable) -> ModelFolds:
 class ModelSways(NamedTuple):
     """What is read of a model for the sway: the humanoid joints that sway (k); where the middle of each one's flesh is
     carried, as a weighting of the joints' places (k × n: on its bone, between the joint and the mean of the humanoid
-    joints next below it, where the middle of its vertices is at rest); its flesh (metres, k) and weight (0..1, k); the
-    joints that carry a sway (m: the swaying joint itself and the joints whose vertices are its flesh) and the sway each
+    joints next below it, where the middle of its vertices is at rest); its flesh (metres, k); the joints that carry a
+    sway (m: the swaying joint itself and the joints whose vertices are its flesh) and the sway each
     carries (m, a number of the k), and the sway each of those joints carries, by joint."""
 
     joints: np.ndarray
     carry: np.ndarray
     flesh: np.ndarray
-    weight: np.ndarray
     carriers: np.ndarray
     carried: np.ndarray
     sway_of: dict[int, int]  # a joint that carries a sway (a carrier) -> its number of the k
 
 
-NO_SWAYS = ModelSways(np.zeros(0, dtype=np.int64), np.zeros((0, 0)), np.zeros(0), np.zeros(0),
-                      np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), {})
+NO_SWAYS = ModelSways(np.zeros(0, dtype=np.int64), np.zeros((0, 0)), np.zeros(0), np.zeros(0, dtype=np.int64),
+                      np.zeros(0, dtype=np.int64), {})
 
 
-def flesh_entry(flesh) -> dict[str, float]:
-    """What a model entry's ``flesh`` gives (``{"soft": {part: 0..1}}``, optional): the weight of each part of a
-    joint name or humanoid bone name; ValueError for another form."""
-    if not isinstance(flesh, dict) or set(flesh) - {"soft"}:
-        raise ValueError("'flesh' is a dict of 'soft'")
-    soft = flesh.get("soft", {})
-    if not (isinstance(soft, dict) and all(isinstance(k, str) and k and not isinstance(w, bool)
-                                           and isinstance(w, int | float) and 0.0 <= w <= 1.0 for k, w in soft.items())):
-        raise ValueError("'flesh.soft' must be a dict of names to numbers from 0 to 1")
-    return {k: float(w) for k, w in soft.items()}
-
-
-def model_sways(table: JointTable, soft: dict[str, float]) -> ModelSways:
-    """The joints of a model that sway, by the weights of ``soft`` (see the module): none with no weight."""
-    if not any(soft.values()):
-        return NO_SWAYS
+def model_sways(table: JointTable) -> ModelSways:
+    """The joints of a model that sway (see the module): every humanoid joint with vertices of its own over a bone."""
     n = len(table)
     positions, _, owner, placed = rest_skin(table)
     bone_of = {j: bone for bone, j in table.humanoid.items()}
@@ -258,11 +245,10 @@ def model_sways(table: JointTable, soft: dict[str, float]) -> ModelSways:
         if up in below_of:
             below_of[up].append(j)
     depths = flesh_depths(placed, positions, table.parents, table.humanoid, table.springs)
-    joints, carry, flesh, weight = [], [], [], []
+    joints, carry, flesh = [], [], []
     for j in sorted(bone_of):
-        w = next((w for part, w in soft.items() if part in table.names[j] or part in bone_of[j]), 0.0)
         mine = [i for i in range(n) if owner[i] == j and len(placed[i])]
-        if w <= 0.0 or not mine:
+        if not mine:
             continue
         depth = np.concatenate([depths[i] for i in mine])
         depth = depth[np.isfinite(depth)]
@@ -280,14 +266,13 @@ def model_sways(table: JointTable, soft: dict[str, float]) -> ModelSways:
         joints.append(j)
         carry.append(row)
         flesh.append(float(np.quantile(depth, SOFT)))
-        weight.append(w)
     if not joints:
         return NO_SWAYS
     number = {j: k for k, j in enumerate(joints)}
     carriers = [i for i in range(n) if owner[i] in number]
     sway_of = {i: number[owner[i]] for i in carriers}
     return ModelSways(np.array(joints, dtype=np.int64), np.array(carry), np.array(flesh, dtype=np.float64),
-                      np.array(weight, dtype=np.float64), np.array(carriers, dtype=np.int64),
+                      np.array(carriers, dtype=np.int64),
                       np.array(list(sway_of.values()), dtype=np.int64), sway_of)
 
 
@@ -316,7 +301,7 @@ class ModelFlesh(NamedTuple):
     sways: ModelSways
 
 
-JIGGLE = {"jiggle_hz": 6.0, "jiggle_damping": 0.35, "jiggle_share": 0.3, "jiggle_press": 0.3}
+JIGGLE = {"jiggle_hz": 6.0, "jiggle_damping": 0.35, "jiggle_share": 0.3, "jiggle_press": 0.3, "jiggle_depth": 0.02}
 
 
 class FleshSystem(SystemNode):
@@ -339,6 +324,8 @@ class FleshSystem(SystemNode):
                          "data_type": "f64", "default_value": JIGGLE["jiggle_share"]},
         "jiggle_press": {"description": "How far a dent pushes the flesh of its joint, as a share of its depth",
                          "data_type": "f64", "default_value": JIGGLE["jiggle_press"]},
+        "jiggle_depth": {"description": "The depth of flesh (metres) that sways fully; thinner flesh sways by its depth "
+                                        "against it", "data_type": "f64", "default_value": JIGGLE["jiggle_depth"]},
     }
 
     def __init__(self, name: str):
@@ -355,8 +342,8 @@ class FleshSystem(SystemNode):
         if not gain >= 0.0:
             raise ValueError("gain must be 0 or more")
         jiggle = {k: float(properties.get(k, v)) for k, v in self.jiggle.items()}  # type: ignore[arg-type]  # f64
-        if not jiggle["jiggle_hz"] > 0.0:
-            raise ValueError("jiggle_hz must be more than 0")
+        if not (jiggle["jiggle_hz"] > 0.0 and jiggle["jiggle_depth"] > 0.0):
+            raise ValueError("jiggle_hz and jiggle_depth must be more than 0")
         if not all(jiggle[k] >= 0.0 for k in ("jiggle_damping", "jiggle_share", "jiggle_press")):
             raise ValueError("jiggle_damping, jiggle_share and jiggle_press must be 0 or more")
         self.gain = gain
@@ -431,7 +418,8 @@ class FleshSystem(SystemNode):
         centre_of[row, :k] = centre
         time[row] = frames_at
         flesh[row] = 0.0
-        flesh[row, sways.carriers] = shift_of[row, sways.carried] * sways.weight[sways.carried, None]
+        weight = np.minimum(sways.flesh / self.jiggle["jiggle_depth"], 1.0)
+        flesh[row, sways.carriers] = shift_of[row, sways.carried] * weight[sways.carried, None]
 
     def _pressed(self, world: World, row: int, sways: ModelSways, centre: np.ndarray) -> np.ndarray | float:
         """Where the dents on the joints that carry a sway of ``row`` push the flesh's middle (k × 3, model's frame;
@@ -465,10 +453,8 @@ class FleshSystem(SystemNode):
         for model in set(world.col("Articulated", "model")[rows].tolist()) - self._models.keys():
             read = None
             try:
-                entry = ctx.resources["model_defs"][int(model)]
-                soft = flesh_entry(entry.get("flesh", {}))
                 table = read_joint_table(model_file(ctx, int(model)))
-                read = ModelFlesh(model_folds(table), model_sways(table, soft))
+                read = ModelFlesh(model_folds(table), model_sways(table))
             except (OSError, ValueError, KeyError) as e:
                 self._warn_once(f"model {model}", "model %d's joints are not read (its flesh does not fold or sway): %s",
                                 model, e)

@@ -20,7 +20,6 @@ from nonoha_game_engine.flesh_motion import (
     FleshSystem,
     bend_forms,
     bends,
-    flesh_entry,
     model_folds,
     model_sways,
     rest_frames,
@@ -194,10 +193,10 @@ class Swaying(NamedTuple):
 
 
 def swaying(world_of, **values) -> Swaying:
-    """A world of model_doc whose entry's ``flesh.soft`` weighs the spine 1, an entity
+    """A world of model_doc (its entry names no part: every joint with flesh sways), an entity
     with its pose at rest, and run(seconds, places=None, dents=()) that writes its frames (``JointCapsules``) at those
     seconds, each joint at its rest place plus ``places`` (n × 3), and runs Flesh."""
-    world_id, entry = world_of(flesh={"soft": {"spine": 1.0}})
+    world_id, entry = world_of()
     node = FleshSystem("flesh")
     node.set_properties(values)
     late(node, world_id, entry)  # registers the types
@@ -234,19 +233,37 @@ def swaying(world_of, **values) -> Swaying:
     return Swaying(world, row, node, run, entry, n)
 
 
-def test_the_joints_the_entry_weighs_sway_with_the_joints_their_flesh_is_on():
+def test_every_joint_with_flesh_sways_by_one_rule_with_no_names():
+    """No part is named: every humanoid joint with vertices over a bone sways (a spring sways itself, and has no flesh
+    of its own), and the joints its flesh is on carry it."""
     table = arm_table()
-    sways = model_sways(table, {"LowerArm": 0.5, "Hand": 1.0})
-    assert sways.joints.tolist() == [LOWER, HAND]
-    assert sways.weight.tolist() == [0.5, 1.0]
-    assert sorted(sways.carriers.tolist()) == [LOWER, HAND]
+    sways = model_sways(table)
+    humanoid = set(table.humanoid.values())
+    springs = set(table.springs)
+    assert set(sways.joints.tolist()) <= humanoid
+    assert LOWER in sways.joints.tolist() and TIP in sways.joints.tolist()
+    assert not springs & set(sways.carriers.tolist())
     assert (sways.flesh > 0.0).all()
-    assert model_sways(table, {}).joints.tolist() == []  # an entry with no flesh.soft: none sways
-    assert model_sways(table, {"hair": 1.0}).joints.tolist() == []  # a spring has no flesh of its own: it sways itself
-    for wrong in ({"soft": {"spine": 2.0}}, {"soft": ["spine"]}, {"stiff": {}}, ["soft"]):
-        with pytest.raises(ValueError):
-            flesh_entry(wrong)
+    assert set(sways.joints.tolist()) <= set(sways.carriers.tolist())
 
+
+def test_deep_flesh_sways_fully_and_thin_flesh_by_its_depth(world_of):
+    """The share of a joint's sway the skin moves by is its flesh against jiggle_depth, at most 1: the same rule
+    everywhere. An entry that names no part sways (before, an entry with no flesh.soft swayed nowhere)."""
+    flesh = None
+    swung = {}
+    for twice in (False, True):
+        s = swaying(world_of)
+        node, run, entry, n = s.node, s.run, s.entry, s.n
+        flesh = float(model_sways_of(entry).flesh[model_sways_of(entry).joints.tolist().index(SPINE)])
+        node.set_properties({"jiggle_depth": flesh * 2 if twice else flesh / 2})
+        speed = np.array([0.6, 0.0, 0.0])  # the whole body starts to move along +X at 0.6 m/s at 0.1 s
+        for tick in range(int(0.3 / DT)):
+            t = tick * DT
+            jiggle = run(t, np.broadcast_to(speed * max(t - 0.1, 0.0), (n, 3)))
+        swung[twice] = jiggle[SPINE].copy()
+    assert flesh is not None and np.linalg.norm(swung[False]) > 1e-4  # it sways with no part named
+    assert swung[True] == pytest.approx(swung[False] * 0.5, rel=1e-5)
 
 def test_soft_flesh_lags_its_bone_when_it_starts_swings_back_and_settles(world_of):
     s = swaying(world_of)
@@ -272,12 +289,12 @@ def test_soft_flesh_lags_its_bone_when_it_starts_swings_back_and_settles(world_o
 
 
 def test_a_dent_pushes_the_flesh_away_and_letting_go_sets_it_swaying(world_of):
-    s = swaying(world_of)
+    s = swaying(world_of, jiggle_depth=1e-4)  # the spine's flesh sways fully
     node, run = s.node, s.run
     from nonoha_game_engine.articulation import CONJUGATE, model_file
     from nonoha_game_engine.skeleton import read_joint_table
     positions, rotations = rest_frames(read_joint_table(model_file(s.entry.ctx, 0)))
-    middle = model_sways_of(s.entry).carry[0] @ positions  # where the bone carries the spine's flesh, at rest
+    middle = spine_carry(s.entry) @ positions  # where the bone carries the spine's flesh, at rest
     point = quat_rotate(rotations[SPINE] * CONJUGATE, middle - positions[SPINE]) + np.array([0.0, 0.0, 0.1])
     pressed, after = [], []
     for tick in range(int(1.0 / DT)):
@@ -302,15 +319,15 @@ def test_a_dent_on_a_joint_that_carries_the_flesh_pushes_it(world_of, tmp_path):
     skin = {5: np.concatenate(hips), 4: np.concatenate(ring[:3]), 6: np.concatenate(ring[3:])}
     at = {5: (0.0, 1.0, 0.0), 4: (0.0, 1.2, 0.0), 6: (0.0, 1.3, 0.0)}
     (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(doc, skin, at=at)))
-    s = swaying(world_of)
+    s = swaying(world_of, jiggle_depth=1e-4)  # the spine's flesh sways fully
     from nonoha_game_engine.articulation import CONJUGATE, model_file
     from nonoha_game_engine.skeleton import read_joint_table
     table = read_joint_table(model_file(s.entry.ctx, 0))
     twist = table.names.index("SpineTwist")
     sways = model_sways_of(s.entry)
-    assert sways.joints.tolist() == [SPINE] and sways.sway_of[twist] == 0  # the twist bone carries the spine's sway
+    assert SPINE in sways.joints.tolist() and sways.sway_of[twist] == sways.joints.tolist().index(SPINE)  # the twist bone carries the spine's sway
     positions, rotations = rest_frames(table)
-    middle = sways.carry[0] @ positions
+    middle = spine_carry(s.entry) @ positions
     point = quat_rotate(rotations[twist] * CONJUGATE, middle - positions[twist]) + np.array([0.0, 0.0, 0.1])
     pressed = [s.run(tick * DT, dents=[(twist, point, 0.004)])[SPINE, 2] for tick in range(int(1.0 / DT))]
     assert pressed[-1] == pytest.approx(-s.node.jiggle["jiggle_press"] * 0.004, rel=1e-3)  # away from the point
@@ -357,14 +374,21 @@ def test_pose_bundle_sends_the_joints_that_sway_a_step_or_more(world_of):
     assert rows[[r[0] for r in rows].index(SPINE)][1] == round(float(jiggle[SPINE, 0]) / JIGGLE_STEP)
 
 
+def spine_carry(entry):
+    """Where the bone carries the spine's flesh, as a weighting of the joints' places."""
+    sways = model_sways_of(entry)
+    return sways.carry[sways.joints.tolist().index(SPINE)]
+
+
 def model_sways_of(entry):
     from nonoha_game_engine.articulation import model_file
     from nonoha_game_engine.skeleton import read_joint_table
-    return model_sways(read_joint_table(model_file(entry.ctx, 0)), {"spine": 1.0})
+    return model_sways(read_joint_table(model_file(entry.ctx, 0)))
 
 
 def test_jiggle_values_out_of_their_range_are_refused():
-    for wrong in ({"jiggle_hz": 0.0}, {"jiggle_damping": -0.1}, {"jiggle_share": -1.0}, {"jiggle_press": -0.5}):
+    for wrong in ({"jiggle_hz": 0.0}, {"jiggle_damping": -0.1}, {"jiggle_share": -1.0}, {"jiggle_press": -0.5},
+                  {"jiggle_depth": 0.0}):
         with pytest.raises(ValueError):
             FleshSystem("flesh").set_properties(wrong)
 

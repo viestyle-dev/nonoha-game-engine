@@ -578,10 +578,8 @@ Soft flesh also sways on its bone: when the bone starts or stops it goes on a li
 finger presses it and lets go it gives and springs back. A page moves the skin by `jiggle`, more where the flesh is
 deep, which it finds from the model's vertices.
 
-- The joints that sway are the humanoid joints with vertices of their own that the model entry's `flesh.soft`
-  (`{part of a joint name or a humanoid bone name: 0..1}`) weighs. An entry with no `flesh` sways nowhere; another
-  key, or a weight out of 0..1, refuses the model (a warning). Every joint whose vertices are a swaying joint's flesh
-  (a twist joint under it) carries its sway.
+- The joints that sway are every humanoid joint with vertices of its own over a bone, by one rule: the model entry
+  names no part. Every joint whose vertices are a swaying joint's flesh (a twist joint under it) carries its sway.
 - The flesh of a joint is a mass on a spring to the bone (`jiggle_hz` 6, `jiggle_damping` 0.35) at its middle: on the
   bone, between the joint and the mean of the humanoid joints next below it, where the middle of its vertices is at
   rest. Its shift `x` (model's frame) goes `x'' = -ω² (x - x_press) - 2 ζ ω x' - a`, `a` the acceleration of the
@@ -592,7 +590,9 @@ deep, which it finds from the model's vertices.
 - A dent on a swaying joint, or on a joint whose vertices are its flesh (a forearm's twist bone), pushes the flesh's
   middle away from the dent's point by `jiggle_press` (0.3) of its depth, so the flesh gives under a press and swings
   back when it is let go.
-- `jiggle = weight × x`: a page moves the skin by it where the bones have put it. When the frames' time does not
+- `jiggle = weight × x`, `weight = min(flesh / jiggle_depth, 1)` (`jiggle_depth` 0.02 m): flesh that deep or deeper
+  sways fully, thinner flesh (a finger's) by its depth against it. A page moves the skin by it where the bones have put
+  it. When the frames' time does not
   move on (a world held still), the sway is kept; after a gap of more than 0.25 s, it starts again from rest.
 - `PoseBundle` sends the joints whose flesh sways 0.1 mm or more ([delivery.md](delivery.md#pose)).
 
