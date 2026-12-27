@@ -4,7 +4,7 @@ In the publish phase it reads ``JointPose`` (``articulation.py``) of every entit
 bundle on the output ``bundle`` (u8, its length the bundle's), then the step. A page reads it with
 ``static/nge-pose.js`` and draws the pose on the bones of the same model (the catalog's ``model_defs``).
 
-The bundle (little endian; ``FORMAT`` 10):
+The bundle (little endian; ``FORMAT`` 11):
 
 - the head, 16 bytes: tick u32, format u16, rows u16, time f64 (seconds since the world's first tick, the time of the
   signals, so a page places it on the clock it learns from them);
@@ -17,7 +17,8 @@ The bundle (little endian; ``FORMAT`` 10):
   1/255), each joint's film then each joint's soak u8 (W of each, steps of 1/255), each joint's flush u8 (F, steps of
   1/255), each joint's fold u8 (K, steps of 0.2 mm, at most 51 mm), each dent (14 bytes): joint u16, point i16 x, y, z (millimetres in the joint's
   frame), radius u16 (millimetres), depth i16 (tenths of a millimetre; below 0 it bulges), pressed u8 (1: a press or a
-  grab holds it in this tick, however shallow; 0: it is coming back) and 1 zero, and each drop (18 bytes):
+  grab holds it in this tick, however shallow; 0: it is coming back) and slot u8 (its slot of ``Dents``: the same dent
+  has the same slot from bundle to bundle, though the joint it is on may change), and each drop (18 bytes):
   id u8 (the same drop has the same id from bundle to bundle), falling u8 (1: it fell off, 0: it lies on a joint),
   joint u16, point i16 x, y, z (tenths of a millimetre: in the joint's frame, or the model's while falling), radius u16
   (hundredths of a millimetre), velocity i16 x, y, z (millimetres a second, in the same frame), and each pale spot
@@ -58,14 +59,14 @@ from .system_node import SystemNode
 from .systems import Context
 from .water import JOINT_WATER
 
-FORMAT = 10
+FORMAT = 11
 HEAD = struct.Struct("<IHHd")
 ROW = struct.Struct("<IHH")
 ROOT = struct.Struct("<fffI")  # the root joints' offset x y z (m), 0: in steps of 1 mm, a root that moves slowly
 # jumped a millimetre at a time on a page, and so did the feet its legs hold on the floor
 SURFACE = struct.Struct("<BBHBBHHH")  # expressions, dents, wet joints, drops, pale spots, flushed, folded, swaying
 FOLD_STEP = 0.0002  # metres: a joint's fold is sent in these steps (u8: at most 51 mm)
-DENT_ROW = struct.Struct("<HhhhHhBx")  # joint, point x y z (mm), radius (mm), depth (0.1 mm), pressed, 0
+DENT_ROW = struct.Struct("<HhhhHhBB")  # joint, point x y z (mm), radius (mm), depth (0.1 mm), pressed, slot
 DROP_ROW = struct.Struct("<BBHhhhHhhh")  # id, falling, joint, point x y z (0.1 mm), radius (0.01 mm), velocity (mm/s)
 PALE_ROW = struct.Struct("<BbHhhhH")  # slot, drained (1/127), joint, point x y z (mm), radius (mm)
 JIGGLE_ROW = struct.Struct("<Hbbb")  # joint, how far its flesh stands off its bone x y z (0.2 mm)
@@ -99,13 +100,15 @@ class Drop(NamedTuple):
 
 class Dent(NamedTuple):
     """A dent as a row carries it: the joint it is on, its point (m, the joint's frame), radius and depth (m; below 0
-    it bulges), and whether a press or a grab holds it in this tick (else it is coming back)."""
+    it bulges), whether a press or a grab holds it in this tick (else it is coming back), and its slot of ``Dents``
+    (what tells one dent from another: a press keeps its slot while the joint it is on may change)."""
 
     joint: int
     point: Sequence[float]
     radius: float
     depth: float
     pressed: bool
+    slot: int
 
 
 class Pale(NamedTuple):
@@ -171,7 +174,7 @@ def surface_bytes(surface: Surface) -> bytes:
     for dent in surface.dents:
         x, y, z = (_steps(v, 1000, -32768, 32767) for v in dent.point)
         parts.append(DENT_ROW.pack(dent.joint, x, y, z, _steps(dent.radius, 1000, 0, 65535),
-                                   _steps(dent.depth, 10000, -32768, 32767), int(dent.pressed)))
+                                   _steps(dent.depth, 10000, -32768, 32767), int(dent.pressed), dent.slot))
     for drop in surface.drops:
         x, y, z = (_steps(v, 10000, -32768, 32767) for v in drop.point)
         vx, vy, vz = (_steps(v, 1000, -32768, 32767) for v in drop.velocity)
@@ -270,7 +273,7 @@ class PoseBundleNode(SystemNode):
             joint, point = world.col("Dents", "joint")[row], world.col("Dents", "point")[row]
             radius, depth = world.col("Dents", "radius")[row], world.col("Dents", "depth")[row]
             pressed = world.col("Dents", "pressed")[row]
-            dents = [Dent(int(joint[k]), point[k].tolist(), float(radius[k]), float(depth[k]), bool(pressed[k]))
+            dents = [Dent(int(joint[k]), point[k].tolist(), float(radius[k]), float(depth[k]), bool(pressed[k]), k)
                      for k in range(len(joint)) if joint[k] >= 0]
         drops: list[Drop] = []
         if self._readable(world, "WaterDrops", WATER_DROPS) and world.has("WaterDrops")[row]:

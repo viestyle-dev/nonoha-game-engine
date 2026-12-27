@@ -41,8 +41,8 @@ test('readPoseBundle reads the bundle the Python side makes', () => {
   assert.equal(a.jiggle[0].joint, 1);
   near(a.jiggle[0].shift, [0.002, -0.0034, 0.0254], 1e-9); // metres, in steps of 0.2 mm
   assert.equal(a.dents.length, 2);
-  assert.deepEqual(a.dents[0], { joint: 1, point: [0.01, -0.02, 0.003], radius: 0.04, depth: 0.0015, pressed: true });
-  assert.deepEqual(a.dents[1], { joint: 0, point: [0, 0, 0], radius: 0.03, depth: -0.0002, pressed: false }); // below 0: it bulges
+  assert.deepEqual(a.dents[0], { joint: 1, point: [0.01, -0.02, 0.003], radius: 0.04, depth: 0.0015, pressed: true, slot: 0 });
+  assert.deepEqual(a.dents[1], { joint: 0, point: [0, 0, 0], radius: 0.03, depth: -0.0002, pressed: false, slot: 3 }); // below 0: it bulges
   assert.deepEqual(a.drops, [ // 0.1 mm, 0.01 mm, mm/s
     { id: 9, falling: false, joint: 1, point: [0.0123, -0.05, 0], radius: 0.0021, velocity: [0, -0.04, 0.001] },
     { id: 200, falling: true, joint: 0, point: [0.1, 0.8, -0.02], radius: 0.0026, velocity: [0, -1.5, 0] },
@@ -99,7 +99,7 @@ test('PoseTrack takes the pose between the two bundles around a time, the shorte
 
 test('PoseTrack takes the surface between the two bundles around a time', () => {
   const track = new PoseTrack();
-  const dent = (depth) => ({ joint: 4, point: [0, 0.1, 0], radius: 0.04, depth });
+  const dent = (depth) => ({ joint: 4, point: [0, 0.1, 0], radius: 0.04, depth, slot: 0 });
   const water = (film, soak) => ({ film: Float32Array.from(film), soak: Float32Array.from(soak) });
   track.push(bundleOf(1.0, 9, [0, 0, 0, 1], { expressions: Float32Array.from([0, 1]), ...water([], []), dents: [dent(0.01)] }));
   track.push(bundleOf(2.0, 9, [0, 0, 0, 1], { expressions: Float32Array.from([1, 0]), ...water([1, 0.5], [0, 1]), dents: [] }));
@@ -112,6 +112,23 @@ test('PoseTrack takes the surface between the two bundles around a time', () => 
   track.push(bundleOf(4.0, 9, [0, 0, 0, 1], { expressions: Float32Array.from([1, 0]), ...water([1], [1]), dents: [dent(0.002)] }));
   assert.equal(track.surface(9, 3.5).dents[0].depth, 0.003);
   assert.equal(track.surface(5, 1.5), null); // an id no bundle has
+});
+
+test('PoseTrack takes a dent toward the later bundle\'s of its slot, though the joint it is on changes', () => {
+  // a press held on skin two joints share (a forearm's twist bones) is on one of them in one tick and on the other in
+  // the next, while the dent it let go of comes back on the joint it is on now: paired by joint, the press took the
+  // depth of the dent coming back and that one the press's, and the depth drawn jumped by millimetres a frame
+  const track = new PoseTrack();
+  const dent = (slot, joint, depth, pressed) => ({ joint, point: [0, 0.01 * joint, 0], radius: 0.02, depth, pressed, slot });
+  const at = (time, dents) => track.push(bundleOf(time, 9, [0, 0, 0, 1], { ...dry, dents }));
+  at(1.0, [dent(0, 83, 0.006, true), dent(1, 82, 0.001, false)]);
+  at(2.0, [dent(0, 82, 0.007, true), dent(1, 83, 0.0005, false)]);
+  const drawn = (time) => track.surface(9, time).dents.map((d) => [d.slot, d.joint, Math.round(d.depth * 1e5) / 1e5]);
+  assert.deepEqual(drawn(1.5), [[0, 83, 0.0065], [1, 82, 0.00075]]); // each toward its own, where the earlier one is
+  const deepest = [1.0, 1.25, 1.5, 1.75, 1.999].map((t) => Math.max(...track.surface(9, t).dents.map((d) => d.depth)));
+  deepest.forEach((d, k) => assert.ok(k === 0 || d >= deepest[k - 1], `the press's depth goes back at ${k}: ${deepest}`));
+  at(3.0, [dent(1, 83, 0.0, false)]); // the press let go: its slot is gone, the one coming back is still there
+  assert.deepEqual(drawn(2.5), [[0, 82, 0.007], [1, 83, 0.00025]]);
 });
 
 test('PoseTrack takes the pale spots and the flush between the two bundles around a time', () => {

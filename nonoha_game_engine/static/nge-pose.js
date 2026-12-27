@@ -11,15 +11,15 @@
 // joints u16 (J),
 // each expression's weight u8 (1/255), each joint's film then each joint's soak u8 (1/255, W of each), each joint's
 // flush u8 (1/255, F), each joint's fold u8 (0.2 mm, K: how far the flesh at its bend is pushed out), each dent (joint u16, point i16 x y z in
-// mm of the joint's frame, radius u16 mm, depth i16 in 0.1 mm, pressed u8: 1 while a press or a grab holds it, and a
-// zero), each drop (id u8, falling u8, joint u16, point i16
+// mm of the joint's frame, radius u16 mm, depth i16 in 0.1 mm, pressed u8: 1 while a press or a grab holds it, and
+// slot u8: the same dent has the same slot from bundle to bundle), each drop (id u8, falling u8, joint u16, point i16
 // x y z in 0.1 mm of the joint's frame or, falling, of the model's, radius u16 in 0.01 mm, velocity i16 x y z in mm/s
 // of the same frame), each pale spot (slot u8, drained i8 in 1/127: 1 the blood is all out, below 0 more than at
 // rest, joint u16, point i16 x y z in mm of the joint's frame, radius u16 mm), each swaying joint (joint u16, how far
 // its flesh stands off where its bone holds it i8 x y z in 0.2 mm of the model's frame), and zeros to a multiple of 8
 // bytes.
 
-export const POSE_FORMAT = 10;
+export const POSE_FORMAT = 11;
 export const POSE_HEAD_BYTES = 16;
 export const POSE_ROW_BYTES = 24; // id, model, joints, the root's offset
 export const POSE_SURFACE_BYTES = 12;
@@ -33,7 +33,7 @@ export const POSE_ROT_STEP = 1 / 32767;
 
 /** One bundle: { tick, time, rows: Map(id -> { model, count, root: [x, y, z], rot: Float32Array(count * 4), expressions:
  * Float32Array, film: Float32Array, soak: Float32Array (each joint's water, 0..1; empty: dry), flush: Float32Array
- * (each joint's flush, 0..1; empty: none flushes), fold: Float32Array (each joint's fold, metres; empty: none folds), dents: [{ joint, point: [x, y, z], radius, depth, pressed }],
+ * (each joint's flush, 0..1; empty: none flushes), fold: Float32Array (each joint's fold, metres; empty: none folds), dents: [{ joint, point: [x, y, z], radius, depth, pressed, slot }],
  * drops: [{ id, falling, joint, point: [x, y, z], radius, velocity: [x, y, z] }], pale: [{ slot, drained, joint,
  * point: [x, y, z], radius }], jiggle: [{ joint, shift: [x, y, z] }] (the joints whose flesh sways a step or more) })
  * } (metres, metres a second). Throws on another format or a length that does not match the rows. */
@@ -94,6 +94,7 @@ export function readPoseBundle(bytes) {
         radius: view.getUint16(d + 8, true) / 1000,
         depth: view.getInt16(d + 10, true) / 10000,
         pressed: view.getUint8(d + 12) === 1,
+        slot: view.getUint8(d + 13),
       });
     }
     const drops = [];
@@ -219,7 +220,7 @@ export class PoseTrack {
    * joint's flush; empty: none), fold: Float32Array (each joint's, metres; empty: none), dents, drops, pale, jiggle }
    * (a joint's sway toward the later one's, one that sways in one bundle only from or to 0; a dent of the earlier
    * bundle, its depth toward the later one's
-   * on the same joint; a pale spot of the earlier bundle, its drained toward the later one's of the same slot on the
+   * of the same slot (on the joint and at the point of the earlier one); a pale spot of the earlier bundle, its drained toward the later one's of the same slot on the
    * same joint; a drop of the earlier bundle, its point and
    * radius toward the later one's of the same id where it is on the same joint, or falls in both; one that falls in the
    * later one only, where its fall had put it at `time` (fallenBack)), or null when no bundle has the id. */
@@ -239,7 +240,8 @@ export class PoseTrack {
     const mix = (x, y) => x + (y - x) * t;
     const expressions = Float32Array.from(a.row.expressions, (w, i) => mix(w, b.row.expressions[i] ?? w));
     const dents = a.row.dents.map((dent) => {
-      const next = b.row.dents.find((d) => d.joint === dent.joint);
+      // the same dent is the same slot (a press keeps it while the joint it is on may change from bundle to bundle)
+      const next = b.row.dents.find((d) => d.slot === dent.slot);
       return { ...dent, depth: next ? mix(dent.depth, next.depth) : dent.depth };
     });
     const water = (x, y) => {
