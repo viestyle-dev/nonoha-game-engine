@@ -39,8 +39,9 @@ where the flesh is deep (it finds where from the model's vertices: it computes n
   places, so gravity, which the flesh at rest already hangs under, is not in it). Over a tick ``a`` and ``x_press`` are
   held, so the spring is solved exactly (a 2 × 2 of ``dt``: ``spring_step``), and it never stands off further than
   ``jiggle_share`` of the flesh (the ``SOFT`` quantile of the depths of its vertices).
-- A dent on a swaying joint (``Dents``) pushes the flesh's middle away from it by ``jiggle_press`` of its depth
-  (``x_press``), so the flesh gives while a finger presses and swings back when it lets go.
+- A dent on a swaying joint (``Dents``), or on a joint whose vertices are its flesh (a twist bone), pushes the flesh's
+  middle away from it by ``jiggle_press`` of its depth (``x_press``), so the flesh gives while a finger presses and
+  swings back when it lets go.
 - ``jiggle`` of a joint is ``weight × x``: the skin moves by it where the bones have put it. A tick whose time does
   not move on (a world held still) keeps the sway; a gap of more than ``MAX_GAP`` seconds starts it again from
   rest.
@@ -217,7 +218,7 @@ class ModelSways(NamedTuple):
     carried, as a weighting of the joints' places (k × n: on its bone, between the joint and the mean of the humanoid
     joints next below it, where the middle of its vertices is at rest); its flesh (metres, k) and weight (0..1, k); the
     joints that carry a sway (m: the swaying joint itself and the joints whose vertices are its flesh) and the sway each
-    carries (m, a number of the k), and the number of each swaying joint."""
+    carries (m, a number of the k), and the sway each of those joints carries, by joint."""
 
     joints: np.ndarray
     carry: np.ndarray
@@ -225,7 +226,7 @@ class ModelSways(NamedTuple):
     weight: np.ndarray
     carriers: np.ndarray
     carried: np.ndarray
-    number: dict[int, int]  # a swaying joint -> its number of the k
+    sway_of: dict[int, int]  # a joint that carries a sway (a carrier) -> its number of the k
 
 
 NO_SWAYS = ModelSways(np.zeros(0, dtype=np.int64), np.zeros((0, 0)), np.zeros(0), np.zeros(0),
@@ -284,9 +285,10 @@ def model_sways(table: JointTable, soft: dict[str, float]) -> ModelSways:
         return NO_SWAYS
     number = {j: k for k, j in enumerate(joints)}
     carriers = [i for i in range(n) if owner[i] in number]
+    sway_of = {i: number[owner[i]] for i in carriers}
     return ModelSways(np.array(joints, dtype=np.int64), np.array(carry), np.array(flesh, dtype=np.float64),
                       np.array(weight, dtype=np.float64), np.array(carriers, dtype=np.int64),
-                      np.array([number[owner[i]] for i in carriers], dtype=np.int64), number)
+                      np.array(list(sway_of.values()), dtype=np.int64), sway_of)
 
 
 def spring_step(hz: float, damping: float, dt: float) -> np.ndarray:
@@ -432,11 +434,12 @@ class FleshSystem(SystemNode):
         flesh[row, sways.carriers] = shift_of[row, sways.carried] * sways.weight[sways.carried, None]
 
     def _pressed(self, world: World, row: int, sways: ModelSways, centre: np.ndarray) -> np.ndarray | float:
-        """Where the dents on the swaying joints of ``row`` push the flesh's middle (k × 3, model's frame; 0: none):
-        each, away from its point by ``jiggle_press`` of its depth."""
+        """Where the dents on the joints that carry a sway of ``row`` push the flesh's middle (k × 3, model's frame;
+        0: none): each, away from its point by ``jiggle_press`` of its depth. A dent on a joint whose vertices are a
+        swaying joint's flesh (a forearm's twist bone) pushes that joint's flesh."""
         joint = world.col("Dents", "joint")[row, :MAX_DENTS].tolist()
-        number = sways.number
-        held = [d for d, j in enumerate(joint) if j in number]
+        sway_of = sways.sway_of
+        held = [d for d, j in enumerate(joint) if j in sway_of]
         if not held or self.jiggle["jiggle_press"] <= 0.0:
             return 0.0
         rest = np.zeros((len(sways.joints), 3))
@@ -447,10 +450,10 @@ class FleshSystem(SystemNode):
             turn = world.col("JointCapsules", "rot")[row, j].astype(np.float64)
             point = world.col("JointCapsules", "a")[row, j] + quat_rotate(turn, world.col("Dents", "point")[row, d]
                                                                           .astype(np.float64))
-            away = point - centre[number[j]]
+            away = point - centre[sway_of[j]]
             far = float(np.linalg.norm(away))
             if far > 1e-6:
-                rest[number[j]] -= self.jiggle["jiggle_press"] * depth * away / far
+                rest[sway_of[j]] -= self.jiggle["jiggle_press"] * depth * away / far
         return rest
 
     def _read_models(self, world: World, ctx: Context, rows: np.ndarray) -> None:

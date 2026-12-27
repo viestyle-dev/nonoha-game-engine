@@ -289,6 +289,33 @@ def test_a_dent_pushes_the_flesh_away_and_letting_go_sets_it_swaying(world_of):
     assert abs(after[-1]) < abs(pressed[-1]) / 20  # and settles
 
 
+def test_a_dent_on_a_joint_that_carries_the_flesh_pushes_it(world_of, tmp_path):
+    """A twist bone under the spine (a forearm's, on a VRM) carries the upper part of the spine's skin: a dent on it
+    pushes the spine's flesh as one on the spine does (it pushed nothing: only the swaying joints' dents were read)."""
+    doc = model_doc()
+    doc["nodes"][2]["children"] = [3, 8]  # the spine: the head and a twist bone
+    doc["nodes"].append({"name": "SpineTwist", "translation": [0, 0.1, 0]})
+    doc["skins"][0]["joints"].append(8)  # the skin's joint 6
+    turn = 2.0 * np.pi * np.arange(16) / 16
+    ring = [np.stack([0.1 * np.cos(turn), np.full(16, y), 0.1 * np.sin(turn)], axis=1) for y in np.linspace(1.2, 1.48, 8)]
+    hips = [np.stack([0.12 * np.cos(turn), np.full(16, y), 0.12 * np.sin(turn)], axis=1) for y in np.linspace(1.0, 1.18, 6)]
+    skin = {5: np.concatenate(hips), 4: np.concatenate(ring[:3]), 6: np.concatenate(ring[3:])}
+    at = {5: (0.0, 1.0, 0.0), 4: (0.0, 1.2, 0.0), 6: (0.0, 1.3, 0.0)}
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(doc, skin, at=at)))
+    s = swaying(world_of)
+    from nonoha_game_engine.articulation import CONJUGATE, model_file
+    from nonoha_game_engine.skeleton import read_joint_table
+    table = read_joint_table(model_file(s.entry.ctx, 0))
+    twist = table.names.index("SpineTwist")
+    sways = model_sways_of(s.entry)
+    assert sways.joints.tolist() == [SPINE] and sways.sway_of[twist] == 0  # the twist bone carries the spine's sway
+    positions, rotations = rest_frames(table)
+    middle = sways.carry[0] @ positions
+    point = quat_rotate(rotations[twist] * CONJUGATE, middle - positions[twist]) + np.array([0.0, 0.0, 0.1])
+    pressed = [s.run(tick * DT, dents=[(twist, point, 0.004)])[SPINE, 2] for tick in range(int(1.0 / DT))]
+    assert pressed[-1] == pytest.approx(-s.node.jiggle["jiggle_press"] * 0.004, rel=1e-3)  # away from the point
+
+
 def started(s: Swaying, ticks: int) -> tuple[float, np.ndarray]:
     """Run ``ticks`` ticks of the whole body starting to move along +X at 0.6 m/s at 0.05 s: (the last tick's time, its
     jiggle)."""

@@ -596,8 +596,9 @@ deep, which it finds from the model's vertices.
   where the world has `Articulation`). Gravity is not in it: the flesh at rest already hangs under it. A tick solves
   the spring exactly, `a` held over it. It never stands off further than `jiggle_share` (0.3) of the joint's flesh
   (the upper quartile of its vertices' depths).
-- A dent on a swaying joint pushes the flesh's middle away from the dent's point by `jiggle_press` (0.3) of its depth,
-  so the flesh gives under a press and swings back when it is let go.
+- A dent on a swaying joint, or on a joint whose vertices are its flesh (a forearm's twist bone), pushes the flesh's
+  middle away from the dent's point by `jiggle_press` (0.3) of its depth, so the flesh gives under a press and swings
+  back when it is let go.
 - `jiggle = weight × x`: a page moves the skin by it where the bones have put it. When the frames' time does not
   move on (a world held still), the sway is kept; after a gap of more than 0.25 s, it starts again from rest.
 - `PoseBundle` sends the joints whose flesh sways 0.1 mm or more ([delivery.md](delivery.md#pose)).
