@@ -32,7 +32,14 @@ from typing import ClassVar, NamedTuple
 import numpy as np
 from nonoha_core.data_type import PropertyDataType
 
-from .articulation import ARTICULATED, JOINT_POSE, MAX_JOINTS, model_file, quat_mul, quat_rotate
+from .articulation import (
+    ARTICULATED,
+    JOINT_POSE,
+    MAX_JOINTS,
+    model_file,
+    quat_mul,
+    quat_rotate,
+)
 from .ecs import World
 from .flesh import flesh_depths
 from .skeleton import JointTable, read_joint_table
