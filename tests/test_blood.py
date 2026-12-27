@@ -9,12 +9,14 @@ import math
 
 import numpy as np
 import pytest
-from test_articulation import glb, model_doc
+from test_articulation import glb, model_doc, with_skin
+from test_flesh import head_points
 
 from nonoha_game_engine import requests, systems, worlds
 from nonoha_game_engine.articulation import MAX_DENTS, MAX_FORCES
 from nonoha_game_engine.blood import (
     BURST,
+    MAX_PLACES,
     NONE,
     BloodSystem,
     blood_entry,
@@ -214,10 +216,12 @@ def test_an_entry_with_no_blood_flushes_nowhere_and_its_spots_still_come(world_o
     assert body.col("drained")[0] > 0.5
 
 
-@pytest.mark.parametrize("blood, message", [([], "a dict"), ({"redden": {}}, "a dict of 'flush'"),
+@pytest.mark.parametrize("blood, message", [([], "a dict"), ({"redden": {}}, "a dict of 'flush' and 'places'"),
                                             ({"flush": ["head"]}, "dict of names"),
                                             ({"flush": {"head": 1.5}}, "from 0 to 1"),
-                                            ({"flush": {"head": True}}, "from 0 to 1")])
+                                            ({"flush": {"head": True}}, "from 0 to 1"),
+                                            ({"places": {"cheek": 2}}, "'blood.places' must be"),
+                                            ({"places": {"chin": 1}}, "names only cheek, ear, nose")])
 def test_a_model_entry_s_blood_of_another_form_is_refused(blood, message):
     with pytest.raises(ValueError, match=message):
         blood_entry(blood)
@@ -266,3 +270,64 @@ def test_pose_bundle_sends_the_pale_spots_and_the_flush(world_of):
     assert drained == 127  # held for a second: all out
     assert MAX_DENTS > 3
     assert NONE < 0.05
+
+
+def skinned_head(tmp_path) -> None:
+    """The test model with its head (node 3, at (0, 1.5, 0)) a sphere of skin: points the head joint carries."""
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(*with_skin(model_doc(), {3: head_points()},
+                                                               at={3: (0.0, 1.5, 0.0)})))
+
+
+def test_the_cheeks_ears_and_nose_flush_in_the_slots_after_the_dents_and_cool_with_the_body(world_of, tmp_path):
+    skinned_head(tmp_path)
+    world_id, entry = world_of(blood={"flush": {"head": 0.25}, "places": {"cheek": 1.0, "ear": 0.8, "nose": 0.6}})
+    body = Body(world_id, entry, {"effort_full": 40.0, "warm_s": 2.0, "cool_s": 3.0})
+    assert (body.col("joint")[MAX_DENTS:] == -1).all()  # still: no place flushes
+    body.tick(60 * 2, turn=lambda t: about_y(60.0 * math.sin(2 * math.pi * t)))
+    effort = float(entry.world.col("JointBlood", "effort")[body.row])
+    places = slice(MAX_DENTS, MAX_DENTS + MAX_PLACES)
+    assert (body.col("joint")[places] == HEAD).all()
+    # cheek, ear (+X), cheek, ear (-X), nose: blood above the joint's flush, as a spot past its colour
+    assert body.col("drained")[places] == pytest.approx(-effort * np.array([1.0, 0.8, 1.0, 0.8, 0.6]), rel=1e-5)
+    assert body.col("flush")[HEAD] == pytest.approx(0.25 * effort)  # the joint's own flush stays as the entry weighs it
+    point, radius = body.col("point")[places], body.col("radius")[places]
+    assert point[0, 0] > 0.02 and point[2, 0] < -0.02 and point[0, 2] > 0.05  # the cheeks in front, either side
+    assert abs(point[4, 0]) < 0.01 and point[4, 2] > 0.09  # the nose: the front-most in the middle (the head's frame)
+    assert radius[0] > radius[1] > radius[4] > 0.0
+    assert (body.col("joint")[:MAX_DENTS] == -1).all()  # the dents' slots: no pale spot
+    body.tick(60 * 30)  # still: the body cools and each place is let go once it flushes less than NONE
+    assert (body.col("joint")[places] == -1).all() and not body.col("drained")[places].any()
+
+
+def test_a_place_the_entry_does_not_weigh_and_a_model_with_no_head_vertices_flush_in_no_slot(world_of, tmp_path):
+    skinned_head(tmp_path)
+    world_id, entry = world_of(blood={"flush": {"head": 1.0}, "places": {"nose": 1.0}})
+    body = Body(world_id, entry, {"effort_full": 40.0, "warm_s": 2.0})
+    body.tick(60, turn=lambda t: about_y(60.0 * math.sin(2 * math.pi * t)))
+    assert body.col("joint")[MAX_DENTS] == HEAD and body.col("drained")[MAX_DENTS] < -NONE  # the nose alone
+    assert (body.col("joint")[MAX_DENTS + 1:] == -1).all()
+    world_id, entry = world_of(blood={"places": {"cheek": 1.0}})
+    (tmp_path / "models" / "m.vrm").write_bytes(glb(model_doc()))  # read again with no vertices
+    body = Body(world_id, entry, {"effort_full": 40.0, "warm_s": 2.0})
+    body.tick(60, turn=lambda t: about_y(60.0 * math.sin(2 * math.pi * t)))
+    assert (body.col("joint") == -1).all()
+
+
+def test_pose_bundle_sends_the_flush_places_as_pale_spots_in_their_slots(world_of, tmp_path):
+    skinned_head(tmp_path)
+    world_id, entry = world_of(blood={"places": {"cheek": 1.0, "ear": 1.0, "nose": 1.0}})
+    body = Body(world_id, entry, {"effort_full": 40.0, "warm_s": 2.0})
+    body.tick(60, turn=lambda t: about_y(60.0 * math.sin(2 * math.pi * t)))
+    node = PoseBundleNode("pose")
+    sent = []
+    node.outputs["bundle"].subscribe(id(sent), lambda values: sent.append(values))
+    ctx = body.entry.ctx
+    node.inputs["step"].dispatch(make_step(body.world_id, body.entry.epoch, ctx.tick, PHASE_PUBLISH, ctx.now, DT))
+    bundle = np.asarray(sent[0][0]).tobytes()
+    at = 16 + 24 + 6 * 8
+    dents, pale, flushed = (SURFACE.unpack_from(bundle, at)[k] for k in (1, 4, 5))
+    assert (dents, pale, flushed) == (0, MAX_PLACES, 0)  # no joint flushes: the places alone
+    rows = [PALE_ROW.unpack_from(bundle, at + SURFACE.size + 12 * k) for k in range(MAX_PLACES)]
+    assert [r[0] for r in rows] == list(range(MAX_DENTS, MAX_DENTS + MAX_PLACES))
+    effort = float(body.entry.world.col("JointBlood", "effort")[body.row])
+    assert all(r[1] == round(-127 * effort) and r[2] == HEAD for r in rows)

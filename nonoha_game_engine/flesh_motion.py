@@ -102,23 +102,42 @@ def bends(rotations: np.ndarray, forms: np.ndarray, rest_cos: np.ndarray) -> np.
     return np.maximum(rest_cos - now, 0.0) * 0.5
 
 
+class RestSkin(NamedTuple):
+    """A model at rest, in its frame: each joint's position and rotation (x y z w), the humanoid joint its vertices are
+    the flesh of (a twist joint: the one above it; -1 under a spring or above every humanoid bone) and the vertices it
+    carries most (count × 3)."""
+
+    positions: np.ndarray
+    rotations: np.ndarray
+    owner: list[int]
+    placed: list[np.ndarray]
+
+
+def rest_skin(table: JointTable) -> RestSkin:
+    """``table``'s joints and vertices at rest (RestSkin)."""
+    n = len(table)
+    positions, rotations = rest_frames(table)
+    bones = set(table.humanoid.values())
+    springs = set(table.springs)
+    owner = [-1] * n
+    for i, up in enumerate(table.parents):  # parents come first
+        owner[i] = -1 if i in springs else i if i in bones else owner[up] if up >= 0 else -1
+    skin = [table.skin[i] if i < len(table.skin) else np.zeros((0, 3)) for i in range(n)]
+    placed = [positions[i] + quat_rotate(np.broadcast_to(rotations[i], (len(skin[i]), 4)), skin[i]) if len(skin[i])
+              else np.zeros((0, 3)) for i in range(n)]
+    return RestSkin(positions, rotations, owner, placed)
+
+
 def model_folds(table: JointTable) -> ModelFolds:
     """The joints of a model that fold, with their bones and flesh (see the module)."""
     n = len(table)
-    positions, rotations = rest_frames(table)
+    positions, rotations, owner, placed = rest_skin(table)
     bone_of = {j: bone for bone, j in table.humanoid.items()}
-    springs = set(table.springs)
-    owner = [-1] * n  # the humanoid joint each joint's vertices are the flesh of (a twist joint: the one above it)
-    for i, up in enumerate(table.parents):
-        owner[i] = -1 if i in springs else i if i in bone_of else owner[up] if up >= 0 else -1
     above_of = {j: owner[table.parents[j]] if table.parents[j] >= 0 else -1 for j in bone_of}
     below_of: dict[int, list[int]] = {j: [] for j in bone_of}
     for j, up in above_of.items():
         if up >= 0:
             below_of[up].append(j)
-    skin = [table.skin[i] if i < len(table.skin) else np.zeros((0, 3)) for i in range(n)]
-    placed = [positions[i] + quat_rotate(np.broadcast_to(rotations[i], (len(skin[i]), 4)), skin[i]) if len(skin[i])
-              else np.zeros((0, 3)) for i in range(n)]
     depths = flesh_depths(placed, positions, table.parents, table.humanoid, table.springs)
     joints, below, above, rest_cos, flesh = [], [], [], [], []
     for j in sorted(bone_of):

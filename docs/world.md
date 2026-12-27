@@ -188,7 +188,7 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame, in the pose `JointPose` gives, as the pages draw it: not MuJoCo's bodies, a step behind after a step and only driven toward a constrained joint's rotation), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
 | `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6], `pressed` u8[6] (1: a press or a grab holds it in this tick): slots 0 to 3 are the forces', 4 and 5 the grabs' |
 | `JointFlesh` | persist (`Flesh` gives it to every `Articulated` entity) | `fold` f32[256]: metres the flesh at each joint's bend is pushed out |
-| `JointBlood` | persist (`Blood` gives it to every `Articulated` entity) | pale spots, slot `k` following dent `k` of `Dents`: `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius` f32[6], `drained` f32[6] (1: the blood is all out; below 0, more than at rest), `owed` f32[6] (blood the skin held so owes); `flush` f32[256] (0..1 for each joint); `effort` f32 (0..1, how warm the body is from moving) |
+| `JointBlood` | persist (`Blood` gives it to every `Articulated` entity) | pale spots, slot `k` following dent `k` of `Dents` (0..5), then the flush places (6..10: the cheeks and the ears by side, the nose): `joint` i16[11] (-1: none), `point` f32[11, 3] (the joint's frame), `radius` f32[11], `drained` f32[11] (1: the blood is all out; below 0, more than at rest), `owed` f32[11] (blood the skin held so owes; 0 at a flush place); `flush` f32[256] (0..1 for each joint); `effort` f32 (0..1, how warm the body is from moving) |
 
 - A rotation is relative to the joint's rest rotation (x, y, z, w), so the identity is the rest pose. A row of zeros is
   read as the identity. The joints are in the order of the model's joint table: every joint of every skin, parents
@@ -543,6 +543,14 @@ skin, not as paint on the texture ([`blood.py`](../nonoha_game_engine/blood.py))
   20 s), up to 1, and falls to 1/e in `cool_s` (40 s). Each joint's `flush` is `effort` times the weight its name (or
   humanoid bone name) has in the model entry's `blood.flush` (`{"flush": {part: 0..1}}`, the first part it holds); 0
   elsewhere. An entry with no `blood` flushes nowhere; its pale spots still come. Another form is said once.
+- Flush places: a face flushes first on the cheeks, the ears and the nose. When a model is read, the places of its head
+  are found from its vertices and eyes at rest ([`flesh.py`](../nonoha_game_engine/flesh.py)'s `flush_places`: a
+  cheek 0.17 of the head's height below its eye and 0.55 of the face's half width out, radius 0.18 of the height; an
+  ear the outermost vertices at the eyes' height, 0.14; the nose the front-most vertex in the middle below the eyes,
+  0.08), and those the entry's `blood.places` (`{"cheek" | "ear" | "nose": 0..1}`) weighs take the slots after the
+  dents' (the head's joint, the point in its frame, the radius). At each step of the flush a place's `drained` is
+  `-effort × weight`, blood above its joint's flush, so a page draws it as a pale spot past its colour; a place flushed
+  less than 0.01 is let go. A model with no humanoid head, no head vertices or no `blood.places` has none.
 - `PoseBundle` sends the spots that hold a joint, and each joint's flush while any joint flushes
   ([delivery.md](delivery.md#pose)).
 

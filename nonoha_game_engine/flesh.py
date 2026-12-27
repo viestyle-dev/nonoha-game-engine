@@ -17,6 +17,10 @@ person's bones by VRM humanoid bone name (``PERSON``), so it holds for any human
 - A joint that is not a humanoid bone is flesh of the humanoid bone above it (a twist joint); a spring joint (hair,
   a hem) and a joint with no humanoid bone above has no bone under it: its depth is ``inf``.
 
+``flush_places`` finds, from the same head's vertices and eyes, where a person's face flushes first: each cheek (below
+and out from its eye, on the face's front), each ear (the side of the head at the eyes' height) and the nose (the
+front-most point below the eyes in the middle), each a point and a radius by the head's height.
+
 The model's frame at rest is glTF's and VRM 1.0's (Y up, facing +Z, the left hand on +X, a T pose, palms down), as in
 ``joint_limits``. The right side is the left one mirrored in X = 0; the shifts are along Y and Z, so they hold for both.
 """
@@ -24,6 +28,7 @@ The model's frame at rest is glTF's and VRM 1.0's (Y up, facing +Z, the left han
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 
 import numpy as np
 
@@ -32,6 +37,13 @@ SCALP = 0.025  # the flesh over the skull, as a share of the head's height
 CHEEK = 0.09  # the flesh of a cheek over the jaw, as a share of the head's height
 FACE_DOWN = 0.45  # how far below the eyes the soft face reaches, as a share of the head's height
 EYE_UP = 0.45  # where the eyes are when the model names none, as a share of the head's height above its joint
+# where a face flushes (flush_places), as shares of the head's height: a cheek CHEEK_DOWN below its eye and CHEEK_OUT
+# of the face's half width out from the middle; an ear the outermost EAR_POINTS vertices within EAR_BAND of the eyes'
+# height; the nose the front-most vertex within NOSE_MIDDLE of the middle, NOSE_DOWN below the eyes
+CHEEK_DOWN, CHEEK_OUT, CHEEK_RADIUS = 0.17, 0.55, 0.18
+EAR_BAND, EAR_POINTS, EAR_RADIUS = 0.12, 12, 0.14
+NOSE_MIDDLE, NOSE_DOWN, NOSE_RADIUS = 0.04, (0.05, 0.30), 0.08
+FLUSH_PLACES = ("cheek", "ear", "nose")  # the names of the places a face flushes, as a model entry's blood names them
 SLICES = 6  # slices along a bone in which its body's radius is taken
 MIN_SLICE = 8  # the fewest vertices a slice's radius is taken from (else the whole bone's)
 FINGERS = ("Thumb", "Index", "Middle", "Ring", "Little")
@@ -167,13 +179,61 @@ def _past_core(points: np.ndarray, line: tuple[np.ndarray, np.ndarray], mine: np
     return distance - local * (mid + (ends - mid) * end * end * (3.0 - 2.0 * end))
 
 
-def _head(points: np.ndarray, joint: np.ndarray, eyes: Mapping[str, np.ndarray]) -> np.ndarray:
-    """The depth of the flesh over the skull at each of the head's vertices (see the module)."""
+class FlushPlace(NamedTuple):
+    """A place a face flushes: its name (one of ``FLUSH_PLACES``), its point (the model's frame at rest) and radius
+    (metres)."""
+
+    name: str
+    point: np.ndarray
+    radius: float
+
+
+def _head_frame(points: np.ndarray, joint: np.ndarray, eyes: Mapping[str, np.ndarray]) -> tuple[float, np.ndarray]:
+    """The head's height above its joint (the 98% of its vertices') and the middle of its eyes (else a place
+    ``EYE_UP`` up the head, at its front)."""
     height = max(float(np.quantile(points[:, 1] - joint[1], 0.98)), 1e-3)
     if eyes:
-        eye = np.mean(list(eyes.values()), axis=0)
-    else:
-        eye = np.array([joint[0], joint[1] + EYE_UP * height, float(np.quantile(points[:, 2], 0.98))])
+        return height, np.mean(list(eyes.values()), axis=0)
+    return height, np.array([joint[0], joint[1] + EYE_UP * height, float(np.quantile(points[:, 2], 0.98))])
+
+
+def flush_places(points: np.ndarray, joint: np.ndarray, eyes: Mapping[str, np.ndarray]) -> list[FlushPlace]:
+    """Where the face of a head flushes (see the module): ``points`` its vertices and ``joint`` its joint, at rest in the
+    model's frame; ``eyes`` the humanoid ``leftEye`` and ``rightEye`` there (none: a place ``EYE_UP`` up the head). The
+    cheeks and the ears in the order of the sides (+X, -X), then the nose; a place with no vertex near it is left out."""
+    if not len(points):
+        return []
+    height, eye = _head_frame(points, joint, eyes)
+    front = points[:, 2] > eye[2] - 0.25 * height
+    places: list[FlushPlace] = []
+    for sign in (1.0, -1.0):
+        side = sign * (points[:, 0] - joint[0])
+        own = [e for e in eyes.values() if sign * (e[0] - joint[0]) > 0]
+        # an eye's bone is inside the head, near the middle on an anime face: the cheek is placed by the face's width
+        cheek_y = (own[0][1] if own else eye[1]) - CHEEK_DOWN * height
+        band = np.flatnonzero(front & (np.abs(points[:, 1] - cheek_y) < 0.02 * height) & (side > 0))
+        if len(band):
+            target = np.array([joint[0] + sign * CHEEK_OUT * float(side[band].max()), cheek_y])
+            ahead = np.flatnonzero(front)
+            apart = np.hypot(points[ahead, 0] - target[0], points[ahead, 1] - target[1])
+            near = ahead[apart < 0.04 * height]
+            k = near[np.argmax(points[near, 2])] if len(near) else ahead[np.argmin(apart)]
+            places.append(FlushPlace("cheek", points[k].copy(), CHEEK_RADIUS * height))
+        ring = np.flatnonzero((np.abs(points[:, 1] - eye[1]) < EAR_BAND * height) & (side > 0))
+        if len(ring):
+            far = ring[np.argsort(side[ring])[-EAR_POINTS:]]
+            places.append(FlushPlace("ear", points[far].mean(axis=0), EAR_RADIUS * height))
+    below = eye[1] - points[:, 1]
+    middle = np.flatnonzero((np.abs(points[:, 0] - joint[0]) < NOSE_MIDDLE * height)
+                            & (below > NOSE_DOWN[0] * height) & (below < NOSE_DOWN[1] * height))
+    if len(middle):
+        places.append(FlushPlace("nose", points[middle[np.argmax(points[middle, 2])]].copy(), NOSE_RADIUS * height))
+    return places
+
+
+def _head(points: np.ndarray, joint: np.ndarray, eyes: Mapping[str, np.ndarray]) -> np.ndarray:
+    """The depth of the flesh over the skull at each of the head's vertices (see the module)."""
+    height, eye = _head_frame(points, joint, eyes)
     front = np.clip((points[:, 2] - (eye[2] - 0.25 * height)) / (0.15 * height), 0.0, 1.0)
     under = np.clip((eye[1] - points[:, 1]) / (0.08 * height), 0.0, 1.0)
     above_chin = np.clip((points[:, 1] - (eye[1] - FACE_DOWN * height)) / (0.08 * height), 0.0, 1.0)

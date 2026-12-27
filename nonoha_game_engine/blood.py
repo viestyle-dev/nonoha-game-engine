@@ -24,6 +24,13 @@ the texture):
   flush is ``effort`` times the
   weight of the first part of the model entry's ``blood.flush`` (``{part of a joint name or a humanoid bone name:
   0..1}``) its name holds; 0 where none does. An entry with no ``blood`` flushes nowhere (its pale spots still come).
+- Flush places (``JointBlood`` slots ``MAX_DENTS`` on). A face flushes first on the cheeks, the ears and the nose, not
+  all over as one joint does. When a model is read, the places of its head are found from its vertices and eyes at rest
+  (``flesh.flush_places``), and those the entry's ``blood.places`` (``{"cheek" | "ear" | "nose": 0..1}``) weighs
+  take the slots after the dents' (the cheeks and the ears by side, then the nose): the head's joint, the point in its
+  frame and the radius. At each step of the flush the slot's ``drained`` is ``-effort × weight`` (blood above the
+  joint's flush, as a pale spot past its colour, so a page draws it the same way); a place flushed less than ``NONE`` is
+  let go (``joint`` -1). An entry with no ``blood.places`` has none.
 
 The entity gets ``JointBlood`` the first tick it has ``JointPose``. Run it after ``Articulation`` (late), so it reads
 the dents and the pose of the tick.
@@ -44,8 +51,11 @@ from .articulation import (
     MAX_DENTS,
     MAX_JOINTS,
     model_file,
+    quat_rotate,
 )
 from .ecs import World
+from .flesh import FLUSH_PLACES, flush_places
+from .flesh_motion import rest_skin
 from .skeleton import read_joint_table
 from .step import PHASE_LATE
 from .system_node import SystemNode
@@ -53,22 +63,37 @@ from .systems import Context
 
 NONE = 0.01  # a spot drained less than this, and owing less than its rush would show, is let go
 BURST = 4.0  # the power of a step is at most this many full efforts
-JOINT_BLOOD = {"persist": True, "fields": {"joint": {"dtype": "i16", "shape": [MAX_DENTS], "default": [-1] * MAX_DENTS},
-                                           "point": {"dtype": "f32", "shape": [MAX_DENTS, 3]},
-                                           "radius": {"dtype": "f32", "shape": [MAX_DENTS]},
-                                           "drained": {"dtype": "f32", "shape": [MAX_DENTS]},
-                                           "owed": {"dtype": "f32", "shape": [MAX_DENTS]},
+MAX_PLACES = 5  # the flush places of a head: two cheeks, two ears and the nose
+MAX_SPOTS = MAX_DENTS + MAX_PLACES  # a slot for each dent's pale spot, then one for each flush place
+JOINT_BLOOD = {"persist": True, "fields": {"joint": {"dtype": "i16", "shape": [MAX_SPOTS], "default": [-1] * MAX_SPOTS},
+                                           "point": {"dtype": "f32", "shape": [MAX_SPOTS, 3]},
+                                           "radius": {"dtype": "f32", "shape": [MAX_SPOTS]},
+                                           "drained": {"dtype": "f32", "shape": [MAX_SPOTS]},
+                                           "owed": {"dtype": "f32", "shape": [MAX_SPOTS]},
                                            "flush": {"dtype": "f32", "shape": [MAX_JOINTS]},
                                            "effort": {"dtype": "f32"}}}
 
 
 class ModelBlood(NamedTuple):
     """What is read of a model: its joints with a humanoid bone name (whose speeds make ``power``), each joint's flush
-    weight (all 0: it flushes nowhere) and whether any joint flushes."""
+    weight (all 0: it flushes nowhere), whether any joint flushes, and its flush places: the head's joint (-1: none),
+    each place's point (in that joint's frame, metres), radius and weight."""
 
     humanoid: np.ndarray
     weight: np.ndarray
     flushes: bool
+    place_joint: int = -1
+    place_point: np.ndarray = np.zeros((0, 3))
+    place_radius: np.ndarray = np.zeros(0)
+    place_weight: np.ndarray = np.zeros(0)
+
+
+class BloodEntry(NamedTuple):
+    """A model entry's ``blood``: the parts of joint names (or humanoid bone names) the flush shows on and the flush
+    places (``flesh.FLUSH_PLACES``), each with its weight."""
+
+    flush: dict[str, float]
+    places: dict[str, float]
 
 
 def mean_square_speed(before: np.ndarray, now: np.ndarray, dt: float) -> float:
@@ -79,17 +104,22 @@ def mean_square_speed(before: np.ndarray, now: np.ndarray, dt: float) -> float:
     return 4.0 * max(float(len(dot)) - float(dot @ dot), 0.0) / (len(dot) * dt * dt)
 
 
-def blood_entry(blood) -> dict[str, float]:
-    """What a model entry's ``blood`` gives (``{"flush": {part: 0..1}}``): the parts of joint names (or humanoid bone
-    names) the flush shows on, with their weights; ValueError for another form."""
-    if not isinstance(blood, dict) or set(blood) - {"flush"}:
-        raise ValueError("'blood' is a dict of 'flush'")
-    flush = blood.get("flush", {})
-    if not (isinstance(flush, dict) and all(isinstance(k, str) and k and not isinstance(w, bool)
-                                            and isinstance(w, int | float) and 0.0 <= w <= 1.0
-                                            for k, w in flush.items())):
-        raise ValueError("'blood.flush' must be a dict of names to numbers from 0 to 1")
-    return {k: float(w) for k, w in flush.items()}
+def _weights(of, name: str) -> dict[str, float]:
+    if not (isinstance(of, dict) and all(isinstance(k, str) and k and not isinstance(w, bool)
+                                         and isinstance(w, int | float) and 0.0 <= w <= 1.0 for k, w in of.items())):
+        raise ValueError(f"'blood.{name}' must be a dict of names to numbers from 0 to 1")
+    return {k: float(w) for k, w in of.items()}
+
+
+def blood_entry(blood) -> BloodEntry:
+    """What a model entry's ``blood`` gives (``{"flush": {part: 0..1}, "places": {place: 0..1}}``, both optional);
+    ValueError for another form."""
+    if not isinstance(blood, dict) or set(blood) - {"flush", "places"}:
+        raise ValueError("'blood' is a dict of 'flush' and 'places'")
+    places = _weights(blood.get("places", {}), "places")
+    if set(places) - set(FLUSH_PLACES):
+        raise ValueError(f"'blood.places' names only {', '.join(FLUSH_PLACES)}")
+    return BloodEntry(_weights(blood.get("flush", {}), "flush"), places)
 
 
 class BloodSystem(SystemNode):
@@ -159,20 +189,21 @@ class BloodSystem(SystemNode):
             del self._last[key]
 
     def _spots(self, world: World, row: int, dt: float) -> None:
-        joint = world.col("JointBlood", "joint")[row]
+        joint = world.col("JointBlood", "joint")[row, :MAX_DENTS]
         held = world.col("Dents", "pressed")[row] if world.has("Dents")[row] else None
         if (held is None or not held.any()) and joint.max() < 0:
             return  # nothing pressed and no spot: nothing moves
         pressed = (held != 0) & (world.col("Dents", "joint")[row] >= 0) if held is not None \
             else np.zeros(MAX_DENTS, dtype=bool)
-        drained, owed = world.col("JointBlood", "drained")[row], world.col("JointBlood", "owed")[row]
+        drained = world.col("JointBlood", "drained")[row, :MAX_DENTS]
+        owed = world.col("JointBlood", "owed")[row, :MAX_DENTS]
         if pressed.any():
             joint[pressed] = world.col("Dents", "joint")[row][pressed]
-            world.col("JointBlood", "point")[row][pressed] = world.col("Dents", "point")[row][pressed]
-            world.col("JointBlood", "radius")[row][pressed] = world.col("Dents", "radius")[row][pressed]
+            world.col("JointBlood", "point")[row, :MAX_DENTS][pressed] = world.col("Dents", "point")[row][pressed]
+            world.col("JointBlood", "radius")[row, :MAX_DENTS][pressed] = world.col("Dents", "radius")[row][pressed]
         if dt <= 0.0:
             return
-        # every slot at once (a few): a slot with no spot has 0 drained and 0 owed, and stays so
+        # every dent's slot at once (a few): a slot with no spot has 0 drained and 0 owed, and stays so
         goal = np.where(pressed, 1.0, -self.rush * owed)
         left = np.where(pressed, math.exp(-dt / self.drain_s), math.exp(-dt / self.refill_s))
         drained[:] = goal + (drained - goal) * left
@@ -193,6 +224,8 @@ class BloodSystem(SystemNode):
         if model is None or len(model.weight) != n:  # not read, or another model's joints: no power, no flush
             self._last.pop(key, None)
             flush[:] = 0.0
+            world.col("JointBlood", "joint")[row, MAX_DENTS:] = -1
+            world.col("JointBlood", "drained")[row, MAX_DENTS:] = 0.0
             return
         rot = world.col("JointPose", "rot")[row, model.humanoid]  # a copy: the pose of the next tick is written over
         self._last[key] = (now, rot)
@@ -205,10 +238,24 @@ class BloodSystem(SystemNode):
                           1.0)
         if model.flushes:
             flush[:n] = float(effort[row]) * model.weight
+        if model.place_joint >= 0:
+            self._places(world, row, model, float(effort[row]))
+
+    @staticmethod
+    def _places(world: World, row: int, model: ModelBlood, effort: float) -> None:
+        """The flush places' slots: each place flushed ``effort × weight``, as blood above the joint's flush."""
+        k = len(model.place_weight)
+        amount = effort * model.place_weight
+        shown = amount >= NONE
+        joint = world.col("JointBlood", "joint")[row, MAX_DENTS:MAX_DENTS + k]
+        joint[:] = np.where(shown, model.place_joint, -1)
+        world.col("JointBlood", "drained")[row, MAX_DENTS:MAX_DENTS + k] = np.where(shown, -amount, 0.0)
+        world.col("JointBlood", "point")[row, MAX_DENTS:MAX_DENTS + k] = model.place_point
+        world.col("JointBlood", "radius")[row, MAX_DENTS:MAX_DENTS + k] = model.place_radius
 
     def _read_models(self, world: World, ctx: Context, rows: np.ndarray) -> None:
-        """Read each model of ``rows`` not read yet (once per reading of the resource table): its humanoid joints and
-        the flush weights of its entry's ``blood``."""
+        """Read each model of ``rows`` not read yet (once per reading of the resource table): its humanoid joints, the
+        flush weights of its entry's ``blood`` and its head's flush places."""
         at = (ctx.world_id, ctx.epoch, ctx.resources_rev)
         if at != self._read_at:
             self._read_at = at
@@ -220,10 +267,32 @@ class BloodSystem(SystemNode):
                 parts = blood_entry(entry.get("blood", {}))
                 table = read_joint_table(model_file(ctx, int(model)))
                 bone_of = {j: bone for bone, j in table.humanoid.items()}
-                weight = np.array([next((w for part, w in parts.items() if part in name or part in bone_of.get(i, "")),
-                                        0.0) for i, name in enumerate(table.names)], dtype=np.float32)
-                read = ModelBlood(np.array(sorted(table.humanoid.values()), dtype=np.int64), weight, bool(weight.any()))
+                weight = np.array([next((w for part, w in parts.flush.items()
+                                         if part in name or part in bone_of.get(i, "")), 0.0)
+                                   for i, name in enumerate(table.names)], dtype=np.float32)
+                read = ModelBlood(np.array(sorted(table.humanoid.values()), dtype=np.int64), weight, bool(weight.any()),
+                                  *self._model_places(table, parts.places))
             except (OSError, ValueError, KeyError) as e:
                 self._warn_once(f"model {model}", "model %d's joints are not read (its skin does not flush): %s",
                                 model, e)
             self._models[int(model)] = read
+
+    @staticmethod
+    def _model_places(table, weights: dict[str, float]) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+        """A model's flush places the entry weighs (ModelBlood's place_ fields): none without a humanoid head, with no
+        vertices of its own, or with no weight."""
+        head = table.humanoid.get("head", -1)
+        if head < 0 or not any(weights.values()):
+            return -1, np.zeros((0, 3)), np.zeros(0), np.zeros(0)
+        rest = rest_skin(table)
+        points = np.concatenate([rest.placed[i] for i in range(len(table)) if rest.owner[i] == head]
+                                or [np.zeros((0, 3))])
+        eyes = {k: rest.positions[table.humanoid[k]] for k in ("leftEye", "rightEye") if k in table.humanoid}
+        places = [p for p in flush_places(points, rest.positions[head], eyes) if weights.get(p.name, 0.0) > 0.0]
+        if not places:
+            return -1, np.zeros((0, 3)), np.zeros(0), np.zeros(0)
+        back = rest.rotations[head] * np.array([-1.0, -1.0, -1.0, 1.0])  # the model's frame to the head's at rest
+        point = quat_rotate(np.broadcast_to(back, (len(places), 4)), np.array([p.point for p in places])
+                            - rest.positions[head])
+        return (head, point.astype(np.float32), np.array([p.radius for p in places], dtype=np.float32),
+                np.array([weights[p.name] for p in places], dtype=np.float32))

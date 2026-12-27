@@ -177,7 +177,7 @@ no `Articulated` entity sends none. `static/nge-pose.js` reads it ([browser.md](
 | 36 + 8 J + E + 2 W + F | `u8[K]` | each joint's `JointFlesh.fold` (steps of 0.2 mm, at most 51 mm) |
 | 36 + 8 J + E + 2 W + F + K | D × 14 bytes | each dent: joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm), depth `i16` (0.1 mm; below 0 it bulges), pressed `u8` (1 while a press or a grab holds it, however shallow; 0 while it comes back), a zero |
 | 36 + 8 J + E + 2 W + F + K + 14 D | P × 18 bytes | each drop of `WaterDrops`: id `u8` (the same from bundle to bundle), falling `u8` (1: it fell off), joint `u16`, point `i16[3]` (0.1 mm, the joint's frame; falling, the model's), radius `u16` (0.01 mm), velocity `i16[3]` (mm/s, the same frame) |
-| 36 + 8 J + E + 2 W + F + K + 14 D + 18 P | S × 12 bytes | each pale spot of `JointBlood`: slot `u8` (the same spot has the same slot from bundle to bundle), drained `i8` (steps of 1/127: 1 the blood is all out, below 0 more than at rest), joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm) |
+| 36 + 8 J + E + 2 W + F + K + 14 D + 18 P | S × 12 bytes | each pale spot of `JointBlood`: slot `u8` (the same spot has the same slot from bundle to bundle; 0..5 a dent's, 6..10 a flush place's), drained `i8` (steps of 1/127: 1 the blood is all out, below 0 more than at rest), joint `u16`, point `i16[3]` (mm, the joint's frame), radius `u16` (mm) |
 | | | zeros to a multiple of 8 bytes |
 
 - Little endian. A row starts on a multiple of 8. It goes out at every publish step (the bundled sample model, 154

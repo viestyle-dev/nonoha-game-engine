@@ -11,7 +11,16 @@ from test_articulation import HEAD, glb, model_doc, with_skin
 from test_touch import Chain, character, viewer_row
 
 from nonoha_game_engine.articulation import DEFAULT_DENT
-from nonoha_game_engine.flesh import CHEEK, SCALP, SKIN, flesh_depths
+from nonoha_game_engine.flesh import (
+    CHEEK,
+    CHEEK_RADIUS,
+    EAR_RADIUS,
+    NOSE_RADIUS,
+    SCALP,
+    SKIN,
+    flesh_depths,
+    flush_places,
+)
 
 world_of = test_touch.world_of  # the fixture: a world whose data folder holds the test model
 
@@ -95,6 +104,31 @@ def test_the_flesh_over_the_skull_is_thin_and_a_cheek_deep(eyes):
     cheek = depth_at(depths, placed, 0, (0.045, 1.45, 0.08))
     assert forehead == pytest.approx(SCALP * height) and crown == pytest.approx(SCALP * height)
     assert cheek == pytest.approx(CHEEK * height, rel=0.15)
+
+
+@pytest.mark.parametrize("eyes", [True, False])
+def test_a_face_flushes_on_its_cheeks_below_and_out_from_the_eyes_its_ears_at_their_height_and_its_nose(eyes):
+    points = head_points()
+    joint = np.array([0.0, 1.4, 0.0])
+    eye_at = {"leftEye": np.array([0.03, 1.5, 0.07]), "rightEye": np.array([-0.03, 1.5, 0.07])} if eyes else {}
+    places = flush_places(points, joint, eye_at)
+    assert [p.name for p in places] == ["cheek", "ear", "cheek", "ear", "nose"]  # the left side (+X) first
+    height = float(np.quantile(points[:, 1] - 1.4, 0.98))
+    eye_y = 1.5 if eyes else 1.4 + 0.45 * height
+    left_cheek, left_ear, right_cheek, right_ear, nose = places
+    for cheek, sign in ((left_cheek, 1), (right_cheek, -1)):
+        assert sign * cheek.point[0] > 0.02 and cheek.point[2] > 0.05  # out from the middle, on the face's front
+        assert cheek.point[1] == pytest.approx(eye_y - 0.17 * height, abs=0.04 * height)  # the front-most near it
+        assert cheek.radius == pytest.approx(CHEEK_RADIUS * height)
+    for ear, sign in ((left_ear, 1), (right_ear, -1)):
+        assert sign * ear.point[0] > 0.09 and abs(ear.point[2]) < 0.04  # the side of the head
+        assert ear.point[1] == pytest.approx(eye_y, abs=0.12 * height)
+        assert ear.radius == pytest.approx(EAR_RADIUS * height)
+    assert abs(nose.point[0]) < 0.04 * height and nose.point[2] > 0.09  # the front-most point in the middle
+    assert eye_y - 0.30 * height < nose.point[1] < eye_y - 0.05 * height
+    assert nose.radius == pytest.approx(NOSE_RADIUS * height)
+    assert left_cheek.point[0] == pytest.approx(-right_cheek.point[0], abs=0.01)  # a round head: the same both sides
+    assert flush_places(np.zeros((0, 3)), joint, eye_at) == []  # no head vertices: no places
 
 
 def test_a_dent_is_as_deep_and_wide_as_the_flesh_under_the_point(world_of, tmp_path):
