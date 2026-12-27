@@ -113,7 +113,9 @@ the flesh under its point (the spring's overshoot, and the depth of a press that
 there; where the flesh is deep, it still wobbles as before). The flesh's depth is the model's own (``flesh.flesh_depths``: from its vertices
 and a person's bones by VRM humanoid bone name), taken at the joint's vertex nearest the point (``Body.flesh_at``); a
 joint with no bone under it (a spring: hair, a hem) or no vertices dents as deep and wide as the values give. A dent at
-rest with nothing pressing it is let go (joint -1).
+rest with nothing pressing it is let go (joint -1). A force whose ``impulse`` is above 0 is a strike (``touch.RayHitSystem``:
+a finger swept fast onto the body): it acts for the tick as any force does (its newtons are the impulse over the tick),
+and the slot's ``Dents.struck`` holds its newton-seconds for that tick (0 at the others), which ``blood`` reddens.
 
 Constraints: the joint table's constraints (a VRM's ``VRMC_node_constraint``: roll, aim, rotation; ``joint_constraints``)
 give their joints' rotations from the solved pose, in the pose the node writes. A constrained joint's body is driven
@@ -279,7 +281,8 @@ JOINT_FORCES = {"command": True,
                 "fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
                            "force": {"dtype": "f32", "shape": [MAX_FORCES, 3]},
                            "at": {"dtype": "u8", "shape": [MAX_FORCES]},
-                           "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]}}}
+                           "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]},
+                           "impulse": {"dtype": "f32", "shape": [MAX_FORCES]}}}
 JOINT_GRABS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_GRABS], "default": [-1] * MAX_GRABS},
                           "point": {"dtype": "f32", "shape": [MAX_GRABS, 3]}, "to": {"dtype": "f32", "shape": [MAX_GRABS, 3]}}}
 JOINT_GRAVITY = {"fields": {"part": {"dtype": "f32", "shape": [MAX_JOINTS]}}}
@@ -293,7 +296,8 @@ JOINT_CAPSULES = {"fields": {"a": {"dtype": "f32", "shape": [MAX_JOINTS, 3]}, "r
 DENTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_DENTS], "default": [-1] * MAX_DENTS},
                     "point": {"dtype": "f32", "shape": [MAX_DENTS, 3]}, "radius": {"dtype": "f32", "shape": [MAX_DENTS]},
                     "depth": {"dtype": "f32", "shape": [MAX_DENTS]}, "speed": {"dtype": "f32", "shape": [MAX_DENTS]},
-                    "pressed": {"dtype": "u8", "shape": [MAX_DENTS]}}}
+                    "pressed": {"dtype": "u8", "shape": [MAX_DENTS]},
+                    "struck": {"dtype": "f32", "shape": [MAX_DENTS]}}}
 JOINT_POSE = {"public": True, "persist": True, "fields": {"rot": {"dtype": "f32", "shape": [MAX_JOINTS, 4]},
                                                           "root": {"dtype": "f32", "shape": [3]}, "count": {"dtype": "u16"}}}
 
@@ -1707,12 +1711,14 @@ class Grabs(NamedTuple):
 
 class Press(NamedTuple):
     """A force with a point (``JointForces`` with ``at``) as its dent takes it: its slot, its joint, its point (the
-    model's frame, then the joint's), the newtons given and the newtons that move the joint (``Solver.bounded``)."""
+    model's frame, then the joint's), the newtons given, the newtons that move the joint (``Solver.bounded``) and the
+    newton-seconds of the strike it is (``JointForces.impulse``; 0: a press)."""
     slot: int
     joint: int
     point: np.ndarray
     given: float
     moved: float
+    impulse: float = 0.0
 
 
 class Solver:
@@ -2162,6 +2168,7 @@ class ArticulationSystem(SystemNode):
             presses: list[Press] = []
             if forced[row]:
                 force_at, force_point = world.col("JointForces", "at"), world.col("JointForces", "point")
+                impulse = world.col("JointForces", "impulse")
                 for slot, joint in enumerate(force_joint[row].tolist()):
                     if not 0 <= joint < n:
                         continue
@@ -2174,7 +2181,7 @@ class ArticulationSystem(SystemNode):
                         torques = np.zeros((n, 3)) if torques is None else torques
                         torques[joint] += solver.torque_at(joint, point, value)
                         presses.append(Press(slot, joint, point, float(np.linalg.norm(given)),
-                                             float(np.linalg.norm(value))))
+                                             float(np.linalg.norm(value)), float(impulse[row, slot])))
             if presses:  # a point of the pose the tick starts from (a line's): that point of its joint, though it moves
                 start_at, start_turn = solver.pose_frames()
                 presses = [p._replace(point=quat_rotate(start_turn[p.joint] * CONJUGATE, p.point - start_at[p.joint]))
@@ -2232,8 +2239,12 @@ class ArticulationSystem(SystemNode):
         """Drive each dent toward the depth of its press or grab (or back to 0) for the seconds solved; the point of a
         press and of a grab is in its joint's frame. Over a bone the skin takes the press's newtons as given (the bone
         holds it up, however light the joint the skin rides on); with no bone under it (a spring: hair, a hem), the
-        newtons that move the joint (``Solver.bounded``): a light strand gives way and is hardly pressed."""
+        newtons that move the joint (``Solver.bounded``): a light strand gives way and is hardly pressed. A press that
+        is a strike writes its newton-seconds to its slot's ``struck`` for the tick (0 in the others)."""
         joint = world.col("Dents", "joint")[row]
+        struck = world.col("Dents", "struck")[row]
+        if struck.any():
+            struck[:] = 0.0
         held = [] if grabs is None else [(MAX_FORCES + g, j, grabs.points[g])
                                          for g, j in enumerate(grabs.joints[:MAX_GRABS].tolist()) if 0 <= j < body.size]
         if not presses and not held and not (joint >= 0).any():
@@ -2244,8 +2255,8 @@ class ArticulationSystem(SystemNode):
         target = np.zeros(MAX_DENTS)
         bone = np.full(MAX_DENTS, np.inf)  # how deep the flesh lets each pressed dent go (inf: no bone under it)
         radius = world.col("Dents", "radius")[row]
-        for slot, j, at, given, moved in presses:
-            joint[slot], point[slot] = j, at
+        for slot, j, at, given, moved, impulse in presses:
+            joint[slot], point[slot], struck[slot] = j, at, impulse
             flesh = body.flesh_at(j, at)
             newtons = given if math.isfinite(flesh) else moved
             radius[slot] = min(values["radius"], values["tip"] + flesh)

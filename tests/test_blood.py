@@ -158,6 +158,28 @@ def test_a_long_hold_comes_back_redder_than_at_rest_for_a_while_and_a_short_one_
     assert lowest[4.0] < lowest[0.3]
 
 
+def test_a_strike_flushes_its_spot_red_where_it_was_struck_and_the_red_fades(world_of):
+    lowest, at = {}, {}
+    for newton_seconds in (0.0, 1.5):  # a tap of one tick, and a strike of 1.5 N s in it
+        body = Body(*world_of())
+        body.press(0, HEAD, [0.0, 0.05, 0.08], 0.03)
+        body.entry.world.col("Dents", "struck")[body.row, 0] = newton_seconds
+        body.tick()
+        body.entry.world.col("Dents", "struck")[body.row, 0] = 0.0  # Articulation writes it for one tick
+        assert body.col("owed")[0] == pytest.approx(min(0.4 * newton_seconds, 1.0), abs=0.01)
+        body.let_go(0)
+        drained = []
+        for _ in range(60 * 8):
+            body.tick()
+            drained.append(float(body.col("drained")[0]))
+        lowest[newton_seconds], at[newton_seconds] = min(drained), drained.index(min(drained))
+        assert body.col("point")[0].tolist() == pytest.approx([0.0, 0.05, 0.08])  # where it was struck
+        assert drained[-1] >= lowest[newton_seconds] / 2.0  # the red fades
+    assert lowest[0.0] > -0.01  # a tap hardly flushes
+    assert -0.4 * 0.6 < lowest[1.5] < -0.1  # a strike flushes red: toward rush x owed (0.6), less as it fades
+    assert at[1.5] < 120  # reddest within 2 s (the blood comes back in refill_s), not after a long hold
+
+
 def test_a_grab_s_dent_drains_too_and_a_dent_pressed_at_another_place_takes_its_spot_there(world_of):
     body = Body(*world_of())
     grab = MAX_FORCES
@@ -228,10 +250,12 @@ def test_a_model_entry_s_blood_of_another_form_is_refused(blood, message):
 
 
 def test_properties_out_of_their_range_are_refused():
-    with pytest.raises(ValueError, match="rush must be 0 or more"):
+    with pytest.raises(ValueError, match="seconds above 0"):
         BloodSystem("blood").set_properties({"refill_s": 0.0})
-    with pytest.raises(ValueError, match="rush must be 0 or more"):
+    with pytest.raises(ValueError, match="rush and strike_owe must be 0 or more"):
         BloodSystem("blood").set_properties({"rush": -0.1})
+    with pytest.raises(ValueError, match="rush and strike_owe must be 0 or more"):
+        BloodSystem("blood").set_properties({"strike_owe": -0.1})
     with pytest.raises(ValueError, match="hz"):
         BloodSystem("blood").set_properties({"hz": 0.0})
 

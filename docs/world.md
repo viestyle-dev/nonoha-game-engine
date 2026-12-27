@@ -181,12 +181,12 @@ for every model. A page turns the scene of such a model the same way (`facesBack
 | --- | --- | --- |
 | `Articulated` | persist | `model`: a number of `models`. Gives `JointTargets` and `JointPose` too |
 | `JointTargets` | persist | `rot` f32[256, 4]: each joint's target rotation |
-| `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame, on the pose the tick starts from: `JointCapsules`) |
+| `JointForces` | command | `joint` i16[4] (-1: none), `force` f32[4, 3]: newtons in the model's frame, on that joint's body, this tick; `at` u8[4] (1: at `point`), `point` f32[4, 3] (the model's frame, on the pose the tick starts from: `JointCapsules`), `impulse` f32[4] (newton-seconds of a strike the force gives over the tick; 0: a press) |
 | `JointGrabs` | (none: written at every tick; `RayHit` gives it to every `Articulated` entity and writes the viewers' grabs) | `joint` i16[2] (-1: none), `point` f32[2, 3] (the point held, in the joint's frame), `to` f32[2, 3] (where the finger is, the model's frame) |
 | `JointGravity` | (none: the system that gives it writes it every tick; `Water` gives it where the model's entry has `water.weight`) | `part` f32[256]: the part of its weight each joint's body feels on top of its kind's `gravity` (0 to 1; the sum is held to 1), from the tick after it is written. The springs and masses stay as they are |
 | `JointPose` | public, persist | `rot` f32[256, 4]: each joint's rotation after the tick; `root` f32[3]: metres the root joints stand off their rest places in the model's frame (`ground`; 0 without it); `count`: the joints of the model |
 | `JointCapsules` | (none: written every tick) | the touch bodies after the tick: `a` f32[256, 3] and `rot` f32[256, 4] (each joint's position and rotation in the model's frame, in the pose `JointPose` gives, as the pages draw it: not MuJoCo's bodies, a step behind after a step and only driven toward a constrained joint's rotation), `tip` and `base` f32[256, 3] (the end and the start of the capsule's line in the joint's frame; `base` 0: the joint), `across` f32[256, 3] and `thin` f32[256] (the section is `thin` times as thick along the unit `across` as it is wide; 1: round), `radius` f32[256] (the section's half width), `touch` u8[256] (1: a line may touch it), `count`, `time` f64 (the world's seconds of the tick the frames are of) |
-| `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6], `pressed` u8[6] (1: a press or a grab holds it in this tick): slots 0 to 3 are the forces', 4 and 5 the grabs' |
+| `Dents` | (none: written every tick) | `joint` i16[6] (-1: none), `point` f32[6, 3] (the joint's frame), `radius`, `depth` (m; below 0 it bulges), `speed` f32[6], `pressed` u8[6] (1: a press or a grab holds it in this tick), `struck` f32[6] (newton-seconds of a strike in this tick; 0 at the others): slots 0 to 3 are the forces', 4 and 5 the grabs' |
 | `JointFlesh` | persist (`Flesh` gives it to every `Articulated` entity) | `fold` f32[256]: metres the flesh at each joint's bend is pushed out; `jiggle` f32[256, 3]: metres each joint's flesh stands off where its bone holds it, in the model's frame; the sway's state (`shift`, `shift_speed`, `centre`, `centre_speed` f32[256, 3] in the model's frame, `known` u8, `time` f64) |
 | `JointBlood` | persist (`Blood` gives it to every `Articulated` entity) | pale spots, slot `k` following dent `k` of `Dents` (0..5), then the flush places (6..10: the cheeks and the ears by side, the nose): `joint` i16[11] (-1: none), `point` f32[11, 3] (the joint's frame), `radius` f32[11], `drained` f32[11] (1: the blood is all out; below 0, more than at rest), `owed` f32[11] (blood the skin held so owes; 0 at a flush place); `flush` f32[256] (0..1 for each joint); `effort` f32 (0..1, how warm the body is from moving) |
 
@@ -431,8 +431,17 @@ same reaction ([`touch.py`](../nonoha_game_engine/touch.py)).
   ends where its round end covers the 0.95 quantile, no further than its body's end. Else its body (`radii`). An end
   of a chain no vertex follows (`JointTable.undrawn` with no child: a VRM's end bone of hair or cloth, its body past
   the drawn tip) has no touch body (`touch` 0, radius 0): a line neither touches it nor is stopped by it.
-- What the line touches is the viewer's contact: `Contacts` (`joint` i16[4], `point` f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began) and a push of `push` (12) N
+- What the line touches is the viewer's contact: `Contacts` (`joint` i16[4], `point` f32[4, 3] in the model's frame, `viewer` u16[4], `since` f32[4]: when the touch began, `strike` f32[4]: newton-seconds of a strike at this tick, 0 for a press or a grab; a slot whose `joint` is -1 holds nothing) and a push of `push` (12) N
   along the line at the point (`JointForces` with `at`, in a free slot), which `Articulation` solves with the rest.
+- A pressing finger swept fast onto the body strikes it. `RayHit` keeps each pressing viewer's line before its newest
+  (`ViewerLine` on the viewer: `origin`, `dir` f32[3], `seen` f64, `apart` f64). The finger's speed across the body
+  is how fast the line's direction sweeps at the distance it touches, in the model's frame (the eye's own move is
+  left out: a phone moved under a still finger does not strike; a line that came more than 0.25 s before gives no
+  sweep). At `strike_speed` (2.5 m/s) or more the press is a strike: `strike_mass` (0.4 kg) times the speed, at most
+  `strike_most` (1.5 N s), along the sweep at the point, over the tick with the push (`JointForces.impulse`,
+  `Contacts.strike`, `Dents.struck`). The hand bounces off: for `strike_s` (0.2 s) the viewer's line presses nothing
+  (`ViewerLine.apart`), and the press after it is a new touch. No part of the body is named: its weight, joints and
+  flesh give the answer.
   While it presses, the viewer keeps the point its press first touched (where the finger was put on the body):
   `ViewerPress` on the viewer (`entity` u32, `joint` i16, `point` f32[3] in the joint's frame, `since` f32), also
   after the line has left it (the push moved it, or a motion carried it on, and the line may be on another part
@@ -534,7 +543,9 @@ skin, not as paint on the texture ([`blood.py`](../nonoha_game_engine/blood.py))
   `drained / owe_s` (4 s) a second, up to 1. After the dent is let go the spot stays where it was and `drained` goes
   toward `-rush × owed` (`rush` 0.4) in `refill_s` (0.7 s) while `owed` fades in `owed_s` (4 s): a short press comes
   back to its colour, a long one turns redder than at rest for a while first. The spot is let go (joint -1) when
-  `|drained|` and `rush × owed` are both under 0.01. A dent pressed again at another place takes its spot there.
+  `|drained|` and `rush × owed` are both under 0.01. A dent pressed again at another place takes its spot there. A
+  strike (`Dents.struck`) makes its spot owe `strike_owe` (0.4) a newton-second more, up to 1: the hand is off at once,
+  so the spot hardly pales and flushes red where it was struck, fading in `owed_s`.
 - Flush: `effort` rises by `power / effort_full / warm_s` a second (`power`: the mean squared angular speed, rad²/s²,
   of the joints with a VRM humanoid bone name between this tick's pose and the one before; `effort_full` 1, `warm_s`
   20 s), up to 1, and falls to 1/e in `cool_s` (40 s). Each joint's `flush` is `effort` times the weight its name (or

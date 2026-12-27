@@ -33,6 +33,15 @@ turns the targets above the joint to bring the point there) and to its ``Contact
 no push. A grab that begins off the bodies holds nothing until the finger is lifted; letting go (``touch`` 0 or 1)
 ends it.
 
+A pressing finger swept fast onto the body strikes it. RayHit keeps each pressing viewer's line before its newest
+(``ViewerLine``); where the line touches, the finger's speed across the body is how fast the line's direction sweeps
+at the distance it touches (the eye's own move is left out: a phone moved under a still finger does not strike), in
+the model's frame. At ``strike_speed`` or more, the press is a strike: ``strike_mass`` times that speed (at most
+``strike_most``) newton-seconds along the sweep, given over the tick with the press's push at the point hit
+(``JointForces.impulse`` holds them), and written to the contact (``Contacts.strike``). The hand bounces off: for
+``strike_s`` seconds after it, the viewer's line presses nothing, and the press after that is a new touch. Nothing
+here looks at which part was struck: the body's weight and joints, and the flesh under the point, give the answer.
+
 Types:
 
 | Type | Declared by | Fields |
@@ -40,7 +49,8 @@ Types:
 | ``Viewer`` | Viewers | ``number`` u16, ``touch`` u8 (0: none, 1: a finger presses, 2: it grabs), ``origin``, ``dir`` f32[3] (the line, world frame), ``seen`` f64 (world seconds), ``lag`` f32 (seconds the world it sees is behind the world's time; 0: the newest) |
 | ``ViewerPress`` | RayHit (on a pressing viewer, from the tick its line first touches a body till it lets go or grabs) | ``entity`` u32 (the entity touched), ``joint`` i16 (-1: none), ``point`` f32[3] (the point the press first touched, metres in the joint's frame), ``since`` f32 (world seconds the press first touched it) |
 | ``ViewerHold`` | RayHit (on a grabbing viewer, from the tick the grab begins) | ``entity`` u32 (the entity held), ``joint`` i16 (-1: the grab began off the bodies), ``point`` f32[3] (the point held, metres in the joint's frame), ``distance`` f32 (metres along the line, world frame) |
-| ``Contacts`` | RayHit (given to every Articulated entity, with ``JointGrabs``) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (model frame), ``viewer`` u16[MAX_FORCES], ``since`` f32[MAX_FORCES] (world seconds the touch began) |
+| ``ViewerLine`` | RayHit (on a pressing viewer) | ``origin``, ``dir`` f32[3] (its newest line, world frame), ``seen`` f64 (world seconds it came), ``apart`` f64 (world seconds till which a strike keeps its finger off the bodies; 0: none) |
+| ``Contacts`` | RayHit (given to every Articulated entity, with ``JointGrabs``) | ``joint`` i16[MAX_FORCES] (-1: none), ``point`` f32[MAX_FORCES, 3] (model frame), ``viewer`` u16[MAX_FORCES], ``since`` f32[MAX_FORCES] (world seconds the touch began), ``strike`` f32[MAX_FORCES] (newton-seconds of a strike at that tick; 0: a press or a grab). A slot whose ``joint`` is -1 holds nothing: its other fields mean nothing |
 """
 
 from __future__ import annotations
@@ -84,11 +94,15 @@ VIEWER_TYPE = {"fields": {"number": {"dtype": "u16"}, "touch": {"dtype": "u8"},
 CONTACTS = {"fields": {"joint": {"dtype": "i16", "shape": [MAX_FORCES], "default": [-1] * MAX_FORCES},
                        "point": {"dtype": "f32", "shape": [MAX_FORCES, 3]},
                        "viewer": {"dtype": "u16", "shape": [MAX_FORCES]},
-                       "since": {"dtype": "f32", "shape": [MAX_FORCES]}}}
+                       "since": {"dtype": "f32", "shape": [MAX_FORCES]},
+                       "strike": {"dtype": "f32", "shape": [MAX_FORCES]}}}
 VIEWER_HOLD = {"fields": {"entity": {"dtype": "u32"}, "joint": {"dtype": "i16", "default": -1},
                           "point": {"dtype": "f32", "shape": [3]}, "distance": {"dtype": "f32"}}}
 VIEWER_PRESS = {"fields": {"entity": {"dtype": "u32"}, "joint": {"dtype": "i16", "default": -1},
                            "point": {"dtype": "f32", "shape": [3]}, "since": {"dtype": "f32"}}}
+VIEWER_LINE = {"fields": {"origin": {"dtype": "f32", "shape": [3]}, "dir": {"dtype": "f32", "shape": [3]},
+                          "seen": {"dtype": "f64"}, "apart": {"dtype": "f64"}}}
+SWEEP_GAP = 0.25  # seconds: a line that came longer than this before the newest gives no sweep (the finger was lost)
 FAR = 100.0  # metres: how far a line reaches
 PRESS, GRAB = 1, 2  # a viewer's touch
 LEAF = 16  # the most triangles of a leaf of a model's drawn skin (``DrawnSkin``)
@@ -513,7 +527,7 @@ class RayHitSystem(SystemNode):
     NODE_TYPE = "RayHit"
     PHASES = (PHASE_UPDATE,)
     COMPONENTS: ClassVar[dict] = {"Viewer": VIEWER_TYPE, "ViewerPress": VIEWER_PRESS, "ViewerHold": VIEWER_HOLD,
-                                  "Articulated": ARTICULATED,
+                                  "ViewerLine": VIEWER_LINE, "Articulated": ARTICULATED,
                                   "JointCapsules": JOINT_CAPSULES, "JointForces": JOINT_FORCES, "Dents": DENTS,
                                   "JointGrabs": JOINT_GRABS, "Contacts": CONTACTS, "LocalToWorld": {}}
     PROPERTIES: ClassVar[dict] = {
@@ -523,6 +537,15 @@ class RayHitSystem(SystemNode):
                   "data_type": "f64", "default_value": 0.0},
         "rewind": {"description": "Seconds back a line is tested on the pose its viewer sees (the viewer's lag); "
                    "0: on the newest pose", "data_type": "f64", "default_value": 0.5},
+        "strike_speed": {"description": "Metres a second (the model's frame) a pressing finger sweeps across the body "
+                                        "at, or more, to strike it (0: no strikes)", "data_type": "f64",
+                         "default_value": 2.5},
+        "strike_mass": {"description": "Kilograms of the hand that strikes: a strike gives its mass times the finger's "
+                                       "speed in newton-seconds", "data_type": "f64", "default_value": 0.4},
+        "strike_most": {"description": "Most newton-seconds a strike gives", "data_type": "f64",
+                        "default_value": 1.5},
+        "strike_s": {"description": "Seconds a strike keeps the finger off the bodies (the hand bounces off)",
+                     "data_type": "f64", "default_value": 0.2},
     }
 
     def __init__(self, name: str):
@@ -530,6 +553,7 @@ class RayHitSystem(SystemNode):
         self.push = 12.0
         self.reach = 0.0
         self.rewind = 0.5
+        self.strike_speed, self.strike_mass, self.strike_most, self.strike_s = 2.5, 0.4, 1.5, 0.2
         self._past: dict[int, list[Frames]] = {}  # entity -> its touch bodies' frames of the last ticks, oldest first
         self._now: dict[int, Frames] = {}  # row -> its touch bodies' frames as this tick has them (read once a run)
         self._drawn: dict[int, DrawnSkin | None] = {}  # model -> its drawn skin; None: it has none, or is not read
@@ -539,9 +563,13 @@ class RayHitSystem(SystemNode):
         push = float(properties.get("push", self.push))  # type: ignore[arg-type]  # data_type f64
         reach = float(properties.get("reach", self.reach))  # type: ignore[arg-type]  # data_type f64
         rewind = float(properties.get("rewind", self.rewind))  # type: ignore[arg-type]  # data_type f64
-        if not (push >= 0 and reach >= 0 and rewind >= 0):
-            raise ValueError("push, reach and rewind must be 0 or more")
+        names = ("strike_speed", "strike_mass", "strike_most", "strike_s")
+        strike = {k: float(properties.get(k, getattr(self, k))) for k in names}  # type: ignore[arg-type]  # data_type f64
+        if not (push >= 0 and reach >= 0 and rewind >= 0 and min(strike.values()) >= 0):
+            raise ValueError("push, reach, rewind and the strike's values must be 0 or more")
         self.push, self.reach, self.rewind = push, reach, rewind
+        self.strike_speed, self.strike_mass = strike["strike_speed"], strike["strike_mass"]
+        self.strike_most, self.strike_s = strike["strike_most"], strike["strike_s"]
         self.properties.update(properties)
 
     def run(self, world: World, ctx: Context) -> None:
@@ -553,6 +581,7 @@ class RayHitSystem(SystemNode):
                 world.add(lacking, name)
         joint, point = world.col("Contacts", "joint"), world.col("Contacts", "point")
         viewer, since = world.col("Contacts", "viewer"), world.col("Contacts", "since")
+        strike = world.col("Contacts", "strike")
         before: dict[tuple[int, int], float] = {}  # (row, viewer) -> when its touch began
         for i, k in zip(*(n.tolist() for n in np.nonzero(joint[bodies] >= 0)), strict=True):
             row = int(bodies[i])
@@ -572,6 +601,9 @@ class RayHitSystem(SystemNode):
         lifted = viewers[(touch == 0) & world.has("ViewerPress")[viewers]]
         if len(lifted):
             world.remove(world.ids(lifted), "ViewerPress")
+        unlined = viewers[(touch != PRESS) & world.has("ViewerLine")[viewers]]
+        if len(unlined):
+            world.remove(world.ids(unlined), "ViewerLine")
         touching = viewers[touch > 0]
         if not len(touching):
             return
@@ -586,6 +618,7 @@ class RayHitSystem(SystemNode):
             lag = float(world.col("Viewer", "lag")[v])
             when = ctx.now - lag if lag > 0.0 and self.rewind > 0.0 else None  # the world as the viewer sees it
             press = self._press(world, v, row_of)
+            impulse = 0.0
             if world.col("Viewer", "touch")[v] == GRAB:
                 held = self._held(world, v, bodies, origin, direction, row_of, press, when)
                 if world.has("ViewerPress")[v]:
@@ -599,20 +632,68 @@ class RayHitSystem(SystemNode):
                 world.col("JointGrabs", "point")[row, slot] = in_joint
                 world.col("JointGrabs", "to")[row, slot] = finger
             else:
+                swept = self._swept(world, v, origin, direction, ctx.now)
+                if swept is None:  # a strike keeps the finger off the bodies
+                    continue
                 hit = self._nearest(world, bodies, origin, direction, when)
                 if hit is None or filled[hit[0]] >= MAX_FORCES:
                     continue
-                row, j, at, along, _ = hit
-                self._push(world, int(world.ids(np.array([row]))[0]), j, at, along * self.push)
+                row, j, at, along, distance = hit
+                force = along * self.push
+                sweep = self._sweep(world, row, direction, swept, distance)
+                speed = float(np.linalg.norm(sweep))
+                if self.strike_speed > 0.0 and speed >= self.strike_speed:
+                    impulse = min(self.strike_mass * speed, self.strike_most)
+                    force = force + sweep / speed * (impulse / max(float(ctx.dt), 1e-6))
+                    world.col("ViewerLine", "apart")[v] = ctx.now + self.strike_s
+                    if world.has("ViewerPress")[v]:
+                        world.remove(world.ids(np.array([v])), "ViewerPress")  # the next press is a new touch
+                self._push(world, int(world.ids(np.array([row]))[0]), j, at, force, impulse)
             began = before.get((row, number))
             if began is None:  # the line enters the entity: the press's touch goes on if it touched it before
                 began = press[3] if press is not None and press[0] == row else ctx.now
-            if world.col("Viewer", "touch")[v] != GRAB and not world.has("ViewerPress")[v]:
+            if world.col("Viewer", "touch")[v] != GRAB and not impulse and not world.has("ViewerPress")[v]:
                 self._keep_press(world, v, row, j, at, began)
             k = filled[row]
             filled[row] = k + 1
             joint[row, k], point[row, k], viewer[row, k] = j, at, number
-            since[row, k] = began
+            since[row, k], strike[row, k] = began, impulse
+
+    @staticmethod
+    def _swept(world: World, v: int, origin: np.ndarray, direction: np.ndarray, now: float
+               ) -> tuple[np.ndarray, float] | None:
+        """The line pressing viewer ``v`` sent before its newest, as its sweep is taken (its unit direction and the
+        seconds between them; seconds 0: none to take, the first line of a press or one too old), with its newest kept
+        as the one before the next; None while a strike keeps its finger off the bodies (till ``ViewerLine.apart``, the
+        world's time ``now`` before it)."""
+        seen = float(world.col("Viewer", "seen")[v])
+        if not world.has("ViewerLine")[v]:
+            world.add(int(world.ids(np.array([v]))[0]), "ViewerLine", origin=origin, dir=direction, seen=seen)
+            return np.zeros(3), 0.0
+        was = float(world.col("ViewerLine", "seen")[v])
+        before = world.col("ViewerLine", "dir")[v].astype(np.float64)
+        if seen > was:  # a new line came: it is the one before the next
+            world.col("ViewerLine", "origin")[v], world.col("ViewerLine", "dir")[v] = origin, direction
+            world.col("ViewerLine", "seen")[v] = seen
+        if now < float(world.col("ViewerLine", "apart")[v]):
+            return None
+        size = float(np.linalg.norm(before))
+        if seen <= was or seen - was > SWEEP_GAP or size < 1e-9:  # no new line, or the one before is too old
+            return np.zeros(3), 0.0
+        return before / size, seen - was
+
+    def _sweep(self, world: World, row: int, direction: np.ndarray, swept: tuple[np.ndarray, float],
+               distance: float) -> np.ndarray:
+        """The finger's velocity across the entity of ``row`` (metres a second, the model's frame): how fast its line's
+        direction sweeps (from ``swept``: the one before and the seconds since) at ``distance`` along it (world
+        metres), the eye's own move left out; 0 where there is no line before."""
+        before, seconds = swept
+        size = float(np.linalg.norm(direction))
+        if seconds <= 0.0 or size < 1e-9:
+            return np.zeros(3)
+        now = self._newest(world, row)
+        moved = (direction / size - before) * (distance / seconds)
+        return quat_rotate(now.turn * CONJUGATE, moved) / max(now.scale, 1e-9)
 
     @staticmethod
     def _press(world: World, v: int, row_of: dict[int, int]) -> tuple[int, int, np.ndarray, float] | None:
@@ -790,14 +871,15 @@ class RayHitSystem(SystemNode):
                 best)
 
     @staticmethod
-    def _push(world: World, entity: int, joint: int, at: np.ndarray, force: np.ndarray) -> None:
-        """Add a force at a point to the entity's ``JointForces`` of this tick, in a slot no other force holds."""
+    def _push(world: World, entity: int, joint: int, at: np.ndarray, force: np.ndarray, impulse: float = 0.0) -> None:
+        """Add a force at a point to the entity's ``JointForces`` of this tick, in a slot no other force holds, with the
+        newton-seconds of the strike it is (0: a press)."""
         row = int(world.indices(entity)[0])
         if not world.has("JointForces")[row]:
             joints, forces = np.full(MAX_FORCES, -1), np.zeros((MAX_FORCES, 3))
-            ats, points = np.zeros(MAX_FORCES), np.zeros((MAX_FORCES, 3))
-            joints[0], forces[0], ats[0], points[0] = joint, force, 1, at
-            world.add(entity, "JointForces", joint=joints, force=forces, at=ats, point=points)
+            ats, points, impulses = np.zeros(MAX_FORCES), np.zeros((MAX_FORCES, 3)), np.zeros(MAX_FORCES)
+            joints[0], forces[0], ats[0], points[0], impulses[0] = joint, force, 1, at, impulse
+            world.add(entity, "JointForces", joint=joints, force=forces, at=ats, point=points, impulse=impulses)
             return
         joints = world.col("JointForces", "joint")[row]  # its slots, written where they are
         free = np.flatnonzero(joints < 0)
@@ -808,3 +890,4 @@ class RayHitSystem(SystemNode):
         world.col("JointForces", "force")[row, k] = force
         world.col("JointForces", "at")[row, k] = 1
         world.col("JointForces", "point")[row, k] = at
+        world.col("JointForces", "impulse")[row, k] = impulse

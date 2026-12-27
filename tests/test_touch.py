@@ -723,3 +723,88 @@ def test_a_grab_begun_on_the_pose_its_viewer_sees_holds_that_point_at_the_distan
     distance = float(world.col("ViewerHold", "distance")[viewer])
     assert 0.8 < distance < 1.0  # the front of the head where the viewer saw it, about 0.9 m from the eye
     assert world.col("JointGrabs", "to")[row, 0][2] == pytest.approx(1.0 - distance, abs=1e-4)  # the finger on the line
+
+
+EYE = (0.0, 1.56, 1.0)  # in front of the head, at the height the press test touches it
+
+
+def swept(angle: float, origin=EYE) -> np.ndarray:
+    """A pressing row whose line is turned ``angle`` radians about y from straight at the head (-z)."""
+    return viewer_row(2, origin, touch=True, origin=origin, direction=(math.sin(angle), 0.0, -math.cos(angle)))
+
+
+def head_x(world, row: int, ticks: list[float]) -> None:
+    """Keep the x of the head's frame (the model's frame) after each tick."""
+    ticks.append(float(world.col("JointCapsules", "a")[row, HAIR][0]))
+
+
+def test_a_finger_swept_fast_onto_the_head_strikes_it_along_the_sweep_and_bounces_off(world_of):
+    world_id, entry = world_of()
+    chain = Chain(world_id, entry)
+    chain.hits.set_properties({"strike_mass": 0.05, "strike_most": 10.0})
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    chain.tick(row=swept(0.25))
+    assert world.col("Contacts", "joint")[row, 0] == -1  # beside the head: the line touches nothing yet
+    rest_x = float(world.col("JointCapsules", "a")[row, HAIR][0])
+    chain.tick(row=swept(0.0))
+    struck_at = entry.ctx.now
+    assert world.col("Contacts", "joint")[row, 0] == HEAD
+    point = world.col("Contacts", "point")[row, 0]
+    # the line's direction swept 0.25 rad in a tick, at the distance it touches the head: 13 m/s, 0.05 kg
+    speed = float(np.linalg.norm(np.array([math.sin(0.25), 0.0, -math.cos(0.25)]) - [0.0, 0.0, -1.0])) \
+        * (EYE[2] - float(point[2])) / DT
+    assert speed > 10.0
+    assert world.col("Contacts", "strike")[row, 0] == pytest.approx(0.05 * speed, rel=0.02)
+    assert world.col("Dents", "struck")[row, 0] == pytest.approx(0.05 * speed, rel=0.02)
+    assert world.col("Contacts", "since")[row, 0] == pytest.approx(struck_at)
+    xs: list[float] = []
+    for _ in range(6):  # the hand bounced off: for strike_s (0.2 s) the still line presses nothing
+        chain.tick(row=swept(0.0))
+        assert world.col("Contacts", "joint")[row, 0] == -1
+        assert world.col("Dents", "struck")[row, 0] == 0.0
+        head_x(world, row, xs)
+    assert min(xs) < rest_x - 0.002  # swept toward -x, the head goes with it
+    chain.tick(7, row=swept(0.0))  # then the finger still on the head presses it again, as a new touch
+    assert world.col("Contacts", "joint")[row, 0] == HEAD
+    assert world.col("Contacts", "strike")[row, 0] == 0.0
+    assert world.col("Contacts", "since")[row, 0] >= struck_at + 0.2 - 1e-6
+
+
+def test_a_strike_gives_at_most_strike_most_and_none_below_strike_speed(world_of):
+    for most, sweep, expected in ((0.3, 0.25, 0.3), (10.0, 0.04, 0.0)):  # capped; 2.2 m/s, under 2.5 m/s: a press
+        world_id, entry = world_of()
+        chain = Chain(world_id, entry)
+        chain.hits.set_properties({"strike_most": most})
+        chain.tick()
+        _, row = character(entry)
+        chain.tick(30)
+        chain.tick(row=swept(sweep))
+        chain.tick(row=swept(0.0))
+        world = entry.world
+        assert world.col("Contacts", "joint")[row, 0] == HEAD
+        assert world.col("Contacts", "strike")[row, 0] == pytest.approx(expected)
+        chain.tick(row=swept(0.0))
+        assert world.col("Contacts", "joint")[row, 0] == (-1 if expected else HEAD)
+
+
+def test_an_eye_moved_with_its_still_finger_does_not_strike_and_a_line_too_old_gives_no_sweep(world_of):
+    world_id, entry = world_of()
+    chain = Chain(world_id, entry)
+    chain.tick()
+    _, row = character(entry)
+    chain.tick(30)
+    world = entry.world
+    chain.tick(row=swept(0.0, origin=(0.3, 1.56, 1.0)))  # the eye moved 0.3 m in a tick (18 m/s), the line kept its way
+    chain.tick(row=swept(0.0))
+    assert world.col("Contacts", "joint")[row, 0] == HEAD and world.col("Contacts", "strike")[row, 0] == 0.0
+    chain.tick(row=viewer_row(2, EYE))  # lifted
+    chain.tick(row=swept(0.25))
+    chain.tick(16)  # no line comes for more than SWEEP_GAP (0.25 s): the finger was lost
+    chain.tick(row=swept(0.0))
+    assert world.col("Contacts", "joint")[row, 0] == HEAD and world.col("Contacts", "strike")[row, 0] == 0.0
+    assert world.has("ViewerLine")[world.view("Viewer")].all()  # a pressing viewer keeps its line
+    chain.tick(row=viewer_row(2, EYE))
+    assert not world.has("ViewerLine")[world.view("Viewer")].any()  # lifted: no line kept

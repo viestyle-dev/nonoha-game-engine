@@ -12,7 +12,10 @@ the texture):
   ``-rush × owed`` (below 0: more blood than at rest, the skin redder than around it) in ``refill_s`` (1/e left), and
   ``owed`` fades in ``owed_s`` (1/e left), so a short press comes back pale to its colour and a long one flushes red
   for a while first. A spot with ``|drained|`` and ``rush × owed`` both under ``NONE`` and nothing holding it is let
-  go (``joint`` -1). A dent pressed again at another place takes its spot there.
+  go (``joint`` -1). A dent pressed again at another place takes its spot there. A strike (``Dents.struck``: the
+  newton-seconds of a finger swept fast onto the body, ``touch.RayHitSystem``) makes its spot owe ``strike_owe`` a
+  newton-second more (up to 1): the hand is off at once, so the spot hardly pales and flushes red where it was struck,
+  fading in ``owed_s``.
 - Flush (``JointBlood.flush``, 0..1 for each joint). Moving warms the body and the skin fills with blood where the
   model's entry says it shows. ``effort`` (0..1) rises by ``power / effort_full / warm_s`` a second, ``power`` being
   the mean of the squared angular speeds (rad²/s²) of the joints with a VRM humanoid bone name between this tick's
@@ -141,6 +144,8 @@ class BloodSystem(SystemNode):
                    "data_type": "f64", "default_value": 4.0},
         "rush": {"description": "How far below 0 drained goes after a spot owing 1 is let go (redder than at rest)",
                  "data_type": "f64", "default_value": 0.4},
+        "strike_owe": {"description": "What a spot owes for each newton-second of a strike on it (owed is at most 1)",
+                       "data_type": "f64", "default_value": 0.4},
         "effort_full": {"description": "Mean squared angular speed (rad²/s²) of the humanoid joints that is a full effort",
                         "data_type": "f64", "default_value": 1.0},
         "warm_s": {"description": "Seconds of a full effort that warm the body from rest to effort 1",
@@ -154,6 +159,7 @@ class BloodSystem(SystemNode):
     def __init__(self, name: str):
         super().__init__(name)
         self.drain_s, self.refill_s, self.owe_s, self.owed_s, self.rush = 0.15, 0.7, 4.0, 4.0, 0.4
+        self.strike_owe = 0.4
         self.effort_full, self.warm_s, self.cool_s, self.hz = 1.0, 20.0, 40.0, 10.0
         self._models: dict[int, ModelBlood | None] = {}  # model -> what is read of it; None: not read
         self._read_at: tuple = ()  # (world, epoch, resources_rev) the models were read for
@@ -161,12 +167,14 @@ class BloodSystem(SystemNode):
         self._last: dict[tuple[int, int], tuple[float, np.ndarray]] = {}
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
-        names = ("drain_s", "refill_s", "owe_s", "owed_s", "rush", "effort_full", "warm_s", "cool_s", "hz")
+        names = ("drain_s", "refill_s", "owe_s", "owed_s", "rush", "strike_owe", "effort_full", "warm_s", "cool_s", "hz")
         values = {k: float(properties.get(k, getattr(self, k))) for k in names}  # type: ignore[arg-type]  # data_type f64
-        if not (values["rush"] >= 0 and min(v for k, v in values.items() if k != "rush") > 0):
-            raise ValueError("rush must be 0 or more, and effort_full, hz and the seconds above 0")
+        if not (min(values["rush"], values["strike_owe"]) >= 0
+                and min(v for k, v in values.items() if k not in ("rush", "strike_owe")) > 0):
+            raise ValueError("rush and strike_owe must be 0 or more, and effort_full, hz and the seconds above 0")
         self.drain_s, self.refill_s, self.owe_s = values["drain_s"], values["refill_s"], values["owe_s"]
         self.owed_s, self.rush, self.effort_full = values["owed_s"], values["rush"], values["effort_full"]
+        self.strike_owe = values["strike_owe"]
         self.warm_s, self.cool_s, self.hz = values["warm_s"], values["cool_s"], values["hz"]
         self.properties.update(properties)
 
@@ -209,6 +217,9 @@ class BloodSystem(SystemNode):
         drained[:] = goal + (drained - goal) * left
         owed[:] = np.where(pressed, np.minimum(owed + drained * (dt / self.owe_s), 1.0),
                            owed * math.exp(-dt / self.owed_s))
+        struck = world.col("Dents", "struck")[row] if held is not None else None
+        if struck is not None and struck.any():  # a strike owes blood at once
+            owed[:] = np.minimum(owed + struck * self.strike_owe, 1.0)
         shown = self.rush * owed < NONE  # what it owes would not show
         gone = ~pressed & (joint >= 0) & (np.abs(drained) < NONE) & shown
         if gone.any():

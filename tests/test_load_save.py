@@ -393,15 +393,15 @@ def test_every_type_a_node_declares_is_marked_persist():
     assert sorted(declared) == ["Animator", "Articulated", "Contacts", "Dents", "Gaze", "JointBlood", "JointCapsules", "JointFlesh",
                                 "JointForces",
                                 "JointGrabs", "JointGravity", "JointPose", "JointTargets", "JointTurns", "JointWater", "Sound",
-                                "Viewer", "ViewerHold", "ViewerPress", "WaterDrops"]  # a new one: decide its mark
+                                "Viewer", "ViewerHold", "ViewerLine", "ViewerPress", "WaterDrops"]  # a new one: decide its mark
     # a command type is taken off at the end of every update; a type a system writes again at every tick from what
     # came in that tick (the pages' viewers, their touches and grabs, the solver's capsules and dents) is a moment of a run:
     # neither is kept (a gaze's turns are written again at every tick too; what a viewer holds or presses goes with the
-    # viewer). The water on the joints and its drops are kept: they dry in their own time; the weight it gives the
+    # viewer, as the line a press swept from does). The water on the joints and its drops are kept: they dry in their own time; the weight it gives the
     # joints (JointGravity) is written again from it at every tick. The blood under the skin is kept: a pale spot
     # comes back and a flush cools in their own time
     rewritten = {"Contacts", "Dents", "JointCapsules", "JointGrabs", "JointGravity", "JointTurns", "Viewer", "ViewerHold",
-                 "ViewerPress"}
+                 "ViewerLine", "ViewerPress"}
     assert {name: bool(spec.get("persist")) for name, spec in declared.items()} == {
         name: not spec.get("command") and name not in rewritten for name, spec in declared.items()}
     assert [name for name, spec in declared.items() if spec.get("command")] == ["JointForces"]
